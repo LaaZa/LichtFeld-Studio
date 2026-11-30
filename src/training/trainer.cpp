@@ -6,6 +6,7 @@
 #include "backward.h" // BWD-A T_eff hist arm/flush
 #include "components/bilateral_grid.hpp"
 #include "components/calibration_correction.hpp"
+#include "components/capture_sessions.hpp"
 #include "components/holdout_appearance.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
@@ -1227,6 +1228,7 @@ namespace lfs::training {
         pose_refinement_.reset();
         calibration_correction_.reset();
         ppisp_exif_exposure_mean_.reset();
+        latest_evaluation_.reset();
         eval_ppisp_applied_.store(0);
         eval_ppisp_exif_.store(0);
         eval_ppisp_nearest_.store(0);
@@ -2045,6 +2047,16 @@ namespace lfs::training {
             return {};
         }
 
+        // A day of a masked capture can have no masked photo; it trains unmasked, as it did in the run over all days.
+        if (params_.dataset.capture_day && scene_ &&
+            std::ranges::any_of(scene_->getAllCameras(), [&](const auto& cam) {
+                return cam && (cam->has_mask() || (opt.use_alpha_as_mask && cam->has_alpha()));
+            })) {
+            LOG_INFO("No photo of {} has a mask; they train unmasked, as in the run over all days",
+                     format_capture_day(*params_.dataset.capture_day));
+            return {};
+        }
+
         const auto path_str = lfs::core::path_to_utf8(params_.dataset.data_path);
         if (opt.use_alpha_as_mask) {
             return std::unexpected(std::format(
@@ -2376,6 +2388,17 @@ namespace lfs::training {
         }
     } // namespace
 
+    const CornerWedges* Trainer::corner_wedges_of(const lfs::core::Camera& camera, const lfs::core::Tensor& photo) {
+        if (camera.has_alpha())
+            return nullptr;
+        const int height = static_cast<int>(photo.shape()[1]);
+        const int width = static_cast<int>(photo.shape()[2]);
+        auto& cached = corner_wedges_[camera.uid()];
+        if (cached.height != height || cached.width != width)
+            cached = {.height = height, .width = width, .wedges = find_corner_wedges(photo, kResampledPhotoReach)};
+        return cached.wedges ? &*cached.wedges : nullptr;
+    }
+
     void Trainer::install_cropbox_view_damping(
         lfs::core::SplatData& model,
         AdamOptimizer& optimizer,
@@ -2520,6 +2543,99 @@ namespace lfs::training {
         optimizer.set_crop_score_mask(scale == 1.0f ? lfs::core::Tensor{} : rejected);
         optimizer.set_crop_roi_rows(growth_inside > 0.0f ? in_roi : lfs::core::Tensor{}, growth_inside);
     }
+
+    struct Trainer::HoldoutAppearanceCache {
+        std::mutex mutex;
+        std::optional<HoldoutAppearanceIndex> index;
+        struct PhotoExposure {
+            int photo_uid;
+            double ev;
+        };
+        std::unordered_map<int, PhotoExposure> training_exif;
+        const PPISP* model = nullptr;
+        int model_frames = 0;
+        std::map<int, ExposureFit> fits;
+        int64_t fitted_step = -1;
+
+        void build(const Trainer& trainer) {
+            model = trainer.ppisp_.get();
+            model_frames = model->num_frames();
+            training_exif.clear();
+            fits.clear();
+            fitted_step = -1;
+            std::vector<HoldoutAppearanceFrame> frames;
+            const auto add = [&](const auto& dataset, bool training) {
+                if (!dataset)
+                    return;
+                for (const auto& camera : dataset->get_cameras()) {
+                    if (training && (!model->is_known_frame(camera->uid()) ||
+                                     model->camera_for_frame(camera->uid()) != camera->camera_id()))
+                        continue;
+                    const auto exif = trainer.photograph_exif(*camera);
+                    frames.push_back({camera.get(), training, exif});
+                    if (training && exif.complete_exposure)
+                        training_exif.emplace(camera->uid(), PhotoExposure{camera->photograph_uid(), *exif.exposure_ev});
+                }
+            };
+            add(trainer.train_dataset_, true);
+            add(trainer.val_dataset_, false);
+            index.emplace(frames);
+        }
+
+        void fit(const PPISP& ppisp, float seed_mean) {
+            fits.clear();
+            // A photograph expanded into several pinhole views contributes once.
+            struct Photograph {
+                double exif = 0, learned_sum = 0;
+                int views = 0;
+            };
+            std::map<std::pair<int, int>, Photograph> photos;
+            for (const auto& [uid, learned] : ppisp.frame_exposures_by_uid()) {
+                const auto tag = training_exif.find(uid);
+                if (tag == training_exif.end() || !std::isfinite(learned))
+                    continue;
+                auto& photo = photos[{ppisp.camera_for_frame(uid), tag->second.photo_uid}];
+                photo.exif = tag->second.ev;
+                photo.learned_sum += learned;
+                ++photo.views;
+            }
+            for (const auto& [key, photo] : photos) {
+                const double learned = photo.learned_sum / photo.views;
+                fits[key.first].add(photo.exif, learned);
+                LOG_DEBUG("PPISP training photograph camera={} uid={} exif_ev={:.12g} learned_ev={:.12g} seed_mean={:.9g}",
+                          key.first, key.second, photo.exif, learned, seed_mean);
+            }
+            for (const auto& [camera, fit] : fits) {
+                const auto format = [](std::optional<double> v) { return v ? std::format("{:.6f}", *v) : "unavailable"; };
+                LOG_INFO("Held-out exposure fit camera={} training_photos={} slope={} r_squared={}",
+                         camera, fit.count, format(fit.slope()), format(fit.r_squared()));
+            }
+            fitted_step = ppisp.get_step();
+        }
+
+        std::pair<std::optional<HoldoutAppearanceSelection>, float> select(
+            const Trainer& trainer, const core::Camera& camera, bool use_exif_exposure) {
+            std::lock_guard lock(mutex);
+            if (!index || model != trainer.ppisp_.get() || model_frames != trainer.ppisp_->num_frames())
+                build(trainer);
+            auto selection = index->lookup(camera.uid());
+            if (selection && (!model->is_known_frame(selection->left_uid) || !model->is_known_frame(selection->right_uid))) {
+                build(trainer);
+                selection = index->lookup(camera.uid());
+            }
+            float delta = 0.0f;
+            if (use_exif_exposure && trainer.ppisp_exif_exposure_mean_ && !training_exif.empty()) {
+                if (fitted_step != trainer.ppisp_->get_step())
+                    fit(*trainer.ppisp_, *trainer.ppisp_exif_exposure_mean_);
+                const auto found = fits.find(camera.camera_id());
+                if (selection && selection->exif_difference && found != fits.end()) {
+                    if (const auto slope = found->second.slope())
+                        delta = static_cast<float>(*slope * *selection->exif_difference);
+                }
+            }
+            return {selection, delta};
+        }
+    };
 
     Trainer::Trainer(lfs::core::Scene& scene)
         : scene_(&scene) {
@@ -3288,6 +3404,46 @@ namespace lfs::training {
         ++heatmap->published_generation;
     }
 
+    lfs::core::PhotoExif Trainer::photograph_exif(const lfs::core::Camera& camera) const {
+        if (const auto found = photograph_exif_.find(camera.photograph_uid()); found != photograph_exif_.end())
+            return found->second;
+        return read_photograph_exif(camera, params_.dataset.data_path);
+    }
+
+    std::vector<CaptureSession> Trainer::capture_sessions() const {
+        const auto heatmap = getCameraLossHeatmap();
+        std::vector<float> latest_loss;
+        if (heatmap && heatmap->latest_loss_gpu.is_valid())
+            latest_loss = heatmap->latest_loss_gpu.cpu().to_vector();
+        std::vector<SessionImage> images;
+        const auto add = [&](const std::shared_ptr<CameraDataset>& dataset, const bool training) {
+            if (!dataset)
+                return;
+            for (const auto& camera : dataset->get_cameras()) {
+                const auto day = capture_day(photograph_exif(*camera));
+                if (!day)
+                    continue;
+                std::optional<float> loss;
+                if (training && heatmap) {
+                    const auto slot = heatmap->uid_to_slot.find(camera->uid());
+                    if (slot != heatmap->uid_to_slot.end() && latest_loss[slot->second] >= 0.0f)
+                        loss = latest_loss[slot->second];
+                }
+                images.push_back({*day, training, loss});
+            }
+        };
+        add(train_dataset_, true);
+        if (params_.optimization.holds_out_eval_images())
+            add(val_dataset_, false);
+        return rank_capture_sessions(images);
+    }
+
+    lfs::Status Trainer::write_capture_sessions_report() const {
+        if (params_.dataset.output_path.empty())
+            return {};
+        return write_capture_sessions(params_.dataset.output_path / "sessions.tsv", capture_sessions());
+    }
+
     void Trainer::maybe_publish_camera_loss_heatmap(const int iter, const bool force) {
         const auto heatmap = getCameraLossHeatmap();
         if (!heatmap) {
@@ -3360,6 +3516,33 @@ namespace lfs::training {
         }
     }
 
+    namespace {
+        lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
+            if (params.optimization.colors_only)
+                params.optimization.freeze_all_but_colors();
+            return params;
+        }
+
+        // The split is drawn over every photo before this, so the day keeps the full run's held-out photos.
+        std::expected<void, std::string> keep_capture_day(std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                                          const std::unordered_map<int, lfs::core::PhotoExif>& exif,
+                                                          const std::chrono::local_days day) {
+            const size_t photos = cameras.size();
+            std::erase_if(cameras, [&](const auto& camera) {
+                const auto found = exif.find(camera->photograph_uid());
+                return found == exif.end() || capture_day(found->second) != day;
+            });
+            if (cameras.empty())
+                return std::unexpected(std::format("None of the {} photos was taken on {} (EXIF capture time)",
+                                                   photos, format_capture_day(day)));
+            LOG_INFO("{} of the {} photos were taken on {}, {} of them held out", cameras.size(), photos,
+                     format_capture_day(day), std::ranges::count_if(cameras, [](const auto& camera) {
+                         return camera->split() == lfs::core::CameraSplit::Eval;
+                     }));
+            return {};
+        }
+    } // namespace
+
     std::expected<void, std::string> Trainer::initialize(const lfs::core::param::TrainingParameters& params) {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             return std::unexpected("Invalid training parameters: " + validation_error);
@@ -3392,7 +3575,10 @@ namespace lfs::training {
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
         try {
-            params_ = params;
+            params_ = with_colors_only(params);
+            if (params_.optimization.colors_only)
+                LOG_INFO("Colors only: geometry stays as loaded; the appearance model warms up for {} steps and fits its grid from step {}",
+                         params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
 
             // Wire CLI instruments (replaces former env flags).
@@ -3467,6 +3653,19 @@ namespace lfs::training {
                 if (params.optimization.enable_eval && params.optimization.eval_all) {
                     for (const auto& camera : source_cameras)
                         camera->set_split(lfs::core::CameraSplit::Train);
+                }
+
+                photograph_exif_.clear();
+                const auto exif_start = std::chrono::steady_clock::now();
+                auto exif = read_photograph_exif(source_cameras, params.dataset.data_path);
+                for (size_t i = 0; i < source_cameras.size(); ++i)
+                    photograph_exif_.emplace(source_cameras[i]->photograph_uid(), std::move(exif[i]));
+                LOG_DEBUG("Read the EXIF of {} photographs in {:.1f} ms", photograph_exif_.size(),
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - exif_start).count());
+
+                if (params.dataset.capture_day) {
+                    if (auto kept = keep_capture_day(source_cameras, photograph_exif_, *params.dataset.capture_day); !kept)
+                        return std::unexpected(std::move(kept).error());
                 }
 
                 train_frame_scale_ = camera_derived_frame_scale(source_cameras);
@@ -3745,11 +3944,7 @@ namespace lfs::training {
                     }
                 }
             }
-            if (params_.optimization.ppisp_active() && ppisp_ && ppisp_->isFinalized()) {
-                evaluator_->set_appearance([this](const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) {
-                    return applyPPISPForEval(rgb, cam);
-                });
-            }
+            reset_evaluation_appearance();
             LOG_DEBUG("Metrics evaluator initialized");
 
             // Resume from checkpoint if provided
@@ -4186,6 +4381,9 @@ namespace lfs::training {
         LFS_CUDA_LOG_TEARDOWN(cudaDeviceSynchronize(), nullptr, "shutdown: device sync");
 
         finish_project_writer();
+        // Its hooks still queued, such as the end of the save just joined, would otherwise
+        // run later with this trainer gone.
+        ControlBoundary::instance().discard_callbacks(this);
         project_snapshot_service_.reset();
 
         const bool exiting_headless = params_.optimization.headless;
@@ -4311,12 +4509,12 @@ namespace lfs::training {
             return;
         }
 
-        auto accepted = params;
+        auto accepted = with_colors_only(params);
         bool bg_image_path_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (is_running_.load(std::memory_order_acquire)) {
-                pending_params_ = params;
+                pending_params_ = accepted;
                 return;
             }
             preserve_active_popspa_parameters(accepted);
@@ -4850,6 +5048,99 @@ namespace lfs::training {
         clear_prepared_project_request();
     }
 
+    namespace {
+        // What the save hooks say of a failed save: why it failed. Most save errors share one
+        // message meant for people, and only their detail says why.
+        std::string save_error_text(const lfs::Error& error) {
+            if (const auto detail = error.detail(); !detail.empty()) {
+                return std::string(detail);
+            }
+            const auto message = error.user_message();
+            return message.empty() ? lfs::format_for_developer(error) : std::string(message);
+        }
+
+        // Which kind of save the save hooks are told of. The last save is the one the
+        // trainer writes as training ends; why training ended says which kind it is.
+        SaveType save_type(const bool standalone, const Trainer::ProjectSnapshotWriteKind write_kind,
+                           const bool last_save,
+                           const lfs::io::project::TrainingFinishReason finish_reason) {
+            if (standalone) {
+                return SaveType::Standalone;
+            }
+            if (write_kind == Trainer::ProjectSnapshotWriteKind::Autosave) {
+                return SaveType::Autosave;
+            }
+            if (!last_save) {
+                return SaveType::Save;
+            }
+            switch (finish_reason) {
+            case lfs::io::project::TrainingFinishReason::Error:
+                return SaveType::Emergency;
+            case lfs::io::project::TrainingFinishReason::UserStopped:
+                return SaveType::Stopped;
+            default:
+                return SaveType::Final;
+            }
+        }
+
+        // What on_save_end is told: the save as it started, and how its write ended.
+        HookContext ended_save(HookContext ctx, const bool ok, std::string error,
+                               const std::uint64_t generation,
+                               const std::filesystem::path& path,
+                               const std::chrono::steady_clock::time_point began) {
+            auto end = std::make_shared<SaveRecord>(*ctx.save);
+            end->ok = ok;
+            end->error = std::move(error);
+            end->generation = generation;
+            end->seconds = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - began)
+                               .count();
+            if (ok) {
+                std::error_code ec;
+                if (const auto size = lfs::core::native_fs::file_size(path, ec); !ec) {
+                    end->bytes = size;
+                }
+            }
+            ctx.save = std::move(end);
+            return ctx;
+        }
+    } // namespace
+
+    HookContext Trainer::save_hook_context(const int iteration, const lfs::core::Uuid& snapshot_uuid,
+                                           const std::filesystem::path& path, const bool standalone,
+                                           const ProjectSnapshotWriteKind write_kind) {
+        return HookContext{
+            .iteration = iteration,
+            .loss = current_loss_.load(),
+            .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
+            // A save outside training (Save As through a finished trainer) may hold
+            // a strategy never initialized to train: it has no refine window.
+            .is_refining = strategy_ && isInitialized() ? strategy_->is_refining(iteration) : false,
+            .trainer = this,
+            .save = std::make_shared<SaveRecord>(SaveRecord{
+                .snapshot_id = snapshot_uuid.to_string(),
+                .path = lfs::core::path_to_utf8(path),
+                .type = save_type(standalone, write_kind,
+                                  saving_model_.load(std::memory_order_acquire),
+                                  pending_snapshot_finish_reason_)})};
+    }
+
+    void Trainer::run_save_hooks() {
+        save_hooks_running_.fetch_add(1, std::memory_order_acq_rel);
+        const auto running = makeScopeGuard([this] {
+            save_hooks_running_.fetch_sub(1, std::memory_order_acq_rel);
+        });
+        // The other hooks stay queued for the drain at the end of their step.
+        ControlBoundary::instance().drain_callbacks({ControlHook::SaveStart, ControlHook::SaveEnd});
+    }
+
+    void Trainer::queue_refused_save(const HookContext& ctx, std::string error) {
+        auto& boundary = ControlBoundary::instance();
+        boundary.notify(ControlHook::SaveStart, ctx);
+        boundary.notify(ControlHook::SaveEnd, ended_save(ctx, false, std::move(error), 0, {},
+                                                         std::chrono::steady_clock::now()));
+    }
+
     void Trainer::prepare_project_snapshot_at_safe_point(
         const int capture_iteration,
         const std::filesystem::path& requested_path,
@@ -4858,7 +5149,8 @@ namespace lfs::training {
         const ProjectSnapshotWriteKind write_kind,
         const lfs::core::Uuid
             base_explicit_commit_uuid,
-        const std::uint64_t autosave_sequence) {
+        const std::uint64_t autosave_sequence,
+        const bool retried_if_refused) {
         join_finished_project_writer();
         if (write_kind ==
             ProjectSnapshotWriteKind::Autosave) {
@@ -4949,6 +5241,7 @@ namespace lfs::training {
         if (request_id == 0)
             reserve_project_hook_chapters();
         lfs::core::Uuid snapshot_uuid;
+        bool standalone = false;
         {
             std::lock_guard lock(
                 project_snapshot_mutex_);
@@ -4967,6 +5260,7 @@ namespace lfs::training {
                 return;
             }
             snapshot_uuid = reserved->snapshot_uuid;
+            standalone = reserved->standalone;
         }
 
         const auto checkpoint_params =
@@ -5005,6 +5299,11 @@ namespace lfs::training {
                 "Failed to prepare .licht training snapshot "
                 "at iteration {}: {}",
                 capture_iteration, message);
+            if (!retried_if_refused) {
+                queue_refused_save(
+                    save_hook_context(capture_iteration, snapshot_uuid, path, standalone, write_kind),
+                    save_error_text(prepared.error()));
+            }
             std::lock_guard lock(project_snapshot_mutex_);
             last_project_writer_typed_error_ =
                 prepared.error();
@@ -5349,6 +5648,8 @@ namespace lfs::training {
                     "at iteration {}: {}",
                     iteration, message);
             }
+            // The last save has no later point to be retried at.
+            bool given_up = saving_model_.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(
                     project_snapshot_mutex_);
@@ -5359,6 +5660,7 @@ namespace lfs::training {
                 // layout. Coalesce and replan at the next post-step point.
                 if (chapters->standalone) {
                     // A standalone file names its iteration: not retried later.
+                    given_up = true;
                 } else if (!requested_project_path_) {
                     requested_project_path_ = path;
                     requested_project_preview_png_ =
@@ -5379,7 +5681,14 @@ namespace lfs::training {
                     fail_project_request_locked(
                         request_id,
                         "A newer project snapshot request replaced the failed capture");
+                    given_up = true;
                 }
+            }
+            // A capture retried later is told of when it is retried.
+            if (given_up) {
+                queue_refused_save(
+                    save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind),
+                    save_error_text(pending.error()));
             }
             return;
         }
@@ -5412,6 +5721,11 @@ namespace lfs::training {
                 .arm_after_snapshot(iteration);
             retained_source = retained_project_source_;
         }
+        // Before the writer starts, which queues the save's end once it is written.
+        const auto save_ctx =
+            save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind);
+        ControlBoundary::instance().notify(ControlHook::SaveStart, save_ctx);
+
         project_writer_done_.store(
             false, std::memory_order_release);
         project_writer_in_flight_.store(
@@ -5421,7 +5735,7 @@ namespace lfs::training {
         try {
             project_writer_thread_ = std::jthread(
                 [this, path, chapters, cpu_state, headless_source_path,
-                 request_id, write_kind,
+                 request_id, write_kind, save_ctx,
                  base_explicit_commit_uuid,
                  autosave_sequence,
                  retained_source,
@@ -5444,6 +5758,8 @@ namespace lfs::training {
                             background_priority));
                     }
 #endif
+                    const auto save_began = std::chrono::steady_clock::now();
+                    std::uint64_t written_generation = 0;
                     auto writer_result =
                         [&]()
                         -> lfs::Result<
@@ -6158,6 +6474,7 @@ namespace lfs::training {
                             if (!live_project_path_ || live_project_path_->lexically_normal() == path.lexically_normal())
                                 retained_project_source_ = std::make_shared<lfs::io::project::ProjectReader>(document->source_reader()->share());
                         }
+                        written_generation = saved->generation;
                         LOG_INFO(
                             "Background .licht {} complete: {} "
                             "generation={} snapshot={} rewritten={} "
@@ -6180,6 +6497,10 @@ namespace lfs::training {
                         return captured->metrics;
                     }();
 
+                    const auto save_end = ended_save(
+                        save_ctx, writer_result.has_value(),
+                        writer_result ? std::string{} : save_error_text(writer_result.error()),
+                        written_generation, path, save_began);
                     {
                         std::lock_guard lock(
                             project_snapshot_mutex_);
@@ -6216,6 +6537,16 @@ namespace lfs::training {
                                 record_project_at_iteration_failure_locked(chapters->iteration, path,
                                                                            last_project_writer_error_);
                         }
+                        // Under the lock that publishes the outcome, and before the flags say the
+                        // writer is done: whoever sees this save finished, or starts the next
+                        // one, finds this save's end already queued.
+                        ControlBoundary::instance().notify(ControlHook::SaveEnd, save_end);
+                        project_writer_in_flight_.store(
+                            false,
+                            std::memory_order_release);
+                        project_writer_done_.store(
+                            true,
+                            std::memory_order_release);
                     }
                     if (!writer_result) {
                         LOG_ERROR(
@@ -6225,18 +6556,18 @@ namespace lfs::training {
                             lfs::format_for_developer(
                                 writer_result.error()));
                     }
-                    project_writer_in_flight_.store(
-                        false,
-                        std::memory_order_release);
-                    project_writer_done_.store(
-                        true,
-                        std::memory_order_release);
                 });
         } catch (const std::exception& error) {
+            // The flags first: they must not stay "in flight" if building the end fails too.
             project_writer_in_flight_.store(
                 false, std::memory_order_release);
             project_writer_done_.store(
                 true, std::memory_order_release);
+            ControlBoundary::instance().notify(
+                ControlHook::SaveEnd,
+                ended_save(save_ctx, false,
+                           std::string("Failed to start .licht project writer: ") + error.what(),
+                           0, path, std::chrono::steady_clock::now()));
             const std::lock_guard lock(
                 project_snapshot_mutex_);
             fail_project_request_locked(
@@ -6320,6 +6651,8 @@ namespace lfs::training {
                !stop_requested_.load(std::memory_order_acquire) &&
                !stop_token.stop_requested()) {
             consume_requested_project_snapshot(project_snapshot_iteration());
+            // Paused, the step's end, where its save hooks run, is not reached.
+            run_save_hooks();
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             handle_control_requests(iteration, stop_token);
         }
@@ -6880,6 +7213,8 @@ namespace lfs::training {
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     consume_requested_project_snapshot(
                         project_snapshot_iteration());
+                    // Paused, the step's end, where its save hooks run, is not reached.
+                    run_save_hooks();
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     handle_control_requests(iter, stop_token);
                 }
@@ -7687,6 +8022,18 @@ namespace lfs::training {
                                 roi_report_weight = roi_report_weight_map_;
                             }
                         }
+                    }
+                    if (const auto* wedges = corner_wedges_of(*cam, source_gt)) {
+                        const int x0 = fast_ctx ? fast_ctx->tile_x_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_x_offset : 0);
+                        const int y0 = fast_ctx ? fast_ctx->tile_y_offset
+                                                : (gsplat_ctx ? gsplat_ctx->render_tile_y_offset : 0);
+                        const auto outside_wedges = corner_wedge_weight(*wedges, x0, y0, output.width, output.height);
+                        roi_weight = roi_weight.is_valid() ? roi_weight * outside_wedges : outside_wedges;
+                        if (roi_report_weight.is_valid())
+                            roi_report_weight = roi_report_weight * outside_wedges;
+                        if (color_variance.weight > 0.0f)
+                            color_variance.pixel_weight = roi_weight;
                     }
 
                     current_phase = StepPhase::Loss;
@@ -9335,6 +9682,8 @@ namespace lfs::training {
                         if (bilateral_grid_ && step_params.bilateral_grid_active()) {
                             bilateral_grid_->log_eval_diagnostics();
                         }
+                        if (!metrics.cancelled)
+                            latest_evaluation_ = std::move(metrics);
                         // B2: retain only the current active shape after evaluation.
                         photometric_loss_.arena().shrink_to_required();
                     }
@@ -9490,9 +9839,12 @@ namespace lfs::training {
                             !(popspa_enabled() && target > get_regular_iterations()) &&
                             int64_t{iter} + 1 == target &&
                             !prepared_project_snapshot_) {
+                            // Prepared again at the target if refused here.
                             prepare_project_snapshot_at_safe_point(
                                 target,
-                                project_hook_destination);
+                                project_hook_destination, {}, 0,
+                                ProjectSnapshotWriteKind::Explicit, {}, 0,
+                                /*retried_if_refused=*/true);
                         }
                         if (iter == target) {
                             // The explicit request consumed above may have started
@@ -9664,6 +10016,7 @@ namespace lfs::training {
         LOG_INFO("{}", metrics.to_string());
         for (const auto& line : metrics.mask_set_summaries())
             LOG_INFO("{}", line);
+        latest_evaluation_ = std::move(metrics);
         photometric_loss_.arena().shrink_to_required();
     }
 
@@ -9725,6 +10078,24 @@ namespace lfs::training {
                 .user_message = "Trainer not initialized. Call initialize() before train().",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             })));
+        }
+
+        if (const auto warning = params_.mrnf_iteration_warning())
+            LOG_WARN("{}", *warning);
+
+        // Session colors park a finished run's moments on the host, and a failed return leaves them there.
+        if (auto& optimizer = strategy_->get_optimizer(); optimizer.moments_on_host()) {
+            try {
+                optimizer.move_moments_to(lfs::core::Device::CUDA);
+            } catch (const std::exception& e) {
+                return lfs::Status::failure(attach_train_stamp(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "The optimizer's moments are on the host and could not return to the device.",
+                    .detail = e.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                })));
+            }
         }
 
         // An existing --save-project-at-iter file fails the run before it trains.
@@ -10385,6 +10756,9 @@ namespace lfs::training {
             : user_stopped
                 ? lfs::io::project::TrainingFinishReason::UserStopped
                 : lfs::io::project::TrainingFinishReason::Completed;
+        // A failed step leaves its hooks queued: they come before the terminal saves' hooks.
+        lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
+        lfs::training::ControlBoundary::instance().drain_callbacks();
         // A save-project-at-iter capture that needed replan is re-queued for
         // the next post-step. When the target is the final iteration there is
         // no next post-step; drain here (layout is stable) before the terminal save.
@@ -10612,6 +10986,8 @@ namespace lfs::training {
                                  lfs::format_for_developer(written.error()));
                 }
             }
+            if (auto written = write_capture_sessions_report(); !written)
+                LOG_WARN("Capture sessions not written: {}", lfs::format_for_developer(written.error()));
             if (progress_ && strategy_) {
                 progress_->print_final_summary(static_cast<int>(strategy_->get_model().size()),
                                                terminal_iteration, user_stopped);
@@ -10824,6 +11200,7 @@ namespace lfs::training {
         capture_project_snapshot_at_safe_point(
             iteration);
         finish_project_writer();
+        run_save_hooks();
 
         std::lock_guard lock(project_snapshot_mutex_);
         if (!last_project_writer_error_.empty()) {
@@ -10906,6 +11283,19 @@ namespace lfs::training {
             last_project_writer_error_.empty() ? "the snapshot was not captured" : last_project_writer_error_);
     }
 
+    void Trainer::reset_evaluation_appearance() {
+        if (!evaluator_)
+            return;
+        if (!params_.optimization.ppisp_active() || !ppisp_ || !ppisp_->isFinalized()) {
+            evaluator_->set_appearance({});
+            return;
+        }
+        evaluator_->set_appearance([this, cache = std::make_shared<HoldoutAppearanceCache>()](
+                                       const core::Tensor& rgb, const core::Camera& cam) {
+            return applyPPISPForEval(rgb, cam, cache.get());
+        });
+    }
+
     void Trainer::log_eval_appearance() const {
         if (!evaluator_->has_appearance())
             return;
@@ -10917,7 +11307,7 @@ namespace lfs::training {
     }
 
     lfs::core::Tensor Trainer::applyPPISPForEval(const lfs::core::Tensor& rgb,
-                                                 const lfs::core::Camera& cam) const {
+                                                 const lfs::core::Camera& cam, HoldoutAppearanceCache* cache) const {
         eval_ppisp_applied_.fetch_add(1, std::memory_order_relaxed);
 
         const auto params = getParams();
@@ -10954,17 +11344,14 @@ namespace lfs::training {
 
         if (params.optimization.ppisp_holdout_appearance == core::param::PPISPHoldoutAppearance::Nearest &&
             train_dataset_) {
-            std::vector<HoldoutAppearanceFrame> capture;
-            for (const auto& frame : train_dataset_->get_cameras())
-                if (ppisp_->is_known_frame(frame->uid()))
-                    capture.push_back({frame.get(), true});
-            if (val_dataset_)
-                for (const auto& frame : val_dataset_->get_cameras())
-                    capture.push_back({frame.get(), false});
-            if (const auto selection = select_holdout_appearance(std::move(capture), cam)) {
+            std::optional<HoldoutAppearanceCache> temporary;
+            if (!cache)
+                cache = &temporary.emplace();
+            const auto [selection, delta] = cache->select(*this, cam, params.optimization.ppisp_exposure_from_exif);
+            if (selection) {
                 eval_ppisp_nearest_.fetch_add(1, std::memory_order_relaxed);
-                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id,
-                                                         selection->left_uid, selection->right_uid, selection->fraction);
+                return ppisp_->apply_interpolated_frames(rgb_chw, selection->camera_id, selection->left_uid,
+                                                         selection->right_uid, selection->fraction, delta);
             }
         }
 
@@ -11189,6 +11576,8 @@ namespace lfs::training {
         if (!result) {
             return result;
         }
+        // The checkpoint committed its PPISP weights, even if later model setup fails.
+        reset_evaluation_appearance();
         {
             std::lock_guard lock(params_mutex_);
             depth_anchor_seed_ = params_.depth_anchor_seed_v1;
