@@ -128,6 +128,7 @@ namespace lfs::training {
         opt.normal_loss_weight = 0.0f;
         opt.normal_consistency_weight = 0.0f;
         opt.normal_flatten_weight = 0.0f;
+        opt.depth_coherence_reg = 0.0f;
         opt.ppisp_use_controller = false;
         opt.ppisp_freeze_gaussians_on_distill = false;
         return opt;
@@ -275,6 +276,8 @@ namespace lfs::training {
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
                     else if (params_.optimization.bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
+                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skybox)
+                        image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
                     if (params_.optimization.gut) {
                         auto rendered = gsplat_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,
                                                                  1.0f, params_.optimization.mip_filter, GsplatRenderMode::RGB, true, image_bg);

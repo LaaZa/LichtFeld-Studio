@@ -381,6 +381,7 @@
     "file.browse_projects": "Sfoglia progetti…",
     "file.export_menu": "Esporta",
     "file.export_scene": "Scena…",
+    "file.export_collision": "Collisione…",
     "file.open_gallery": "Apri galleria",
     "file.project_maintenance": "Manutenzione progetto",
     "view.split_view": "Vista divisa",
@@ -820,6 +821,7 @@
     "options.bg.modulation": "Modulazione",
     "options.bg.image": "Immagine",
     "options.bg.random": "Casuale",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Cancella",
     "button.switch_edit_mode": "Modalità Modifica",
     "tooltip": {
@@ -881,7 +883,8 @@
           "color": "Usa il colore di sfondo fisso selezionato. Ideale con uno sfondo noto e coerente o per training prevedibile.",
           "modulation": "Varia uno sfondo RGB solido con colori sinusoidali durante i passi. Usalo per evitare che aree vuote/trasparenti si fissino su un colore, senza rumore completo.",
           "image": "Usa l immagine di sfondo selezionata. Ideale quando il training deve corrispondere a una background plate nota.",
-          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso."
+          "random": "Genera rumore RGB per pixel a ogni passo. Usalo per impedire fortemente che regioni trasparenti si adattino a uno sfondo fisso.",
+          "skybox": "Apprende un cielo liscio dalla direzione del raggio dietro la scena. Usalo per riprese all'aperto, così cielo e sfondo lontano sono modellati dallo sfondo invece che da splat fluttuanti."
         },
         "resize_factor": {
           "1": "Allena alla risoluzione originale dell'immagine",
@@ -989,6 +992,8 @@
     "rename_conflict_message": "Un altro elemento della scena si chiama già '{}'. Scegli Rinomina per continuare la modifica oppure Annulla per mantenere il nome attuale.",
     "duplicate": "Duplica",
     "save_to_disk": "Salva su disco",
+    "compare_left": "Confronta a sinistra",
+    "compare_right": "Confronta a destra",
     "go_to_camera_view": "Vai alla Vista Fotocamera",
     "fit_to_scene": "Adatta alla Scena",
     "fit_to_scene_trimmed": "Adatta alla Scena (Ritagliato)",
@@ -1413,7 +1418,7 @@
     "enable_crop_polygon": "Attiva poligono di ritaglio",
     "invert_crop": "Inverti ritaglio",
     "roi_ellipsoid_unsupported": "Gli ellissoidi non sono supportati come ROI di addestramento. Scegli una scatola o un poligono.",
-    "crop_roi_settings": "Impostazioni ROI di ritaglio",
+    "crop_roi_settings": "Impostazioni ROI",
     "rejected_splat_lr_scale": "Scala LR degli splat esclusi",
     "outside_roi_loss_weight": "Peso della loss fuori dalla ROI",
     "roi_growth_inside": "Crescita dentro il ROI",
@@ -1694,7 +1699,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Renderizza con un colore di sfondo uniforme",
-        "equirect": "Renderizza con una mappa ambientale HDR a 360°"
+        "equirect": "Renderizza con una mappa ambientale HDR a 360°",
+        "skybox": "Renderizza con la skybox in armoniche sferiche appresa in addestramento"
       },
       "environment_map_preset": {
         "kloofendal": "Integrato: Kloofendal Pure Sky",
@@ -2199,6 +2205,13 @@
     "sam_proposal_expired": "La proposta selezionata non è più attuale. Genera una nuova proposta.",
     "sam_write_failed": "Impossibile codificare la maschera.",
     "sam_shutting_down": "Il servizio di anteprima SAM si sta chiudendo.",
+    "sam_method_subject": "Soggetto",
+    "sam_semantic_search_range": "Cerca nell’intervallo",
+    "sam_semantic_range_heading": "Ricerca su un intervallo",
+    "sam_semantic_range_hint": "Cerca in ogni fotogramma, inclusi gli oggetti che compaiono dopo. Mantiene fotogrammi approvati e fotogrammi chiave.",
+    "sam_stop_search": "Interrompi ricerca",
+    "sam_range_protected": "Tutti i fotogrammi nell’intervallo sono approvati o fotogrammi chiave.",
+    "sam_searched": "Ricerca completata. Controlla le proposte.",
     "sam_method_manual": "Punti e riquadro",
     "sam_semantic_heading": "Testo e categorie",
     "sam_semantic_descriptions": "Descrizioni personalizzate",
@@ -2328,8 +2341,8 @@
     "sam_reverse": "Indietro",
     "sam_approve": "Approva questo frame",
     "sam_approve_range": "Approva intervallo…",
-    "sam_approve_range_hint": "Frame {first}–{last}\n\nMaschere da approvare: {count}\nBassa confidenza del modello: {uncertain}\nSenza proposta: {missing} (restano non approvati)\n\nApprova dopo aver controllato le maschere. L’approvazione è annullabile.",
-    "sam_range_missing": "Nessuna proposta di maschera in questo intervallo. Esegui il tracking del soggetto prima di approvarlo.",
+    "sam_approve_range_hint": "Fotogrammi {first}–{last}\n\nMaschere da approvare: {count}\nBassa confidenza del modello: {uncertain}\nNessun oggetto trovato: {empty} (restano non approvati)\nSenza proposta: {missing} (restano non approvati)\n\nControlla le maschere prima di approvare. Puoi annullare l’approvazione.",
+    "sam_range_missing": "Nessuna proposta nell’intervallo. Genera le maschere prima di approvare.",
     "sam_revoke": "Revoca approvazione",
     "sam_track": "Traccia soggetto",
     "sam_stop_tracking": "Ferma tracciamento",
@@ -3078,6 +3091,7 @@
     "search_annotations": "Cerca annotazioni...",
     "solid_color": "Colore uniforme",
     "equirectangular_hdri": "HDRI equirettangolare",
+    "skybox": "Skybox",
     "off": "Disattivato",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

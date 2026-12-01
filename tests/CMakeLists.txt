@@ -309,6 +309,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_sdl_rml_key_mapping.cpp
         test_rml_form_control_layout.cpp
         test_histogram_layout.cpp
+        test_python_console_toolbar_layout.cpp
         test_image_preview_layout.cpp
         test_preview_texture_status.cpp
     )
@@ -948,6 +949,8 @@ set(TEST_FILES
     test_tensor_lazy_stateful_ops.cpp
     test_fastgs_kernels.cpp
     test_calibration_correction.cpp
+    test_background_sh.cpp
+    test_skybox_shell.cpp
     test_camera_pose_gradient.cpp
     test_ray_depth_step.cpp
     test_color_variance.cpp
@@ -1012,6 +1015,7 @@ set(TEST_FILES
     test_normal_prior_decode.cpp
     test_prior_own_size.cpp
     test_normal_auto_generate.cpp
+    test_sidecar_discovery.cpp
     test_lens_priors.cpp
     test_metrics_evaluator.cpp
     test_metrics_eval_mask.cpp
@@ -1094,6 +1098,7 @@ set(TEST_FILES
     test_mesh_loader.cpp
     test_colmap_image_layout.cpp
     test_missing_dataset_images.cpp
+    test_opf_loader.cpp
     test_colmap_points3d_text.cpp
     test_colmap_binary_error_taxonomy.cpp
     test_colmap_binary_parallel_parse.cpp

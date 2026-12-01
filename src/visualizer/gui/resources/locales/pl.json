@@ -368,6 +368,7 @@
     "file.browse_projects": "Przeglądaj projekty…",
     "file.export_menu": "Eksportuj",
     "file.export_scene": "Scena…",
+    "file.export_collision": "Kolizja…",
     "file.open_gallery": "Otwórz galerię",
     "file.project_maintenance": "Konserwacja projektu",
     "view.split_view": "Widok podzielony",
@@ -807,6 +808,7 @@
     "options.bg.modulation": "Modulacja",
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -868,7 +870,8 @@
           "color": "Uzywa wybranego stalego koloru tla. Najlepsze przy znanym, spojnym tle albo przewidywalnym treningu.",
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
-          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla."
+          "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
+          "skybox": "Uczy gladkiego nieba z kierunku promienia za scena. Używaj przy zdjeciach plenerowych, aby niebo i dalekie tlo modelowalo tlo zamiast unoszacych sie splatow."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",
@@ -976,6 +979,8 @@
     "rename_conflict_message": "Inny element sceny ma już nazwę '{}'. Wybierz Zmień nazwę, aby kontynuować edycję, lub Anuluj, aby zachować obecną nazwę.",
     "duplicate": "Duplikuj",
     "save_to_disk": "Zapisz na dysk",
+    "compare_left": "Porównaj po lewej",
+    "compare_right": "Porównaj po prawej",
     "go_to_camera_view": "Przejdź do Widoku Kamery",
     "fit_to_scene": "Dopasuj do Sceny",
     "fit_to_scene_trimmed": "Dopasuj do Sceny (Przycięty)",
@@ -1400,7 +1405,7 @@
     "enable_crop_polygon": "Włącz wielokąt przycinania",
     "invert_crop": "Odwróć przycinanie",
     "roi_ellipsoid_unsupported": "Elipsoida nie jest obsługiwana jako ROI treningu. Zmień ją na prostopadłościan lub wielokąt.",
-    "crop_roi_settings": "Ustawienia ROI przycinania",
+    "crop_roi_settings": "Ustawienia ROI",
     "rejected_splat_lr_scale": "Skala LR odrzuconych splatów",
     "outside_roi_loss_weight": "Waga straty poza ROI",
     "roi_growth_inside": "Wzrost wewnątrz ROI",
@@ -1681,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Renderuj z jednolitym kolorem tła",
-        "equirect": "Renderuj z mapą środowiska HDR 360°"
+        "equirect": "Renderuj z mapą środowiska HDR 360°",
+        "skybox": "Renderuj z wyuczonym podczas treningu skyboxem harmonik sferycznych"
       },
       "environment_map_preset": {
         "kloofendal": "Wbudowany: Kloofendal Pure Sky",
@@ -2186,6 +2192,13 @@
     "sam_proposal_expired": "Wybrana propozycja jest już nieaktualna. Wygeneruj nową propozycję.",
     "sam_write_failed": "Nie można zakodować maski.",
     "sam_shutting_down": "Usługa podglądu SAM jest zamykana.",
+    "sam_method_subject": "Obiekt",
+    "sam_semantic_search_range": "Szukaj w zakresie",
+    "sam_semantic_range_heading": "Wyszukiwanie w przedziale",
+    "sam_semantic_range_hint": "Przeszukaj każdą klatkę, również pod kątem nowo pojawiających się obiektów. Zatwierdzone klatki i klatki kluczowe pozostają bez zmian.",
+    "sam_stop_search": "Zatrzymaj wyszukiwanie",
+    "sam_range_protected": "Wszystkie klatki w tym zakresie są zatwierdzone lub są klatkami kluczowymi.",
+    "sam_searched": "Wyszukiwanie zakończone. Sprawdź propozycje.",
     "sam_method_manual": "Punkty i prostokąt",
     "sam_semantic_heading": "Tekst i kategorie",
     "sam_semantic_descriptions": "Własne opisy",
@@ -2315,8 +2328,8 @@
     "sam_reverse": "Do tyłu",
     "sam_approve": "Zatwierdź tę klatkę",
     "sam_approve_range": "Zatwierdź zakres…",
-    "sam_approve_range_hint": "Klatki {first}–{last}\n\nMaski do zatwierdzenia: {count}\nNiska pewność modelu: {uncertain}\nBez propozycji: {missing} (pozostaną niezatwierdzone)\n\nZatwierdź po sprawdzeniu masek. Zatwierdzenie można cofnąć.",
-    "sam_range_missing": "Brak propozycji masek w tym zakresie. Przeprowadź śledzenie obiektu przed zatwierdzeniem.",
+    "sam_approve_range_hint": "Klatki {first}–{last}\n\nMaski do zatwierdzenia: {count}\nNiska pewność modelu: {uncertain}\nNie znaleziono obiektów: {empty} (pozostają niezatwierdzone)\nBez propozycji: {missing} (pozostają niezatwierdzone)\n\nSprawdź maski przed zatwierdzeniem. Zatwierdzenie można cofnąć.",
+    "sam_range_missing": "Brak propozycji w tym zakresie. Wygeneruj maski przed zatwierdzeniem.",
     "sam_revoke": "Cofnij zatwierdzenie",
     "sam_track": "Śledź obiekt",
     "sam_stop_tracking": "Zatrzymaj śledzenie",
@@ -3065,6 +3078,7 @@
     "search_annotations": "Szukaj adnotacji...",
     "solid_color": "Jednolity kolor",
     "equirectangular_hdri": "HDRI ekwiprostokątne",
+    "skybox": "Skybox",
     "off": "Wył.",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

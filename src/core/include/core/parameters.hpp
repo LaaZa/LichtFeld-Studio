@@ -195,7 +195,8 @@ namespace lfs::core {
             SolidColor, // Use bg_color RGB values
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
-            Random      // Random per-pixel colors each iteration
+            Random,     // Random per-pixel colors each iteration
+            Skybox      // Learned spherical-harmonics sky of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -286,6 +287,9 @@ namespace lfs::core {
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
+            float vis_opacity_entropy_reg = 0.0f;
+            float sky_nullspace_reg = 0.0f;
+            float depth_coherence_reg = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;

@@ -368,6 +368,7 @@
     "file.browse_projects": "프로젝트 찾아보기…",
     "file.export_menu": "내보내기",
     "file.export_scene": "장면…",
+    "file.export_collision": "충돌…",
     "file.open_gallery": "갤러리 열기",
     "file.project_maintenance": "프로젝트 유지 관리",
     "view.split_view": "분할 보기",
@@ -807,6 +808,7 @@
     "options.bg.modulation": "변조",
     "options.bg.image": "이미지",
     "options.bg.random": "무작위",
+    "options.bg.skybox": "스카이박스",
     "button.clear": "지우기",
     "button.switch_edit_mode": "편집 모드",
     "tooltip": {
@@ -868,7 +870,8 @@
           "color": "선택한 fixed background color 를 사용합니다. known consistent background 가 있거나 predictable training 을 원할 때 적합합니다.",
           "modulation": "sinusoidal colors 로 solid RGB background 를 변화시킵니다. empty/transparent regions 가 하나의 fixed color 에 고정되지 않게 하고 싶지만 full noise 는 너무 강할 때 사용합니다.",
           "image": "선택한 background image 를 사용합니다. training 이 known background plate 와 맞아야 할 때 적합합니다.",
-          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다."
+          "random": "매 step pixel별 RGB noise background 를 생성합니다. transparent regions 가 어떤 fixed background 에도 fit 되지 않도록 강하게 막고 싶을 때 사용합니다.",
+          "skybox": "장면 뒤에 광선 방향에 따른 부드러운 하늘을 학습합니다. 야외 촬영에서 하늘과 먼 배경을 떠다니는 splat 대신 배경으로 표현하려면 사용합니다."
         },
         "resize_factor": {
           "1": "원본 이미지 해상도로 훈련",
@@ -976,6 +979,8 @@
     "rename_conflict_message": "다른 장면 요소의 이름이 이미 '{}'입니다. 편집을 계속하려면 이름 바꾸기를, 현재 이름을 유지하려면 취소를 선택하세요.",
     "duplicate": "복제",
     "save_to_disk": "디스크에 저장",
+    "compare_left": "왼쪽에서 비교",
+    "compare_right": "오른쪽에서 비교",
     "go_to_camera_view": "카메라 뷰로 이동",
     "fit_to_scene": "씬에 맞추기",
     "fit_to_scene_trimmed": "씬에 맞추기 (트림됨)",
@@ -1400,7 +1405,7 @@
     "enable_crop_polygon": "자르기 다각형 활성화",
     "invert_crop": "자르기 반전",
     "roi_ellipsoid_unsupported": "타원체는 학습 ROI로 지원되지 않습니다. 상자 또는 다각형으로 변경하세요.",
-    "crop_roi_settings": "자르기 ROI 설정",
+    "crop_roi_settings": "ROI 설정",
     "rejected_splat_lr_scale": "제외된 스플랫 LR 배율",
     "outside_roi_loss_weight": "ROI 외부 손실 가중치",
     "roi_growth_inside": "ROI 내부 성장",
@@ -1681,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "단색 배경으로 렌더링",
-        "equirect": "360° HDR 환경 맵으로 렌더링"
+        "equirect": "360° HDR 환경 맵으로 렌더링",
+        "skybox": "학습된 구면 조화 스카이박스를 배경으로 렌더링합니다"
       },
       "environment_map_preset": {
         "kloofendal": "내장: Kloofendal Pure Sky",
@@ -2186,6 +2192,13 @@
     "sam_proposal_expired": "선택한 후보가 더 이상 최신 상태가 아닙니다. 새 후보를 생성하세요.",
     "sam_write_failed": "마스크를 인코딩할 수 없습니다.",
     "sam_shutting_down": "SAM 미리보기 서비스를 종료하는 중입니다.",
+    "sam_method_subject": "피사체",
+    "sam_semantic_search_range": "범위에서 찾기",
+    "sam_semantic_range_heading": "구간 검색",
+    "sam_semantic_range_hint": "새로 나타나는 객체를 포함하여 모든 프레임을 검색합니다. 승인된 프레임과 키프레임은 유지됩니다.",
+    "sam_stop_search": "검색 중지",
+    "sam_range_protected": "이 구간의 모든 프레임은 승인되었거나 키프레임입니다.",
+    "sam_searched": "검색이 완료되었습니다. 제안을 검토하세요.",
     "sam_method_manual": "점과 사각형",
     "sam_semantic_heading": "텍스트 및 카테고리",
     "sam_semantic_descriptions": "직접 입력한 설명",
@@ -2315,8 +2328,8 @@
     "sam_reverse": "뒤로",
     "sam_approve": "이 프레임 승인",
     "sam_approve_range": "범위 승인…",
-    "sam_approve_range_hint": "프레임 {first}–{last}\n\n승인 대기 마스크: {count}\n모델 신뢰도가 낮은 마스크: {uncertain}\n제안 없음: {missing} (미승인 상태 유지)\n\n마스크를 확인한 후 승인하세요. 승인은 실행 취소할 수 있습니다.",
-    "sam_range_missing": "이 범위에는 마스크 제안이 없습니다. 피사체 추적을 실행한 후 승인하세요.",
+    "sam_approve_range_hint": "프레임 {first}–{last}\n\n승인 대기 마스크: {count}\n모델 신뢰도 낮음: {uncertain}\n객체를 찾지 못함: {empty} (미승인 상태 유지)\n제안 없음: {missing} (미승인 상태 유지)\n\n승인하기 전에 마스크를 확인하세요. 승인은 실행 취소할 수 있습니다.",
+    "sam_range_missing": "이 구간에 제안이 없습니다. 승인하기 전에 마스크를 생성하세요.",
     "sam_revoke": "승인 취소",
     "sam_track": "피사체 추적",
     "sam_stop_tracking": "추적 중지",
@@ -3065,6 +3078,7 @@
     "search_annotations": "주석 검색...",
     "solid_color": "단색",
     "equirectangular_hdri": "등각원통 HDRI",
+    "skybox": "스카이박스",
     "off": "끔",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

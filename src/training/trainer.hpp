@@ -5,6 +5,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
 #include "components/camera_pose_refinement.hpp"
 #include "components/capture_sessions.hpp"
@@ -21,6 +22,7 @@
 #include "core/tensor.hpp"
 #include "dataset.hpp"
 #include "io/project_recovery.hpp"
+#include "io/sidecar_discovery.hpp"
 #include "kernels/depth_loss.hpp"
 #include "kernels/gradient_residual.hpp"
 #include "kernels/thin_structure.hpp"
@@ -428,6 +430,10 @@ namespace lfs::training {
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
         const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
+        // The learned sky of --bg-mode skybox; null until a run uses that mode.
+        const BackgroundSH* getSkybox() const { return skybox_.get(); }
+        // Thread-safe host snapshot of the learned skybox coefficients for viewport rendering.
+        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot() const;
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -591,7 +597,7 @@ namespace lfs::training {
         // Returns empty tensor if no background image is set
         lfs::core::Tensor get_background_image_for_camera(int width, int height);
         void clearBackgroundImageCache();
-        lfs::core::Tensor get_edge_weight_map(int camera_uid, const lfs::core::Tensor& gt_image,
+        lfs::core::Tensor get_edge_weight_map(const lfs::core::Tensor& gt_image,
                                               const lfs::core::Tensor& photometric_mask);
         void clearEdgeWeightCache();
         core::Tensor get_thin_structure_map(int camera_uid, const core::Tensor& image, float weight,
@@ -608,6 +614,17 @@ namespace lfs::training {
         void release_training_transient_state_at_boundary();
 
         lfs::core::Tensor get_random_background_for_camera(int width, int height, int iteration);
+
+        BackgroundSH& ensure_skybox();
+        void publish_skybox_snapshot();
+        void clear_skybox_snapshot();
+        // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
+        [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
+            lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
+        // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
+        // `iteration` instead, which keeps the object from turning transparent.
+        lfs::core::Tensor get_skybox_background_for_camera(const lfs::core::Camera& camera, int iteration,
+                                                           const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
@@ -706,7 +723,8 @@ namespace lfs::training {
             const lfs::core::Tensor& structure_map = {},
             int iteration = 0, CalibrationCorrection* fit = nullptr);
 
-        // Validate masks exist for all cameras when mask mode is enabled
+        // Refresh and validate masks exist for all cameras when mask mode is enabled
+        lfs::Status refresh_masks_from_dataset();
         std::expected<void, std::string> validate_masks();
 
         // Returns GPU tensor for loss (avoid sync!)
@@ -914,6 +932,7 @@ namespace lfs::training {
         mutable std::mutex params_mutex_;
         lfs::core::param::TrainingParameters params_;
         std::optional<lfs::core::param::TrainingParameters> pending_params_;
+        lfs::io::MaskDiscoveryCache mask_discovery_cache_;
         lfs::core::SplatTensorAllocator splat_tensor_allocator_;
 
         lfs::core::Tensor background_{};
@@ -930,6 +949,14 @@ namespace lfs::training {
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
         lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
+        std::unique_ptr<BackgroundSH> skybox_;
+        lfs::core::Tensor skybox_bg_buffer_{};
+        lfs::core::Tensor eval_skybox_bg_buffer_{};
+        lfs::core::Tensor skybox_black_bg_{};
+        mutable std::mutex skybox_snapshot_mutex_;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_snapshot_;
+        std::uint64_t skybox_snapshot_revision_ = 0;
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
         std::shared_ptr<CameraLossHeatmapState> camera_loss_heatmap_;
@@ -1141,19 +1168,6 @@ namespace lfs::training {
 
         // Reusable buffer for Sobel edge map (lfs edge-importance densification)
         core::Tensor edge_map_buffer_;
-        struct EdgeWeightCacheEntry {
-            core::Tensor tensor;
-            size_t height = 0;
-            size_t width = 0;
-            size_t allocation_bytes = 0;
-            uint64_t preprocessing_generation = 0;
-            uint64_t last_used = 0;
-        };
-        static constexpr size_t EDGE_WEIGHT_CACHE_MAX_ENTRIES = 32;
-        static constexpr size_t EDGE_WEIGHT_CACHE_BUDGET_BYTES = 40ULL * 1024 * 1024;
-        std::unordered_map<int, EdgeWeightCacheEntry> edge_weight_cache_;
-        size_t edge_weight_cache_bytes_ = 0;
-        uint64_t edge_weight_cache_clock_ = 0;
         uint64_t edge_weight_preprocessing_generation_ = 0;
         bool edge_weight_scoring_active_ = false;
         bool composite_target_alpha_ = false;

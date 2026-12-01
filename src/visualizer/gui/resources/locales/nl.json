@@ -368,6 +368,7 @@
     "file.browse_projects": "Projecten bladeren…",
     "file.export_menu": "Exporteren",
     "file.export_scene": "Scène…",
+    "file.export_collision": "Botsing…",
     "file.open_gallery": "Galerij openen",
     "file.project_maintenance": "Projectonderhoud",
     "view.split_view": "Gesplitste weergave",
@@ -807,6 +808,7 @@
     "options.bg.modulation": "Modulatie",
     "options.bg.image": "Afbeelding",
     "options.bg.random": "Willekeurig",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Wissen",
     "button.switch_edit_mode": "Bewerkingsmodus",
     "tooltip": {
@@ -868,7 +870,8 @@
           "color": "Gebruikt de geselecteerde vaste achtergrondkleur. Het beste bij een bekende, consistente achtergrond of voorspelbare training.",
           "modulation": "Varieert een solide RGB-achtergrond met sinusvormige kleuren. Gebruik wanneer lege/transparante gebieden niet op een vaste kleur mogen vastlopen, maar volledige ruis te agressief is.",
           "image": "Gebruikt de geselecteerde achtergrondafbeelding. Het beste wanneer training moet aansluiten op een bekende background plate.",
-          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten."
+          "random": "Genereert elke stap per-pixel RGB-ruis. Gebruik wanneer je sterk wilt voorkomen dat transparante regio’s op een vaste achtergrond fitten.",
+          "skybox": "Leert een gladde lucht uit de straalrichting achter de scène. Gebruik bij buitenopnamen, zodat lucht en verre achtergrond door de achtergrond worden gemodelleerd in plaats van door zwevende splats."
         },
         "resize_factor": {
           "1": "Trainen op originele afbeeldingsresolutie",
@@ -976,6 +979,8 @@
     "rename_conflict_message": "Een ander scène-element heet al '{}'. Kies Hernoemen om verder te bewerken of Annuleren om de huidige naam te behouden.",
     "duplicate": "Dupliceren",
     "save_to_disk": "Opslaan naar schijf",
+    "compare_left": "Links vergelijken",
+    "compare_right": "Rechts vergelijken",
     "go_to_camera_view": "Ga naar Camera Weergave",
     "fit_to_scene": "Aanpassen aan Scène",
     "fit_to_scene_trimmed": "Aanpassen aan Scène (Bijgesneden)",
@@ -1400,7 +1405,7 @@
     "enable_crop_polygon": "Bijsnijpolygoon inschakelen",
     "invert_crop": "Bijsnijden omkeren",
     "roi_ellipsoid_unsupported": "Een ellipsoïde wordt niet ondersteund als trainings-ROI. Kies een box of polygoon.",
-    "crop_roi_settings": "Instellingen voor bijsnij-ROI",
+    "crop_roi_settings": "ROI-instellingen",
     "rejected_splat_lr_scale": "LR-schaal voor afgewezen splats",
     "outside_roi_loss_weight": "Verliesgewicht buiten ROI",
     "roi_growth_inside": "Groei binnen de ROI",
@@ -1681,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Renderen met effen achtergrondkleur",
-        "equirect": "Renderen met 360° HDR-omgevingskaart"
+        "equirect": "Renderen met 360° HDR-omgevingskaart",
+        "skybox": "Renderen met de tijdens training geleerde sferische-harmonische skybox"
       },
       "environment_map_preset": {
         "kloofendal": "Ingebouwd: Kloofendal Pure Sky",
@@ -2186,6 +2192,13 @@
     "sam_proposal_expired": "Het geselecteerde voorstel is niet meer actueel. Genereer een nieuw voorstel.",
     "sam_write_failed": "Het masker kan niet worden gecodeerd.",
     "sam_shutting_down": "De SAM-voorbeelddienst wordt afgesloten.",
+    "sam_method_subject": "Onderwerp",
+    "sam_semantic_search_range": "Zoeken in bereik",
+    "sam_semantic_range_heading": "Een interval doorzoeken",
+    "sam_semantic_range_hint": "Doorzoek elk frame, ook op nieuw verschijnende objecten. Goedgekeurde frames en sleutelframes blijven behouden.",
+    "sam_stop_search": "Zoeken stoppen",
+    "sam_range_protected": "Alle frames in dit bereik zijn goedgekeurd of sleutelframes.",
+    "sam_searched": "Zoeken voltooid. Controleer de voorstellen.",
     "sam_method_manual": "Punten en rechthoek",
     "sam_semantic_heading": "Tekst en categorieën",
     "sam_semantic_descriptions": "Eigen beschrijvingen",
@@ -2315,8 +2328,8 @@
     "sam_reverse": "Achteruit",
     "sam_approve": "Dit frame goedkeuren",
     "sam_approve_range": "Bereik goedkeuren…",
-    "sam_approve_range_hint": "Frames {first}–{last}\n\nMaskers voor goedkeuring: {count}\nLage modelzekerheid: {uncertain}\nZonder voorstel: {missing} (blijven niet goedgekeurd)\n\nKeur goed na controle van de maskers. Goedkeuring kan ongedaan worden gemaakt.",
-    "sam_range_missing": "Geen maskervoorstellen in dit bereik. Volg het onderwerp voordat je het goedkeurt.",
+    "sam_approve_range_hint": "Frames {first}–{last}\n\nGoed te keuren maskers: {count}\nLage modelzekerheid: {uncertain}\nGeen objecten gevonden: {empty} (blijven niet goedgekeurd)\nZonder voorstel: {missing} (blijven niet goedgekeurd)\n\nControleer de maskers voordat u ze goedkeurt. Goedkeuring kan ongedaan worden gemaakt.",
+    "sam_range_missing": "Geen voorstellen in dit bereik. Genereer maskers voordat u ze goedkeurt.",
     "sam_revoke": "Goedkeuring intrekken",
     "sam_track": "Onderwerp volgen",
     "sam_stop_tracking": "Volgen stoppen",
@@ -3065,6 +3078,7 @@
     "search_annotations": "Annotaties zoeken...",
     "solid_color": "Effen kleur",
     "equirectangular_hdri": "Equirectangulaire HDRI",
+    "skybox": "Skybox",
     "off": "Uit",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

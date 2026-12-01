@@ -377,6 +377,7 @@
     "file.browse_projects": "Browse Projects…",
     "file.export_menu": "Export",
     "file.export_scene": "Scene…",
+    "file.export_collision": "Collision…",
     "file.open_gallery": "Open Gallery",
     "file.project_maintenance": "Project Maintenance",
     "view.split_view": "Split View",
@@ -816,6 +817,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Image",
     "options.bg.random": "Random",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Clear",
     "button.switch_edit_mode": "Edit Mode",
     "tooltip": {
@@ -877,7 +879,8 @@
           "color": "Use the selected fixed background color. Best when the dataset has a known, consistent background or you want predictable training.",
           "modulation": "Vary a solid RGB background over training steps using sinusoidal colors. Use when empty or transparent regions should not settle on one fixed color, but full noise would be too aggressive.",
           "image": "Use the selected background image. Best when training should match a known background plate.",
-          "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background."
+          "random": "Generate a per-pixel RGB noise background each step. Use when you strongly want to prevent transparent regions from fitting any fixed background.",
+          "skybox": "Learn a smooth sky from the ray direction behind the scene. Use for outdoor captures, so sky and distant background are modelled by the background instead of by floating splats."
         },
         "resize_factor": {
           "1": "Train at original image resolution",
@@ -985,6 +988,8 @@
     "rename_conflict_message": "Another scene element is already named '{}'. Choose Rename to continue editing or Cancel to keep the current name.",
     "duplicate": "Duplicate",
     "save_to_disk": "Save to Disk",
+    "compare_left": "Compare Left",
+    "compare_right": "Compare Right",
     "go_to_camera_view": "Go to Camera View",
     "fit_to_scene": "Fit to Scene",
     "fit_to_scene_trimmed": "Fit to Scene (Trimmed)",
@@ -1411,7 +1416,7 @@
     "enable_crop_polygon": "Enable Crop Polygon",
     "invert_crop": "Invert Crop",
     "roi_ellipsoid_unsupported": "Ellipsoid is not supported as a training ROI. Change it to a box or polygon.",
-    "crop_roi_settings": "Crop ROI Settings",
+    "crop_roi_settings": "ROI Settings",
     "rejected_splat_lr_scale": "Rejected splat LR scale",
     "outside_roi_loss_weight": "Outside ROI loss weight",
     "roi_growth_inside": "ROI growth inside",
@@ -1692,7 +1697,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Render with a flat background color",
-        "equirect": "Render with a 360° HDR environment map"
+        "equirect": "Render with a 360° HDR environment map",
+        "skybox": "Render with the learned spherical-harmonics skybox from training"
       },
       "environment_map_preset": {
         "kloofendal": "Built-in: Kloofendal Pure Sky",
@@ -2197,6 +2203,13 @@
     "sam_proposal_expired": "The selected proposal is no longer current. Generate a new proposal.",
     "sam_write_failed": "Unable to encode the mask.",
     "sam_shutting_down": "The SAM preview service is shutting down.",
+    "sam_method_subject": "Subject",
+    "sam_semantic_search_range": "Find in range",
+    "sam_semantic_range_heading": "Search an interval",
+    "sam_semantic_range_hint": "Search every frame, including newly appearing objects. Approved frames and keyframes are kept.",
+    "sam_stop_search": "Stop search",
+    "sam_range_protected": "All frames in this range are approved or keyframes.",
+    "sam_searched": "Search complete. Review the proposals.",
     "sam_method_manual": "Points and box",
     "sam_semantic_heading": "Text and categories",
     "sam_semantic_descriptions": "Custom descriptions",
@@ -2326,8 +2339,8 @@
     "sam_reverse": "Backward",
     "sam_approve": "Approve this frame",
     "sam_approve_range": "Approve range…",
-    "sam_approve_range_hint": "Frames {first}–{last}\n\nMasks awaiting approval: {count}\nLow model confidence: {uncertain}\nWithout a proposal: {missing} (remain unapproved)\n\nApprove after checking the masks. Approval can be undone.",
-    "sam_range_missing": "No mask proposals in this range. Track the subject before approving it.",
+    "sam_approve_range_hint": "Frames {first}–{last}\n\nMasks awaiting approval: {count}\nLow model confidence: {uncertain}\nNo objects found: {empty} (remain unapproved)\nWithout a proposal: {missing} (remain unapproved)\n\nCheck the masks before approving. Approval can be undone.",
+    "sam_range_missing": "No proposals in this range. Generate masks before approving.",
     "sam_revoke": "Revoke approval",
     "sam_track": "Track subject",
     "sam_stop_tracking": "Stop tracking",
@@ -3077,6 +3090,7 @@
     "search_annotations": "Search annotations...",
     "solid_color": "Solid Color",
     "equirectangular_hdri": "Equirectangular HDRI",
+    "skybox": "Skybox",
     "off": "Off",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

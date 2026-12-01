@@ -368,6 +368,7 @@
     "file.browse_projects": "Projekte durchsuchen…",
     "file.export_menu": "Exportieren",
     "file.export_scene": "Szene…",
+    "file.export_collision": "Kollision…",
     "file.open_gallery": "Galerie öffnen",
     "file.project_maintenance": "Projektwartung",
     "view.split_view": "Geteilte Ansicht",
@@ -807,6 +808,7 @@
     "options.bg.modulation": "Modulation",
     "options.bg.image": "Bild",
     "options.bg.random": "Zufällig",
+    "options.bg.skybox": "Skybox",
     "button.clear": "Löschen",
     "button.switch_edit_mode": "Bearbeitungsmodus",
     "tooltip": {
@@ -868,7 +870,8 @@
           "color": "Verwendet die ausgewählte feste Hintergrundfarbe. Am besten bei bekanntem, konsistentem Hintergrund oder für vorhersagbares Training.",
           "modulation": "Variiert einen soliden RGB-Hintergrund sinusförmig über Trainingsschritte. Nutze es, wenn leere oder transparente Bereiche nicht auf eine feste Farbe einrasten sollen, volles Rauschen aber zu stark wäre.",
           "image": "Verwendet das ausgewählte Hintergrundbild. Am besten, wenn Training zu einer bekannten Hintergrundplatte passen soll.",
-          "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen."
+          "random": "Erzeugt je Schritt pixelweises RGB-Rauschen als Hintergrund. Nutze es, um stark zu verhindern, dass transparente Bereiche auf einen festen Hintergrund passen.",
+          "skybox": "Lernt einen glatten Himmel aus der Strahlrichtung hinter der Szene. Für Außenaufnahmen, damit Himmel und ferner Hintergrund vom Hintergrund statt von schwebenden Splats dargestellt werden."
         },
         "resize_factor": {
           "1": "Mit Originalbildauflösung trainieren",
@@ -976,6 +979,8 @@
     "rename_conflict_message": "Ein anderes Szenenelement heißt bereits '{}'. Wählen Sie Umbenennen, um die Bearbeitung fortzusetzen, oder Abbrechen, um den aktuellen Namen beizubehalten.",
     "duplicate": "Duplizieren",
     "save_to_disk": "Auf Datenträger speichern",
+    "compare_left": "Links vergleichen",
+    "compare_right": "Rechts vergleichen",
     "go_to_camera_view": "Zur Kameraansicht wechseln",
     "fit_to_scene": "An Szene anpassen",
     "fit_to_scene_trimmed": "An Szene anpassen (beschnitten)",
@@ -1400,7 +1405,7 @@
     "enable_crop_polygon": "Zuschneidepolygon aktivieren",
     "invert_crop": "Zuschnitt umkehren",
     "roi_ellipsoid_unsupported": "Ellipsoide werden als Trainings-ROI nicht unterstützt. Verwenden Sie einen Quader oder ein Polygon.",
-    "crop_roi_settings": "Crop-ROI-Einstellungen",
+    "crop_roi_settings": "ROI-Einstellungen",
     "rejected_splat_lr_scale": "LR-Skalierung abgelehnter Splats",
     "outside_roi_loss_weight": "Verlustgewicht außerhalb der ROI",
     "roi_growth_inside": "ROI-Wachstum innen",
@@ -1681,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "Mit Volltonfarben-Hintergrund rendern",
-        "equirect": "Mit 360°-HDR-Umgebungsmap rendern"
+        "equirect": "Mit 360°-HDR-Umgebungsmap rendern",
+        "skybox": "Mit der im Training gelernten Sphärische-Harmonische-Skybox rendern"
       },
       "environment_map_preset": {
         "kloofendal": "Integriert: Kloofendal Pure Sky",
@@ -2186,6 +2192,13 @@
     "sam_proposal_expired": "Der ausgewählte Vorschlag ist nicht mehr aktuell. Erzeugen Sie einen neuen Vorschlag.",
     "sam_write_failed": "Die Maske konnte nicht kodiert werden.",
     "sam_shutting_down": "Der SAM-Vorschaudienst wird beendet.",
+    "sam_method_subject": "Motiv",
+    "sam_semantic_search_range": "Im Bereich suchen",
+    "sam_semantic_range_heading": "Bereich durchsuchen",
+    "sam_semantic_range_hint": "Jedes Bild durchsuchen, auch nach neu erscheinenden Objekten. Bestätigte Bilder und Schlüsselbilder bleiben erhalten.",
+    "sam_stop_search": "Suche stoppen",
+    "sam_range_protected": "Alle Bilder in diesem Bereich sind bestätigt oder Schlüsselbilder.",
+    "sam_searched": "Suche abgeschlossen. Vorschläge prüfen.",
     "sam_method_manual": "Punkte und Rahmen",
     "sam_semantic_heading": "Text und Kategorien",
     "sam_semantic_descriptions": "Eigene Beschreibungen",
@@ -2315,8 +2328,8 @@
     "sam_reverse": "Rückwärts",
     "sam_approve": "Dieses Bild bestätigen",
     "sam_approve_range": "Bereich bestätigen…",
-    "sam_approve_range_hint": "Frames {first}–{last}\n\nNoch zu bestätigende Masken: {count}\nGeringe Modellkonfidenz: {uncertain}\nOhne Vorschlag: {missing} (bleiben unbestätigt)\n\nBestätigen Sie nach Prüfung der Masken. Die Bestätigung kann rückgängig gemacht werden.",
-    "sam_range_missing": "In diesem Bereich gibt es keine Maskenvorschläge. Verfolgen Sie das Motiv vor der Bestätigung.",
+    "sam_approve_range_hint": "Bilder {first}–{last}\n\nZu bestätigende Masken: {count}\nGeringe Modellsicherheit: {uncertain}\nKeine Objekte gefunden: {empty} (bleiben unbestätigt)\nOhne Vorschlag: {missing} (bleiben unbestätigt)\n\nMasken vor dem Bestätigen prüfen. Die Bestätigung kann rückgängig gemacht werden.",
+    "sam_range_missing": "Keine Vorschläge in diesem Bereich. Vor dem Bestätigen Masken erzeugen.",
     "sam_revoke": "Bestätigung zurücknehmen",
     "sam_track": "Motiv verfolgen",
     "sam_stop_tracking": "Verfolgung stoppen",
@@ -3065,6 +3078,7 @@
     "search_annotations": "Annotationen suchen...",
     "solid_color": "Einheitliche Farbe",
     "equirectangular_hdri": "Equirectangular-HDRI",
+    "skybox": "Skybox",
     "off": "Aus",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",

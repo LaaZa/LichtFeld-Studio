@@ -368,6 +368,7 @@
     "file.browse_projects": "プロジェクトを参照…",
     "file.export_menu": "エクスポート",
     "file.export_scene": "シーン…",
+    "file.export_collision": "衝突判定…",
     "file.open_gallery": "ギャラリーを開く",
     "file.project_maintenance": "プロジェクトのメンテナンス",
     "view.split_view": "分割表示",
@@ -807,6 +808,7 @@
     "options.bg.modulation": "変調",
     "options.bg.image": "画像",
     "options.bg.random": "ランダム",
+    "options.bg.skybox": "スカイボックス",
     "button.clear": "クリア",
     "button.switch_edit_mode": "編集モード",
     "tooltip": {
@@ -868,7 +870,8 @@
           "color": "選択した固定背景色を使います。dataset に既知で一貫した背景がある場合、または予測しやすい training にしたい場合に適しています。",
           "modulation": "sinusoidal colors で solid RGB background を training step ごとに変化させます。empty/transparent area が単一色に固定されるのを避けたいが、完全な noise は強すぎる場合に使います。",
           "image": "選択した background image を使います。known background plate に training を合わせたい場合に適しています。",
-          "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。"
+          "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。",
+          "skybox": "シーンの背後に、レイ方向から滑らかな空を学習します。屋外撮影で、空や遠景を浮遊する splat ではなく背景で表現したい場合に使います。"
         },
         "resize_factor": {
           "1": "元の画像解像度で学習",
@@ -976,6 +979,8 @@
     "rename_conflict_message": "別のシーン要素に既に '{}' という名前が付いています。編集を続けるには「名前を変更」、現在の名前を維持するには「キャンセル」を選択してください。",
     "duplicate": "複製",
     "save_to_disk": "ディスクに保存",
+    "compare_left": "左で比較",
+    "compare_right": "右で比較",
     "go_to_camera_view": "カメラビューに移動",
     "fit_to_scene": "シーンにフィット",
     "fit_to_scene_trimmed": "シーンにフィット(トリム済み)",
@@ -1400,7 +1405,7 @@
     "enable_crop_polygon": "クロップポリゴンを有効化",
     "invert_crop": "クロップを反転",
     "roi_ellipsoid_unsupported": "楕円体はトレーニングROIに対応していません。ボックスまたはポリゴンに変更してください。",
-    "crop_roi_settings": "クロップ ROI 設定",
+    "crop_roi_settings": "ROI 設定",
     "rejected_splat_lr_scale": "除外スプラットの LR スケール",
     "outside_roi_loss_weight": "ROI 外の損失の重み",
     "roi_growth_inside": "ROI 内の成長",
@@ -1681,7 +1686,8 @@
     "opt": {
       "environment_mode": {
         "solid_color": "単色背景でレンダリング",
-        "equirect": "360° HDR 環境マップでレンダリング"
+        "equirect": "360° HDR 環境マップでレンダリング",
+        "skybox": "トレーニングで学習した球面調和スカイボックスを背景に描画します"
       },
       "environment_map_preset": {
         "kloofendal": "組み込み：Kloofendal Pure Sky",
@@ -2186,6 +2192,13 @@
     "sam_proposal_expired": "選択した候補は古くなっています。新しい候補を生成してください。",
     "sam_write_failed": "マスクをエンコードできません。",
     "sam_shutting_down": "SAMプレビューサービスを終了しています。",
+    "sam_method_subject": "被写体",
+    "sam_semantic_search_range": "範囲内を検索",
+    "sam_semantic_range_heading": "区間を検索",
+    "sam_semantic_range_hint": "後から現れる物体も含め、各フレームを検索します。承認済みフレームとキーフレームは保持されます。",
+    "sam_stop_search": "検索を停止",
+    "sam_range_protected": "この範囲の全フレームは承認済みかキーフレームです。",
+    "sam_searched": "検索が完了しました。候補を確認してください。",
     "sam_method_manual": "点と矩形",
     "sam_semantic_heading": "テキストとカテゴリ",
     "sam_semantic_descriptions": "自由記述",
@@ -2315,8 +2328,8 @@
     "sam_reverse": "逆方向",
     "sam_approve": "このフレームを承認",
     "sam_approve_range": "範囲を承認…",
-    "sam_approve_range_hint": "フレーム {first}～{last}\n\n承認待ちのマスク：{count}\nモデルの信頼度が低いもの：{uncertain}\n候補なし：{missing}（未承認のまま）\n\nマスクを確認してから承認してください。承認は元に戻せます。",
-    "sam_range_missing": "この範囲にはマスク候補がありません。被写体のトラッキングを実行してから承認してください。",
+    "sam_approve_range_hint": "フレーム {first}–{last}\n\n承認待ちのマスク: {count}\nモデルの信頼度が低い: {uncertain}\n物体が見つからない: {empty}（未承認のまま）\n候補なし: {missing}（未承認のまま）\n\n承認する前にマスクを確認してください。承認は取り消せます。",
+    "sam_range_missing": "この範囲に候補はありません。承認する前にマスクを生成してください。",
     "sam_revoke": "承認を取り消す",
     "sam_track": "被写体を追跡",
     "sam_stop_tracking": "追跡を停止",
@@ -3065,6 +3078,7 @@
     "search_annotations": "注釈を検索...",
     "solid_color": "単色",
     "equirectangular_hdri": "正距円筒HDRI",
+    "skybox": "スカイボックス",
     "off": "オフ",
     "grid_plane_yz": "YZ",
     "grid_plane_xz": "XZ",
