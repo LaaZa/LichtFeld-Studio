@@ -2124,6 +2124,16 @@ def open_video_file_dialog() -> str:
     Open a file dialog to select a video file. Returns empty string if cancelled.
     """
 
+def open_slam_capture_file_dialog() -> str:
+    """
+    Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
+    """
+
+def open_new_project_file_dialog(start_dir: str = '') -> str:
+    """
+    Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.
+    """
+
 def open_url(url: str) -> None:
     """Open a URL in the default browser."""
 
@@ -2974,6 +2984,9 @@ class DynamicTexture:
 
     @property
     def valid(self) -> bool: ...
+
+    @property
+    def rml_source(self) -> str: ...
 
     @property
     def uv1(self) -> tuple[float, float]: ...

@@ -77,6 +77,8 @@ namespace lfs::vis {
             const lfs::core::Tensor* colors = nullptr;
             std::uint64_t positions_revision = 0;
             std::uint64_t colors_revision = 0;
+            const std::vector<std::pair<std::size_t, std::size_t>>* dirty_ranges = nullptr;
+            bool force_full_upload = false;
 
             // Optional model_transforms[K, 16] + per-point transform_indices[N];
             // empty/null disables the transform path.
@@ -121,6 +123,8 @@ namespace lfs::vis {
             float depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
+            // Disables screen-space LOD subsampling (keeps frustum/visibility culling).
+            bool disable_lod = false;
         };
 
         enum class OutputSlot : std::size_t {

@@ -745,7 +745,12 @@ namespace lfs::vis::gui {
                 primary_frame = std::move(*materialized);
             }
         } else if (snapshot.pointCloud() && snapshot.pointCloud()->size() > 0) {
-            const std::vector<glm::mat4> point_cloud_transforms = {snapshot.point_cloud_transform};
+            const bool use_multi_pc = !snapshot.point_cloud_model_transforms.empty() &&
+                                      snapshot.point_cloud_transform_indices != nullptr;
+            const std::vector<glm::mat4> single_pc_transforms = {snapshot.point_cloud_transform};
+            const auto& point_cloud_transforms = use_multi_pc
+                                                     ? snapshot.point_cloud_model_transforms
+                                                     : single_pc_transforms;
             rendering::PointCloudRenderRequest request{
                 .frame_view = frame_view,
                 .render =
@@ -754,8 +759,8 @@ namespace lfs::vis::gui {
                      .equirectangular = render_settings.equirectangular},
                 .scene =
                     {.model_transforms = &point_cloud_transforms,
-                     .transform_indices = nullptr,
-                     .node_visibility_mask = {}},
+                     .transform_indices = use_multi_pc ? snapshot.point_cloud_transform_indices : nullptr,
+                     .node_visibility_mask = use_multi_pc ? snapshot.point_cloud_visibility_mask : std::vector<bool>{}},
                 .filters = {},
                 .overlay = {},
                 .transparent_background = render_environment};
@@ -1577,14 +1582,24 @@ namespace lfs::vis::gui {
                         return lfs::from_legacy_expected<lfs::io::LoadResult>(
                             viewer_->getSceneManager()->stageSplatFile(
                                 request.path,
-                                [this, job, index, total = requests.size()](const float pct,
-                                                                            const std::string& stage) {
+                                [this, job, index, total = requests.size(),
+                                 last_publish = std::chrono::steady_clock::time_point{},
+                                 last_stage = std::string{}](const float pct,
+                                                             const std::string& stage) mutable {
                                     jobs_.report(job,
                                                  (static_cast<float>(index) + pct / 100.0F) /
                                                      static_cast<float>(total),
                                                  stage);
-                                    publishImportOverlayState();
-                                    wakeMainThreadForAsyncWork();
+                                    const auto now = std::chrono::steady_clock::now();
+                                    constexpr auto kMinProgressPublishInterval = std::chrono::milliseconds(33);
+                                    if (stage != last_stage || pct <= 0.0F || pct >= 100.0F ||
+                                        last_publish == std::chrono::steady_clock::time_point{} ||
+                                        now - last_publish >= kMinProgressPublishInterval) {
+                                        last_publish = now;
+                                        last_stage = stage;
+                                        publishImportOverlayState();
+                                        wakeMainThreadForAsyncWork();
+                                    }
                                 },
                                 [this, job, &stop_token]() {
                                     return stop_token.stop_requested() || jobs_.cancelRequested(job);
@@ -3493,12 +3508,22 @@ namespace lfs::vis::gui {
                         .min_track_length = effective_min_track_length,
                         .validate_only = false,
                         .centralize = parse_centralize(local_params.dataset.centralize_dataset),
-                        .progress = [this, job, &stop_token](const float pct, const std::string& msg) {
+                        .progress = [this, job, &stop_token,
+                                     last_publish = std::chrono::steady_clock::time_point{},
+                                     last_msg = std::string{}](const float pct, const std::string& msg) mutable {
                         if (stop_token.stop_requested())
                             return;
                         jobs_.report(
                             job, pct / 100.0F, msg);
-                        publishImportOverlayState(); },
+                        const auto now = std::chrono::steady_clock::now();
+                        constexpr auto kMinProgressPublishInterval = std::chrono::milliseconds(33);
+                        if (msg != last_msg || pct <= 0.0F || pct >= 100.0F ||
+                            last_publish == std::chrono::steady_clock::time_point{} ||
+                            now - last_publish >= kMinProgressPublishInterval) {
+                            last_publish = now;
+                            last_msg = msg;
+                            publishImportOverlayState();
+                        } },
                         .cancel_requested = [&stop_token]() { return stop_token.stop_requested(); }};
 
                     auto loader = lfs::io::Loader::create();

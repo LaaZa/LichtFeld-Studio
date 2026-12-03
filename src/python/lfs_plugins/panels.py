@@ -47,7 +47,7 @@ PANEL_SPECS = {
     ),
     "export": _PanelSpec(
         "lfs_plugins.export_panel", "ExportPanel", "lfs.export", "Export",
-        "FLOATING", 10, "rmlui/export_panel.rml", "CONTENT", (320, 0),
+        "FLOATING", 10, "rmlui/export_panel.rml", "CONTENT", (704, 0),
         update_policy="dirty",
     ),
     "about": _PanelSpec(
@@ -79,6 +79,11 @@ PANEL_SPECS = {
         "lfs_plugins.histogram_panel", "HistogramPanel", "lfs.histogram", "Histogram",
         "BOTTOM_DOCK", 97, "rmlui/histogram_panel.rml", "FILL", (1000, 300),
         update_policy="dirty", has_poll=True,
+    ),
+    "slam": _PanelSpec(
+        "lfs_plugins.slam_panel", "SlamPanel", "lfs.slam", "Camera Tracking",
+        "BOTTOM_DOCK", 98, "rmlui/slam_panel.rml", "FILL", (1100, 320),
+        update_policy="interval", update_interval_ms=80,
     ),
     "scripts": _PanelSpec(
         "lfs_plugins.scripts_panel", "ScriptsPanel", "lfs.scripts", "Python Scripts",
@@ -337,6 +342,9 @@ def _build_builtin_panel_steps(lf):
     def histogram_panel():
         _register_lazy_panel(lf, "histogram")
 
+    def slam_panel():
+        _register_lazy_panel(lf, "slam")
+
     def scripts_panel():
         _register_lazy_panel(lf, "scripts")
 
@@ -382,6 +390,7 @@ def _build_builtin_panel_steps(lf):
         ("startup_recent_panel", startup_recent_panel),
         ("image_preview_panel", image_preview_panel),
         ("histogram_panel", histogram_panel),
+        ("slam_panel", slam_panel),
         ("scripts_panel", scripts_panel),
         ("logging_panel", logging_panel),
         ("preferences_panel", preferences_panel),

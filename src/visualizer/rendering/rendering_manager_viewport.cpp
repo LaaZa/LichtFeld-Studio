@@ -1209,7 +1209,12 @@ namespace lfs::vis {
 
                 Viewport viewport(static_cast<std::size_t>(width), static_cast<std::size_t>(height));
                 viewport.setViewMatrix(request.rotation, request.translation);
-                std::vector<glm::mat4> transforms{render_state.point_cloud_transform};
+                const bool use_multi_pc = render_state.point_cloud_model_transforms.size() > 1;
+                std::vector<glm::mat4> transforms =
+                    use_multi_pc ? render_state.point_cloud_model_transforms
+                                 : std::vector<glm::mat4>{render_state.point_cloud_transform};
+                const auto multi_pc_indices = use_multi_pc ? render_state.point_cloud_transform_indices : nullptr;
+                const auto multi_pc_visibility = use_multi_pc ? render_state.point_cloud_visibility_mask : std::vector<bool>{};
                 FrameContext frame_ctx{
                     .viewport = viewport,
                     .scene_manager = scene_manager,
@@ -1223,22 +1228,36 @@ namespace lfs::vis {
                     .view_panels = {},
                 };
                 auto pc_request = buildPointCloudRenderRequest(frame_ctx, {width, height}, transforms);
+                if (use_multi_pc) {
+                    pc_request.scene.transform_indices = multi_pc_indices;
+                    pc_request.scene.node_visibility_mask = multi_pc_visibility;
+                }
                 PointCloudVulkanRenderer::RenderRequest vk_req{};
                 fillPointCloudVulkanRequest(vk_req, pc_request, preview_settings);
+                const std::uint64_t pc_revision =
+                    use_multi_pc ? render_state.point_cloud_revision : cloud->render_cache_revision;
                 vk_req.positions = &cloud->means;
                 vk_req.colors = &cloud->colors;
+                vk_req.positions_revision = pc_revision;
+                vk_req.colors_revision = pc_revision;
                 vk_req.transparent_background = transparent;
                 vk_req.equirectangular = false;
+                vk_req.disable_lod = true;
                 if (transparent) {
                     vk_req.background_color = glm::vec3(0.0f);
                 }
 
-                PointCloudVulkanRenderer renderer;
-                if (auto rendered_points = renderer.render(*last_vulkan_context_, vk_req); !rendered_points) {
+                if (!point_cloud_vulkan_renderer_) {
+                    point_cloud_vulkan_renderer_ = std::make_unique<PointCloudVulkanRenderer>();
+                }
+                constexpr auto kExportSlot = PointCloudVulkanRenderer::OutputSlot::SplitRight;
+                if (auto rendered_points = point_cloud_vulkan_renderer_->render(
+                        *last_vulkan_context_, vk_req, kExportSlot);
+                    !rendered_points) {
                     return {.image = {}, .present = false, .error = rendered_points.error()};
                 }
-                auto readback = renderer.readOutputImage(
-                    *last_vulkan_context_, PointCloudVulkanRenderer::OutputSlot::Main, true);
+                auto readback = point_cloud_vulkan_renderer_->readOutputImage(
+                    *last_vulkan_context_, kExportSlot, true);
                 if (!readback || !*readback || !(*readback)->is_valid()) {
                     return {.image = {},
                             .present = false,

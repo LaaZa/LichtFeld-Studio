@@ -632,9 +632,10 @@ add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
 add_subdirectory(src/core)       # Core module (lfs::core namespace)
 add_subdirectory(src/training)   # Training module (lfs::training namespace)
 add_subdirectory(src/io)         # I/O module (lfs::io namespace)
+add_subdirectory(src/slam)       # Native camera tracking
 add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
-add_subdirectory(src/preprocessing) # CLI preprocessing module (ONNXRuntime)
+add_subdirectory(src/preprocessing) # CLI preprocessing and shared native model cache
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
 add_subdirectory(src/tcp)        # TCP event server (ZMQ responder + publisher)
 add_subdirectory(src/geometry)   # Geometry utilities
@@ -742,7 +743,7 @@ target_include_directories(${PROJECT_NAME}
 
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     set(LFS_APP_INTERNAL_LINK_LIBS
-        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_mcp,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_preprocessing,lfs_geometry,lfs_core,lfs_io,lfs_video,fastlfs_backend,lfs_python_utils,lfs_tcp>"
+        "$<LINK_GROUP:RESCAN,lfs_visualizer,lfs_mcp,lfs_sequencer,lfs_rendering_tensor,lfs_training,lfs_preprocessing,lfs_geometry,lfs_core,lfs_io,lfs_video,lfs_slam,fastlfs_backend,lfs_python_utils,lfs_tcp>"
     )
 else()
     set(LFS_APP_INTERNAL_LINK_LIBS
@@ -757,6 +758,7 @@ else()
         lfs_core
         lfs_io
         lfs_video
+        lfs_slam
         fastlfs_backend
         lfs_python_utils
     )
@@ -1377,6 +1379,8 @@ install(TARGETS lfs_mcp
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/moge/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/moge")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
 

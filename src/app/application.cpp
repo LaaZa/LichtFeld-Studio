@@ -30,6 +30,7 @@
 #include "io/embedded_dataset.hpp"
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
+#include "slam/session.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
 #include "training/session_colors.hpp"
@@ -1052,7 +1053,55 @@ namespace lfs::app {
             return exit_code;
         }
 
+        int runHeadlessSlam(const lfs::core::param::TrainingParameters& params) {
+            const auto& capture_path = *params.slam_capture_path;
+            if (!lfs::core::native_fs::exists(capture_path)) {
+                LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(capture_path));
+                return 1;
+            }
+            HeadlessRunCoordinator coordinator;
+            lfs::slam::Options slam_options;
+            slam_options.video = capture_path;
+            lfs::slam::Session session;
+            session.start(slam_options);
+
+            bool stop_sent = false;
+            while (true) {
+                if (!stop_sent && coordinator.stop_token().stop_requested()) {
+                    stop_sent = true;
+                    LOG_INFO("Stopping SLAM reconstruction...");
+                    session.stop();
+                    break;
+                }
+                const auto snap = session.snapshot();
+                if (!snap->running)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            session.stop();
+            const auto final_snap = session.snapshot();
+            if (!final_snap->error.empty()) {
+                LOG_ERROR("SLAM reconstruction failed: {}", final_snap->error);
+                return 1;
+            }
+            if (final_snap->state == "Stopped" || coordinator.stop_token().stop_requested()) {
+                LOG_WARN("SLAM reconstruction stopped before completion");
+                return 130;
+            }
+            LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
+                     final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                     final_snap->image_rmse, final_snap->message);
+            if (!params.dataset.output_path.empty()) {
+                LOG_INFO("Exporting COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
+                session.exportColmap(params.dataset.output_path);
+            }
+            return 0;
+        }
+
         int runHeadless(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
+            if (params->slam_capture_path) {
+                return runHeadlessSlam(*params);
+            }
             if (params->dataset.data_path.empty() &&
                 !params->resume_checkpoint &&
                 !params->resume_project) {
@@ -1222,12 +1271,6 @@ namespace lfs::app {
                     training::grant_headless_project_saves(
                         *trainer, *ckpt_params_result);
 
-                    const auto ckpt_result = trainer->load_checkpoint(*params->resume_checkpoint);
-                    if (!ckpt_result) {
-                        LOG_ERROR("Failed to restore checkpoint state: {}", ckpt_result.error());
-                        return 1;
-                    }
-                    LOG_INFO("Resumed from iteration {}", *ckpt_result);
                     if (ckpt_params_result->optimization.enable_eval)
                         trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
 
@@ -1341,10 +1384,6 @@ namespace lfs::app {
                 trainer = std::make_unique<training::Trainer>(scene);
                 if (const auto result = trainer->initialize(*ckpt_params); !result) {
                     LOG_ERROR("Failed to initialize trainer: {}", result.error());
-                    return 1;
-                }
-                if (const auto loaded = trainer->load_checkpoint(*params->resume_checkpoint); !loaded) {
-                    LOG_ERROR("Failed to restore checkpoint state: {}", loaded.error());
                     return 1;
                 }
             } else {
@@ -1589,6 +1628,60 @@ namespace lfs::app {
         return true;
     }
 
+    void analyzeCudaContextDistribution() {
+        auto& p = lfs::diagnostics::VramProfiler::instance();
+
+        // Phase 1: primary context creation. cudaFree(nullptr) forces the primary
+        // context to exist on device 0.
+        cudaFree(nullptr);
+
+        // Shrink the per-thread stack reserve from the 1 KiB default. Our kernels do not
+        // recurse and have small frames; 256 B is comfortable and avoids ~144-192 MiB of
+        // unused driver stack reservation on high-SM GPUs.
+        cudaDeviceSetLimit(cudaLimitStackSize, 256);
+
+        // Phase 2: default cudaMallocAsync pool. Query its initial backing reservation.
+        std::size_t pool_reserved = 0;
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+#if CUDART_VERSION >= 12080
+            cudaMemPool_t pool = nullptr;
+            if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
+                std::uint64_t reserved = 0;
+                if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) ==
+                    cudaSuccess) {
+                    pool_reserved = static_cast<std::size_t>(reserved);
+                }
+            }
+#endif
+        }
+        p.recordCudaPhaseBytes("default_pool", pool_reserved);
+
+        // Phase 3: driver limits the user can query exactly.
+        std::size_t printf_fifo = 0;
+        std::size_t per_thread_stack = 0;
+        std::size_t malloc_heap = 0;
+        cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize);
+        cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize);
+        cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize);
+
+        // Stack is per-thread; total reservation = stack * max_threads_per_sm * num_sms.
+        cudaDeviceProp prop{};
+        std::size_t stack_total = 0;
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+            stack_total = per_thread_stack *
+                          static_cast<std::size_t>(prop.multiProcessorCount) *
+                          static_cast<std::size_t>(prop.maxThreadsPerMultiProcessor);
+        }
+        p.recordCudaPhaseBytes("printf_fifo", printf_fifo);
+        p.recordCudaPhaseBytes("stack_reserve", stack_total);
+        p.recordCudaPhaseBytes("malloc_heap", malloc_heap);
+
+        // Device-wide baseline is cheap and does not load NVML. The per-process
+        // measurements and libcurand probe are completed by the warmup worker.
+        p.captureCudaDeviceBaseline();
+    }
+
     namespace {
 
         std::future<void>& cudaWarmupFuture() {
@@ -1597,34 +1690,33 @@ namespace lfs::app {
         }
 
         void warmupCudaAsync() {
-            cudaWarmupFuture() = std::async(std::launch::async, [] {
-                auto& profiler = lfs::diagnostics::VramProfiler::instance();
-                // NVML is intentionally first touched here, after the window
-                // has been made visible. The primary context already exists
-                // from the small preflight probe, so this current reading is
-                // also the useful late baseline for the ledger.
-                const auto process_used_now = [] {
-                    return lfs::vis::gui::queryGpuMemory().process_used;
-                };
-                const std::size_t before_context = process_used_now();
-                const std::size_t after_context = process_used_now();
-                profiler.recordCudaPhaseBytes(
-                    "primary_context",
-                    after_context > before_context ? after_context - before_context : 0);
+            static std::once_flag started;
+            std::call_once(started, [] {
+                cudaWarmupFuture() = std::async(std::launch::async, [] {
+                    auto& profiler = lfs::diagnostics::VramProfiler::instance();
+                    // Create the primary context and lower cudaLimitStackSize off the UI thread
+                    // after SDL/Vulkan bring up the window so driver locks never contend.
+                    analyzeCudaContextDistribution();
 
-                const std::size_t before_curand = process_used_now();
-                curandGenerator_t generator = nullptr;
-                if (curandCreateGenerator(&generator, CURAND_RNG_PSEUDO_DEFAULT) ==
-                    CURAND_STATUS_SUCCESS) {
-                    curandDestroyGenerator(generator);
-                }
-                const std::size_t after_curand = process_used_now();
-                profiler.recordCudaPhaseBytes(
-                    "curand_load",
-                    after_curand > before_curand ? after_curand - before_curand : 0);
-                profiler.setCudaContextBaselineBytes(process_used_now());
-                fast_lfs::rasterization::warmup_kernels();
-                profiler.captureCudaWarmupDelta();
+                    const auto process_used_now = [] {
+                        return lfs::vis::gui::queryGpuMemory().process_used;
+                    };
+                    const std::size_t before_curand = process_used_now();
+                    profiler.recordCudaPhaseBytes("primary_context", 0);
+
+                    curandGenerator_t generator = nullptr;
+                    if (curandCreateGenerator(&generator, CURAND_RNG_PSEUDO_DEFAULT) ==
+                        CURAND_STATUS_SUCCESS) {
+                        curandDestroyGenerator(generator);
+                    }
+                    const std::size_t after_curand = process_used_now();
+                    profiler.recordCudaPhaseBytes(
+                        "curand_load",
+                        after_curand > before_curand ? after_curand - before_curand : 0);
+                    profiler.setCudaContextBaselineBytes(after_curand);
+                    fast_lfs::rasterization::warmup_kernels();
+                    profiler.captureCudaWarmupDelta();
+                });
             });
         }
 
@@ -1689,12 +1781,13 @@ namespace lfs::app {
                 params->optimization.no_splash;
 #endif
 
-            // Warm up on every path, not just import/resume: warmup_kernels forces the
-            // lazily-loaded cubins to upload so captureCudaWarmupDelta can attribute that
-            // module memory (the cuda.modules row). Without it the modules land in the
-            // unattributed NVML residual. The pre-flight gate in run_mode covers
-            // hardware compatibility before this warmup starts.
-            warmupCudaAsync();
+            // Only start CUDA warmup before window creation when CLI arguments
+            // require GPU work prior to viewer->run(). Otherwise start it right
+            // after showWindow() so CUDA context creation never contends with
+            // Vulkan device/swapchain startup on the NVIDIA driver lock.
+            if (params->import_cameras_path || params->resume_checkpoint) {
+                warmupCudaAsync();
+            }
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
 
@@ -1762,11 +1855,11 @@ namespace lfs::app {
                             return vis::RuntimeServiceErrorKind::RuntimeFailure; }(),
                         .error_address = status.error_address,
                         .error_port = status.error_port,
-                    };
-                },
+                    }; },
                 .gut = params->optimization.gut,
                 .graphics_backend = graphics_backend,
                 .startup_project = startup_project,
+                .on_window_shown = [] { warmupCudaAsync(); },
             });
 
             viewer->setParameters(*params);
@@ -1785,10 +1878,13 @@ namespace lfs::app {
                 LOG_ERROR("Dataset not found: {}", lfs::core::path_to_utf8(params->dataset.data_path));
                 return 1;
             }
+            if (params->slam_capture_path && !lfs::core::native_fs::exists(*params->slam_capture_path)) {
+                LOG_ERROR("Capture not found: {}", lfs::core::path_to_utf8(*params->slam_capture_path));
+                return 1;
+            }
 
             if (params->import_cameras_path ||
-                params->resume_checkpoint ||
-                startup_project) {
+                params->resume_checkpoint) {
                 if (auto& fut = cudaWarmupFuture(); fut.valid())
                     fut.wait();
             }
@@ -1881,6 +1977,10 @@ namespace lfs::app {
             // viewer. Keep the runtime/GIL available until that work and the
             // Python-backed UI resources have been released.
             viewer.reset();
+
+            if (auto& fut = cudaWarmupFuture(); fut.valid()) {
+                fut.wait();
+            }
 
             python::finalize();
 

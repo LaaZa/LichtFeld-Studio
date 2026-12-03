@@ -1091,7 +1091,7 @@ namespace lfs::vis {
             }
 
             viewport_.setViewMatrix(*rotation, eye);
-            viewport_.camera.setPivot(target);
+            viewport_.camera.setPivot(target, /*show_indicator=*/false);
 
             if (rendering_manager_) {
                 if (isOnViewerThread())
@@ -1119,7 +1119,7 @@ namespace lfs::vis {
 
             Viewport& vp = rendering_manager_->resolvePanelViewport(viewport_, panel);
             vp.setViewMatrix(*rotation, eye);
-            vp.camera.setPivot(target);
+            vp.camera.setPivot(target, /*show_indicator=*/false);
 
             if (isOnViewerThread())
                 if (auto* alignment = op::ModelAlignmentOperator::active())
@@ -2308,6 +2308,9 @@ namespace lfs::vis {
             LOG_TIMER("startup.window.showWindow");
             window_manager_->showWindow();
         }
+        if (options_.on_window_shown) {
+            options_.on_window_shown();
+        }
 
         // InputController requires the GUI focus state to be initialized.
         if (!input_controller_) {
@@ -2468,6 +2471,15 @@ namespace lfs::vis {
             LOG_INFO("Loading {} splat file(s)", paths.size());
             if (const auto result = data_loader_->loadSplatFiles(paths); !result) {
                 LOG_ERROR("Failed to load startup splat batch: {}", result.error());
+            }
+        } else if (!pending_slam_capture_path_.empty() && !python::is_plugin_preload_blocking_python()) {
+            auto path = std::exchange(pending_slam_capture_path_, {});
+            auto output_path = std::exchange(pending_slam_output_path_, {});
+            const bool auto_start = std::exchange(pending_slam_auto_start_, false);
+            LOG_INFO("Opening SLAM capture in Camera Tracking: {} (auto_start={})",
+                     lfs::core::path_to_utf8(path), auto_start);
+            if (!python::open_slam_capture(path, auto_start, output_path)) {
+                LOG_ERROR("Failed to open SLAM capture in Camera Tracking: {}", lfs::core::path_to_utf8(path));
             }
         } else if (!pending_dataset_path_.empty()) {
             auto path = std::exchange(pending_dataset_path_, {});
@@ -2759,9 +2771,11 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_ && is_training)
-            consider_timeout(rendering_manager_->secondsUntilVksplatScratchRelease(),
-                             "scratch_release");
+        if (rendering_manager_) {
+            const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
+            if (std::isfinite(scratch_wait))
+                consider_timeout(scratch_wait, "scratch_release");
+        }
         if (const auto progress_wait =
                 training_progress_publisher_.secondsUntilDue(std::chrono::steady_clock::now()))
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, *progress_wait),
@@ -2924,7 +2938,8 @@ namespace lfs::vis {
 
         if (motion_only_wake_skipped_) {
             motion_only_wake_skipped_ = false;
-            window_manager_->pollEvents();
+            const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
+            waitForNextEvent(is_training, false);
             return;
         }
         if (vr_active_ && !renderVrFrame())
@@ -3206,6 +3221,7 @@ namespace lfs::vis {
         std::optional<std::chrono::steady_clock::time_point>
             project_frame_started;
         bool capture_view_rendered = false;
+        std::vector<std::shared_ptr<python::ViewportPresentationReceipt>> viewport_presentations;
         if (ledger_plan.render_views != 0 && !viewport_export_locked && !interactive_transition_settling &&
             !frame_state_.scene_render_suspended()) {
             if (!python::is_plugin_preload_running() && frame_demand.python_redraw && gui_manager_)
@@ -3216,8 +3232,11 @@ namespace lfs::vis {
             const bool preview_refresh_only =
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
+            viewport_presentations = python::capture_viewport_presentations();
             const auto vulkan_frame = vr_active_ ? vr_->mirror() : rendering_manager_->renderVulkanFrame(context);
             capture_view_rendered = vulkan_frame.rendered;
+            if (!vulkan_frame.rendered)
+                viewport_presentations.clear();
             rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
@@ -3305,6 +3324,7 @@ namespace lfs::vis {
             // Count only successful presents, including GUI-only frames.
             if (presented_gui_frame && rendering_manager_) {
                 rendering_manager_->countPresentedFrame(ledger_plan);
+                python::complete_viewport_presentations(viewport_presentations);
                 std::string reasons;
                 std::string details;
                 DirtyMask flags = 0;
@@ -3603,9 +3623,12 @@ namespace lfs::vis {
         if (parameter_manager_) {
             parameter_manager_->setSessionDefaults(params);
         }
-        pending_auto_train_ = params.optimization.auto_train;
+        pending_auto_train_ = params.optimization.auto_train && !params.slam_capture_path.has_value();
         pending_view_paths_ = params.view_paths;
         pending_dataset_path_ = params.dataset.data_path;
+        pending_slam_capture_path_ = params.slam_capture_path.value_or(std::filesystem::path{});
+        pending_slam_output_path_ = params.slam_capture_path ? params.dataset.output_path : std::filesystem::path{};
+        pending_slam_auto_start_ = params.slam_capture_path.has_value() && params.optimization.auto_train;
 
         if (params.cli_bg_color_set && rendering_manager_) {
             auto render_settings = rendering_manager_->getSettings();
@@ -3686,6 +3709,9 @@ namespace lfs::vis {
         if (result) {
             pending_view_paths_.clear();
             pending_dataset_path_.clear();
+            pending_slam_capture_path_.clear();
+            pending_slam_output_path_.clear();
+            pending_slam_auto_start_ = false;
         }
         return result;
     }
@@ -3941,6 +3967,9 @@ namespace lfs::vis {
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_open_path_.clear();
         if (pending_training_action_ == PendingTrainingAction::Reset) {
@@ -4073,6 +4102,9 @@ namespace lfs::vis {
         }
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         if (shouldDeferProjectSwitchForTraining()) {
             pending_training_action_ =
@@ -4255,6 +4287,9 @@ namespace lfs::vis {
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_training_action_ = PendingTrainingAction::None;
         pending_training_action_posted_ = false;

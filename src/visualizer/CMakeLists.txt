@@ -142,8 +142,12 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
 
         # Scene management
         scene/apriltag_calibration.cpp
+        scene/point_cloud_merge.cpp
         scene/scene_manager.cpp
         scene/selection_state.cpp
+        scene/slam_live_visuals_cuda.cu
+        scene/slam_scene_publisher.cpp
+        scene/slam_viewport_overlay.cpp
         scene/viewer_splat_quantize.cpp
 
         # Input handling
@@ -257,6 +261,7 @@ target_link_libraries(lfs_visualizer
         lfs_video
         lfs_geometry
         lfs_io
+        lfs_slam
         lfs_rendering_tensor
         lfs_training
         lfs_python_runtime
@@ -275,14 +280,9 @@ target_link_libraries(lfs_visualizer
         Freetype::Freetype
         nfd::nfd
         vterm
-        fmt::fmt-header-only
+        fmt::fmt
         OpenXR::openxr_loader
 )
-
-set_property(SOURCE
-    gui/gui_manager.cpp
-    rendering/passes/vulkan_environment_pass.cpp
-    APPEND PROPERTY COMPILE_DEFINITIONS FMT_HEADER_ONLY=1)
 
 # Linux folder pickers bypass NFD and call GTK directly so they can return
 # the currently-open folder rather than the highlighted child. Set up by
@@ -361,6 +361,8 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vksplat_compose
     "${CMAKE_SOURCE_DIR}/src/rendering/rasterizer/vulkan/shader/src/slang/display_color.inc")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud.vert.spv.h" kPointCloudVertSpv "${LFS_EQUIRECT_PROJECTION_SHADER}")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud.frag.spv.h" kPointCloudFragSpv)
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud_fast.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud_fast.frag.spv.h" kPointCloudFastFragSpv)
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud_cull.comp" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud_cull.comp.spv.h" kPointCloudCullCompSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vr_hand.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/vr_hand.vert.spv.h" kVrHandVertSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vr_hand.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/vr_hand.frag.spv.h" kVrHandFragSpv)
 

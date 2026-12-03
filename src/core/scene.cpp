@@ -4,6 +4,7 @@
 
 #include "core/scene.hpp"
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/collision.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/sh_layout.cuh"
@@ -1555,6 +1556,7 @@ namespace lfs::core {
         if (banded_q16) {
             result.model->set_active_sh_degree(stats.max_active_sh_degree, std::move(shN_bounds));
             result.model->set_tensor_allocator(allocator);
+            result.needs_memory_pool_trim = true;
         } else {
             result.model->set_active_sh_degree(stats.max_active_sh_degree);
             result.needs_memory_pool_trim = commit_combined_model_q16(*result.model, allocator);
@@ -4446,28 +4448,107 @@ namespace lfs::core {
         }
 
         const size_t point_count = point_cloud->size();
-        const glm::vec3 centroid = [&]() {
-            if (point_count == 0)
-                return glm::vec3(0.0f);
-            auto means_cpu = point_cloud->means.cpu();
-            auto acc = means_cpu.accessor<float, 2>();
-            glm::vec3 sum(0.0f);
-            for (size_t i = 0; i < point_count; ++i) {
-                sum.x += acc(i, 0);
-                sum.y += acc(i, 1);
-                sum.z += acc(i, 2);
+        glm::vec3 centroid(0.0f);
+        glm::vec3 pc_min(0.0f);
+        glm::vec3 pc_max(0.0f);
+        bool have_bounds = false;
+        if (point_count > 0 && point_cloud->means.is_valid() && point_cloud->means.ndim() == 2 &&
+            point_cloud->means.size(1) == 3) {
+            if (point_cloud->means.device() == Device::CPU &&
+                point_cloud->means.dtype() == DataType::Float32) {
+                const Tensor means_contig = point_cloud->means.is_contiguous()
+                                                ? point_cloud->means
+                                                : point_cloud->means.contiguous();
+                const float* const data = means_contig.ptr<float>();
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                float lo_x = std::numeric_limits<float>::max();
+                float lo_y = std::numeric_limits<float>::max();
+                float lo_z = std::numeric_limits<float>::max();
+                float hi_x = std::numeric_limits<float>::lowest();
+                float hi_y = std::numeric_limits<float>::lowest();
+                float hi_z = std::numeric_limits<float>::lowest();
+#pragma omp parallel reduction(+ : sx, sy, sz) if (point_count >= 65536)
+                {
+                    float local_lo_x = std::numeric_limits<float>::max();
+                    float local_lo_y = std::numeric_limits<float>::max();
+                    float local_lo_z = std::numeric_limits<float>::max();
+                    float local_hi_x = std::numeric_limits<float>::lowest();
+                    float local_hi_y = std::numeric_limits<float>::lowest();
+                    float local_hi_z = std::numeric_limits<float>::lowest();
+#pragma omp for schedule(static)
+                    for (int64_t i = 0; i < static_cast<int64_t>(point_count); ++i) {
+                        const float x = data[static_cast<size_t>(i) * 3 + 0];
+                        const float y = data[static_cast<size_t>(i) * 3 + 1];
+                        const float z = data[static_cast<size_t>(i) * 3 + 2];
+                        sx += static_cast<double>(x);
+                        sy += static_cast<double>(y);
+                        sz += static_cast<double>(z);
+                        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                            if (x < local_lo_x)
+                                local_lo_x = x;
+                            if (y < local_lo_y)
+                                local_lo_y = y;
+                            if (z < local_lo_z)
+                                local_lo_z = z;
+                            if (x > local_hi_x)
+                                local_hi_x = x;
+                            if (y > local_hi_y)
+                                local_hi_y = y;
+                            if (z > local_hi_z)
+                                local_hi_z = z;
+                        }
+                    }
+#pragma omp critical(lfs_point_cloud_bounds)
+                    {
+                        lo_x = std::min(lo_x, local_lo_x);
+                        lo_y = std::min(lo_y, local_lo_y);
+                        lo_z = std::min(lo_z, local_lo_z);
+                        hi_x = std::max(hi_x, local_hi_x);
+                        hi_y = std::max(hi_y, local_hi_y);
+                        hi_z = std::max(hi_z, local_hi_z);
+                    }
+                }
+                const double inv_n = 1.0 / static_cast<double>(point_count);
+                centroid = {static_cast<float>(sx * inv_n),
+                            static_cast<float>(sy * inv_n),
+                            static_cast<float>(sz * inv_n)};
+                if (lo_x <= hi_x) {
+                    pc_min = {lo_x, lo_y, lo_z};
+                    pc_max = {hi_x, hi_y, hi_z};
+                    have_bounds = true;
+                }
+            } else {
+                const auto mean_cpu = point_cloud->means.mean({0}, false).cpu();
+                const float* const m = mean_cpu.ptr<float>();
+                centroid = {m[0], m[1], m[2]};
+                have_bounds = lfs::core::compute_bounds(*point_cloud, pc_min, pc_max, 0.0f, false);
             }
-            return sum / static_cast<float>(point_count);
-        }();
+        }
 
         auto node = std::make_unique<SceneNode>();
         node->parent_id = parent;
         node->type = NodeType::POINTCLOUD;
         node->name = name;
+        const auto* const pc_ptr = point_cloud.get();
+        const void* const means_ptr = point_cloud->means.is_valid() ? point_cloud->means.data_ptr() : nullptr;
+        const uint64_t pc_rev = point_cloud->render_cache_revision;
         node->point_cloud = std::move(point_cloud);
         node->gaussian_count.store(point_count, std::memory_order_release);
         node->centroid = centroid;
         node->payload_hydration = PayloadHydrationState::Loaded;
+        if (have_bounds && pc_rev != 0) {
+            node->point_cloud_bounds_cache_ = SceneNode::PointCloudBoundsCache{
+                .point_cloud = pc_ptr,
+                .means = means_ptr,
+                .count = point_count,
+                .content_generation = bounds_generation_.load(std::memory_order_acquire),
+                .revision = pc_rev,
+                .min = pc_min,
+                .max = pc_max,
+                .valid = true,
+                .has_bounds = true,
+            };
+        }
 
         const NodeId id = insertNode(std::move(node));
         if (id != NULL_NODE)
@@ -6329,19 +6410,37 @@ namespace lfs::core {
         }
 
         if (node->point_cloud && node->point_cloud->size() > 0) {
-            auto means_cpu = node->point_cloud->means.cpu();
-            auto acc = means_cpu.accessor<float, 2>();
-            glm::vec3 pc_min(std::numeric_limits<float>::max());
-            glm::vec3 pc_max(std::numeric_limits<float>::lowest());
-            for (int64_t i = 0; i < node->point_cloud->size(); ++i) {
-                pc_min.x = std::min(pc_min.x, acc(i, 0));
-                pc_min.y = std::min(pc_min.y, acc(i, 1));
-                pc_min.z = std::min(pc_min.z, acc(i, 2));
-                pc_max.x = std::max(pc_max.x, acc(i, 0));
-                pc_max.y = std::max(pc_max.y, acc(i, 1));
-                pc_max.z = std::max(pc_max.z, acc(i, 2));
+            const auto generation = bounds_generation_.load(std::memory_order_acquire);
+            const auto* const pc_ptr = node->point_cloud.get();
+            const void* const means_ptr =
+                node->point_cloud->means.is_valid() ? node->point_cloud->means.data_ptr() : nullptr;
+            const auto count = static_cast<size_t>(node->point_cloud->size());
+            const auto pc_rev = node->point_cloud->render_cache_revision;
+            if (pc_rev != 0) {
+                std::lock_guard lock(node->model_bounds_mutex_);
+                auto& cached = node->point_cloud_bounds_cache_;
+                if (!cached.valid || cached.point_cloud != pc_ptr ||
+                    cached.means != means_ptr || cached.count != count ||
+                    cached.content_generation != generation || cached.revision != pc_rev) {
+                    cached.valid = false;
+                    cached.has_bounds =
+                        lfs::core::compute_bounds(*node->point_cloud, cached.min, cached.max, 0.0f, false);
+                    cached.point_cloud = pc_ptr;
+                    cached.means = means_ptr;
+                    cached.count = count;
+                    cached.content_generation = generation;
+                    cached.revision = pc_rev;
+                    cached.valid = true;
+                }
+                if (cached.has_bounds) {
+                    expand_bounds(cached.min, cached.max);
+                }
+            } else {
+                glm::vec3 pc_min(0.0f), pc_max(0.0f);
+                if (lfs::core::compute_bounds(*node->point_cloud, pc_min, pc_max, 0.0f, false)) {
+                    expand_bounds(pc_min, pc_max);
+                }
             }
-            expand_bounds(pc_min, pc_max);
         }
 
         if (node->mesh && node->mesh->vertex_count() > 0) {
@@ -6990,6 +7089,84 @@ namespace lfs::core {
             }
         }
         return count;
+    }
+
+    size_t Scene::getActiveTrainingViewCount(const bool undistort) const {
+        if (!undistort) {
+            return getActiveCameraCount();
+        }
+        struct LensSignature {
+            CameraModelType model = CameraModelType::PINHOLE;
+            int width = 0;
+            int height = 0;
+            float fx = 0.0f;
+            float fy = 0.0f;
+            float cx = 0.0f;
+            float cy = 0.0f;
+            std::vector<float> radial;
+            std::vector<float> tangential;
+            bool operator==(const LensSignature&) const = default;
+        };
+        auto copy_vec = [](const Tensor& t) {
+            if (!t.is_valid() || t.numel() == 0)
+                return std::vector<float>{};
+            const auto host = t.cpu().contiguous();
+            return std::vector<float>(host.ptr<float>(), host.ptr<float>() + host.numel());
+        };
+        std::vector<std::pair<LensSignature, size_t>> lens_cache;
+        size_t total_views = 0;
+        for (const auto& node : nodes_) {
+            if (node->type != NodeType::CAMERA || !node->camera || !node->training_enabled) {
+                continue;
+            }
+            const Camera& cam = *node->camera;
+            const auto model = cam.camera_model_type();
+            if (model == CameraModelType::EQUIRECTANGULAR) {
+                total_views += static_cast<size_t>(kPanoramaViewCount);
+                continue;
+            }
+            if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE) {
+                ++total_views;
+                continue;
+            }
+            LensSignature sig{};
+            if (cam.is_undistort_precomputed()) {
+                const auto& p = cam.undistort_params();
+                sig.model = p.model_type;
+                sig.width = p.src_width;
+                sig.height = p.src_height;
+                sig.fx = p.src_fx;
+                sig.fy = p.src_fy;
+                sig.cx = p.src_cx;
+                sig.cy = p.src_cy;
+                sig.radial.assign(p.distortion, p.distortion + std::min(p.num_distortion, 12));
+            } else {
+                sig.model = model;
+                sig.width = cam.camera_width();
+                sig.height = cam.camera_height();
+                sig.fx = cam.focal_x();
+                sig.fy = cam.focal_y();
+                sig.cx = cam.center_x();
+                sig.cy = cam.center_y();
+                sig.radial = copy_vec(cam.radial_distortion());
+                sig.tangential = copy_vec(cam.tangential_distortion());
+            }
+            size_t view_count = 0;
+            bool found = false;
+            for (const auto& [cached_sig, cached_views] : lens_cache) {
+                if (cached_sig == sig) {
+                    view_count = cached_views;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                view_count = count_camera_views(cam);
+                lens_cache.emplace_back(std::move(sig), view_count);
+            }
+            total_views += view_count;
+        }
+        return total_views;
     }
 
     Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id) const {
