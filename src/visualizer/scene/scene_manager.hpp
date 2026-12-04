@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
@@ -64,6 +65,9 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] bool canClearScene() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] std::string temporalSplatExportError(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
+        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
 
         bool hasDataset() const {
@@ -242,6 +246,8 @@ namespace lfs::vis {
         void loadCheckpointForTraining(const std::filesystem::path& path,
                                        const lfs::core::param::TrainingParameters& params);
         [[nodiscard]] bool clear(bool internal_import = false);
+        [[nodiscard]] bool hasTemporalCapture() const;
+        [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
 
         // For rendering - gets appropriate model
@@ -498,6 +504,9 @@ namespace lfs::vis {
         bool consolidated_compaction_pending_ = false;
 
         [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
+        mutable std::optional<std::uint64_t> visible_temporal_generation_;
+        mutable bool visible_temporal_model_ = false;
 
         struct MergedPointCloudCachePart {
             core::Uuid node_uuid;
@@ -552,6 +561,7 @@ namespace lfs::vis {
         mutable std::uint64_t cached_render_selection_generation_ = 0;
         mutable std::uint64_t cached_render_gaussian_selection_generation_ = 0;
         mutable std::uint64_t cached_render_scene_generation_local_ = 0;
+        mutable std::optional<double> cached_render_temporal_camera_frame_;
         mutable const lfs::core::SplatData* cached_render_model_ = nullptr;
         mutable ContentType cached_render_content_type_ = ContentType::Empty;
         mutable bool cached_render_metadata_only_ = false;

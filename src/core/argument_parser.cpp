@@ -568,8 +568,8 @@ namespace {
             return {};
         }
 
-        constexpr std::array<std::string_view, 18> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume",
+        constexpr std::array<std::string_view, 20> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume", ".trigsbin", ".asog",
             ".usd", ".usda", ".usdc", ".usdz",
             ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
         const auto is_supported = [&](const std::filesystem::path& p) {
@@ -715,6 +715,14 @@ namespace {
         return std::nullopt;
     }
 
+    std::optional<std::string> ensure_training_output_directory(const std::filesystem::path& path) {
+        std::error_code ec;
+        lfs::core::native_fs::create_directories(path, ec);
+        if (ec)
+            return std::format("Failed to create output directory '{}': {}", lfs::core::path_to_utf8(path), ec.message());
+        return {};
+    }
+
     std::expected<std::tuple<ParseResult, std::function<void()>>, std::string> parse_arguments(
         const std::vector<std::string>& args,
         lfs::core::param::TrainingParameters& params,
@@ -778,6 +786,7 @@ namespace {
             ::args::Group paths_sep(parser, " ");
             ::args::Group paths_group(parser, "TRAINING PATHS:");
             ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)", {'d', "data-path"});
+            ::args::Flag temporal_training(paths_group, "temporal", "Train headless 4D splats from a capture manifest passed to --data-path.", {"temporal"});
             ::args::ValueFlag<std::string> output_path(paths_group, "output_path", "Directory for the project file and --export files", {'o', "output-path"});
             ::args::ValueFlag<std::string> output_name(paths_group, "output_name", "Name of the project file and --export files (default project.licht and splat_ITER)", {"output-name"});
             ::args::ValueFlag<std::string> config_file(paths_group, "config_file", "LichtFeldStudio config file (json)", {"config"});
@@ -1435,8 +1444,14 @@ namespace {
                     return static_cast<char>(std::tolower(character));
                 });
             const bool data_path_is_project = data_extension == ".licht";
+            if (temporal_training) {
+                if (!headless || !has_data_path || !has_output_path || data_extension != ".json" ||
+                    has_resume || init_path)
+                    return std::unexpected("--temporal requires --headless, a JSON --data-path and --output-path for a fresh training run");
+                params.temporal_training = true;
+            }
             const auto resolved_slam_capture =
-                (has_data_path && !data_path_is_project && !has_resume)
+                (has_data_path && !data_path_is_project && !has_resume && !temporal_training)
                     ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
                     : std::nullopt;
 
@@ -1468,21 +1483,6 @@ namespace {
                 } else {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
-
-                if (has_output_path) {
-                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
-                    if (create_output_directory && !validate_only) {
-                        // Create output directory
-                        std::error_code ec;
-                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
-                        if (ec) {
-                            return std::unexpected(std::format(
-                                "Failed to create output directory '{}': {}",
-                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
-                        }
-                    }
-                }
             } else if (has_data_path != has_output_path && !has_resume) {
                 // Only require both if not in resume mode
                 return std::unexpected(std::format(
@@ -1493,19 +1493,12 @@ namespace {
                 if (has_data_path) {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
-                if (has_output_path) {
-                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
-                    if (create_output_directory && !validate_only) {
-                        // Create output directory if provided
-                        std::error_code ec;
-                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
-                        if (ec) {
-                            return std::unexpected(std::format(
-                                "Failed to create output directory '{}': {}",
-                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
-                        }
-                    }
+            }
+            if (has_output_path) {
+                params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                if (create_output_directory && !validate_only && !params.temporal_training) {
+                    if (auto error = ensure_training_output_directory(params.dataset.output_path))
+                        return std::unexpected(*error);
                 }
             }
 
@@ -2351,9 +2344,15 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     if (params->optimization.eval_all && flag_given("--test-every"))
         return std::unexpected("--test-every selects held-out images; --eval-all trains on every image and evaluates all of them");
     apply_ppisp_defaults(*params);
+    if (params->temporal_training)
+        params->apply_temporal_defaults();
 
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
+    if (params->temporal_training && create_output_directory && !validate_only) {
+        if (auto error = ensure_training_output_directory(params->dataset.output_path))
+            return std::unexpected(*error);
+    }
 
     return params;
 }
@@ -2371,16 +2370,18 @@ namespace {
         "\n"
         "SUPPORTED FORMATS:\n"
         "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .rad, .resume (checkpoint),\n"
-        "          .licht (visible splat nodes of a project with their transforms and enabled crops)\n"
-        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad\n"
+        "          .licht (visible splat nodes of a project with their transforms and enabled crops), .trigsbin, .asog\n"
+        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht, .trigsbin, .asog\n"
         "  SPZ:    --spz-version 4 (default, zstd) or 3 (legacy gzip)\n"
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "  Scripts:  --capabilities prints stable feature identifiers, one per line\n"
         "\n";
 
+    constexpr std::string_view CONVERT_OUTPUT_FORMATS = "ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht, trigsbin, asog";
+
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
-    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\n";
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\ntrigsbin-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =
@@ -2425,12 +2426,16 @@ namespace {
         namespace param = lfs::core::param;
 
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
+        ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
+        ::args::ValueFlag<double> output_fps(parser, "fps", "Frame rate of an animated delivery file", {"output-fps"});
+        ::args::ValueFlag<double> motion_tolerance(parser, "units", "Maximum sampled position error for temporal motion conversion", {"motion-tolerance"});
+        ::args::ValueFlag<double> opacity_tolerance(parser, "alpha", "Maximum alpha error from changing the temporal opacity cutoff for ASOG or PLY", {"opacity-tolerance"});
         ::args::HelpFlag help(parser, "help", "Display help menu", {'h', "help"});
         ::args::Positional<std::string> input(parser, "input", "Input file or directory");
         ::args::Positional<std::string> output(parser, "output", "Output file (optional)");
         ::args::ValueFlag<std::string> output_flag(parser, "path", "Output file or SSOG directory", {'o', "output"});
         ::args::ValueFlag<int> sh_degree(parser, "degree", "SH degree [0-3], -1 to keep original (default: -1)", {"sh-degree"});
-        ::args::ValueFlag<std::string> format(parser, "format", "Output format: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad", {'f', "format"});
+        ::args::ValueFlag<std::string> format(parser, "format", std::format("Output format: {}", CONVERT_OUTPUT_FORMATS), {'f', "format"});
         ::args::ValueFlag<int> spz_version(parser, "version", "SPZ container version: 3 (legacy gzip) or 4 (zstd, default)", {"spz-version"});
         ::args::Flag no_provenance(parser, "no-provenance", "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded", {"no-provenance"});
         SogFlags sog_flags(parser);
@@ -2468,6 +2473,13 @@ namespace {
         if (!log_level.apply(log_level_error))
             return std::unexpected(log_level_error);
 
+        const auto convert_format = [](const std::string& value) {
+            if (value == "trigsbin" || value == ".trigsbin")
+                return std::optional{param::OutputFormat::TRIGSBIN};
+            if (value == "asog" || value == ".asog")
+                return std::optional{param::OutputFormat::ASOG};
+            return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
+        };
         param::ConvertParameters params;
         params.input_path = lfs::core::utf8_to_path(::args::get(input));
         params.sh_degree = sh_degree ? ::args::get(sh_degree) : -1;
@@ -2497,20 +2509,34 @@ namespace {
         params.overwrite = overwrite;
 
         if (format) {
-            if (const auto fmt = parseFormat(::args::get(format))) {
+            if (const auto fmt = convert_format(::args::get(format))) {
                 params.format = *fmt;
             } else {
-                return std::unexpected(std::format("Invalid format '{}'. Use: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad", ::args::get(format)));
+                return std::unexpected(std::format("Invalid format '{}'. Use: {}", ::args::get(format), CONVERT_OUTPUT_FORMATS));
             }
-        } else if (!params.output_path.empty()) {
-            if (const auto fmt = parseFormat(lfs::core::path_to_utf8(params.output_path.extension()))) {
+        } else if (!sequence_fps && !params.output_path.empty()) {
+            if (const auto fmt = convert_format(lfs::core::path_to_utf8(params.output_path.extension()))) {
                 params.format = *fmt;
             } else {
                 return std::unexpected(std::format("Unknown extension '{}'. Use --format", lfs::core::path_to_utf8(params.output_path.extension())));
             }
         }
 
-        if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
+        if (output_fps) {
+            params.output_fps = ::args::get(output_fps);
+            if ((params.format != param::OutputFormat::TRIGSBIN && params.format != param::OutputFormat::ASOG) ||
+                sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
+                return std::unexpected("--output-fps requires animated output and a positive finite frame rate");
+        }
+        if (motion_tolerance)
+            params.motion_tolerance = ::args::get(motion_tolerance);
+        if (opacity_tolerance)
+            params.opacity_tolerance = ::args::get(opacity_tolerance);
+        if (sequence_fps) {
+            params.sequence_fps = ::args::get(sequence_fps);
+            if (!params.valid_sequence_output())
+                return std::unexpected("--sequence-fps requires 1-240 FPS, PLY output and an explicit new output directory");
+        } else if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
             return std::unexpected(*suffix);
         }
 

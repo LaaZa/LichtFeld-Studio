@@ -7,6 +7,7 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
@@ -41,6 +42,12 @@ namespace lfs::core {
             using prop::PropertyObjectRef;
             using prop::PropertyRegistry;
             using prop::PropType;
+
+            std::string validate_strategy_backend(const OptimizationParameters& optimization) {
+                if (optimization.gut && canonical_strategy_name(optimization.strategy) == kStrategyIGSPlus)
+                    return "GUT and igs+ strategy cannot be used together";
+                return {};
+            }
 
             [[nodiscard]] float mrnf_shs_lr_for_capacity(const int max_cap) {
                 constexpr double kReferenceCapacity = 1'000'000.0;
@@ -564,20 +571,22 @@ namespace lfs::core {
             }
         } // namespace
 
+        lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path) {
+            auto result = read_json_file(path);
+            if (!result)
+                return config_import_error(std::move(result.error()), path);
+            return std::move(*result);
+        }
+
         namespace {
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
-                const auto interval = [&](size_t v) { return std::max<size_t>(1, scale(v)); };
-                p.iterations = scale(p.iterations);
-                p.start_refine = scale(p.start_refine);
-                p.stop_refine = scale(p.stop_refine);
-                p.reset_every = interval(p.reset_every);
-                p.refine_every = interval(p.refine_every);
-                p.morton_reorder_interval = scale(p.morton_reorder_interval);
-                p.sh_degree_interval = interval(p.sh_degree_interval);
-                p.grow_until_iter = scale(p.grow_until_iter);
-                p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
-                for (auto* steps : {&p.eval_steps, &p.save_steps}) {
+                for (const auto& field : step_counts) {
+                    auto& count = p.*field.member;
+                    count = std::max(field.minimum, scale(count));
+                }
+                for (const auto& field : step_lists) {
+                    auto* steps = &(p.*field.member);
                     std::set<size_t> unique;
                     for (const size_t step : *steps) {
                         if (const size_t scaled = scale(step); scaled > 0)
@@ -587,6 +596,50 @@ namespace lfs::core {
                 }
             }
         } // namespace
+
+        nlohmann::json capture_step_schedule(const OptimizationParameters& p) {
+            nlohmann::json fields = {{"steps_scaler", p.steps_scaler}, {"image_count_scaler", p.image_count_scaler}};
+            for (const auto& field : core::param::step_counts)
+                fields[field.name] = p.*field.member;
+            for (const auto& field : core::param::step_lists)
+                fields[field.name] = p.*field.member;
+            return fields;
+        }
+
+        void restore_step_schedule(OptimizationParameters& p, const nlohmann::json& fields) {
+            fields.at("steps_scaler").get_to(p.steps_scaler);
+            fields.at("image_count_scaler").get_to(p.image_count_scaler);
+            for (const auto& field : core::param::step_counts)
+                fields.at(field.name).get_to(p.*field.member);
+            for (const auto& field : core::param::step_lists)
+                fields.at(field.name).get_to(p.*field.member);
+        }
+
+        bool valid_temporal_step_source(const std::string_view strategy, const nlohmann::json& fields) {
+            if (!fields.is_object() || !is_valid_strategy_name(strategy))
+                return false;
+            try {
+                auto source = OptimizationParameters::defaults_for_strategy(strategy);
+                const auto is_step = [](const nlohmann::json& value) {
+                    return value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0);
+                };
+                for (const auto& field : step_counts) {
+                    if (!is_step(fields.at(field.name)))
+                        return false;
+                }
+                for (const auto& field : step_lists) {
+                    const auto& list = fields.at(field.name);
+                    if (!list.is_array() || !std::ranges::all_of(list, is_step))
+                        return false;
+                }
+                restore_step_schedule(source, fields);
+                return fields.at("steps_scaler").is_number() &&
+                       fields.at("image_count_scaler").is_number() &&
+                       source.validate().empty();
+            } catch (const nlohmann::json::exception&) {
+                return false;
+            }
+        }
 
         void OptimizationParameters::scale_steps(const float ratio) {
             scale_schedule(*this, [ratio](const size_t step) {
@@ -1151,8 +1204,8 @@ namespace lfs::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            if (gut && canonical_strategy_name(strategy) == kStrategyIGSPlus)
-                return "GUT and igs+ strategy cannot be used together";
+            if (auto error = validate_strategy_backend(*this); !error.empty())
+                return error;
             if (gut && pose_opt)
                 return "pose_opt needs the standard rasterizer and cannot be combined with GUT "
                        "(train distorted cameras with --undistort instead)";
@@ -1193,12 +1246,55 @@ namespace lfs::core {
                                opt.iterations, opt.grow_until_iter, opt.stop_refine);
         }
 
+        std::span<const TemporalCalibrationProperty> temporal_calibration_properties() {
+            static constexpr std::array fields{
+                TemporalCalibrationProperty{"calibration_correction", &OptimizationParameters::calibration_correction},
+                TemporalCalibrationProperty{"use_exposure_correction", &OptimizationParameters::use_exposure_correction}};
+            return fields;
+        }
+
+        void TrainingParameters::apply_temporal_defaults() {
+            for (const auto& [id, field] : temporal_calibration_properties()) {
+                if (!overrides.has_optimization_key(id))
+                    optimization.*field = false;
+            }
+        }
+
+        std::string TrainingParameters::validate_temporal_options() const {
+            const auto strategy = canonical_strategy_name(optimization.strategy);
+            if (strategy != kStrategyMRNF && strategy != kStrategyMCMC && strategy != kStrategyIGSPlus)
+                return "Temporal training requires MRNF, MCMC or IGS+";
+            if (auto error = validate_strategy_backend(optimization); !error.empty())
+                return error;
+            if (dataset_project || init_path || cropbox || optimization.random || !add_splat_paths.empty())
+                return "Temporal training requires observed seed points from the capture manifest without custom initialization or cropbox";
+            if (optimization.enable_eval || optimization.enable_sparsity ||
+                !dataset.timelapse_images.empty())
+                return "Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled";
+            if (optimization.bg_mode == BackgroundMode::Skybox)
+                return "Temporal training does not support a learned skybox background";
+            if (optimization.use_depth_loss)
+                return "Temporal training does not support depth supervision";
+            if (optimization.session_colors || optimization.colors_only || dataset.capture_day)
+                return "Temporal training requires all capture times and joint geometry and appearance optimization";
+            if (optimization.calibration_correction || optimization.pose_opt || optimization.undistort ||
+                optimization.bilateral_grid_active() || optimization.ppisp_active())
+                return "Temporal training requires fixed calibration and appearance settings";
+            if (std::ranges::any_of(export_formats, [](const auto format) { return format != OutputFormat::PLY; }))
+                return "Temporal training supports PLY as its optional splat export format";
+            return {};
+        }
+
         std::string TrainingParameters::validate() const {
             if (auto error = optimization.validate(); !error.empty()) {
                 return error;
             }
             if (auto error = dataset.validate(); !error.empty()) {
                 return error;
+            }
+            if (temporal_training) {
+                if (auto error = validate_temporal_options(); !error.empty())
+                    return error;
             }
             const auto valid_port = [](const int port) { return port == -1 || (port > 0 && port <= 65535); };
             if (!valid_port(server.tcp_server_connection_port))
@@ -1579,9 +1675,9 @@ namespace lfs::core {
         std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& json = *json_result;
@@ -1608,6 +1704,10 @@ namespace lfs::core {
                     }
                 }
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
+                if (params.temporal_training) {
+                    params.overrides.optimization_json = opt_json.dump();
+                    params.apply_temporal_defaults();
+                }
 
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object()) {
@@ -1856,9 +1956,9 @@ namespace lfs::core {
         std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
             const std::filesystem::path& path,
             const BatchTrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& j = *json_result;

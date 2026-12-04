@@ -9,6 +9,7 @@
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/export.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/tensor.hpp"
 #include "core/uuid.hpp"
 #include "dirty_flags.hpp"
@@ -52,6 +53,7 @@
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -331,6 +333,8 @@ namespace lfs::vis {
         void syncCustomPrograms();
         [[nodiscard]] std::uint64_t customEffectGeneration() const { return custom_effect_generation_; }
         void setSceneTime(float seconds);
+        using TemporalSplatPreviewTimes = std::unordered_map<core::Uuid, double>;
+        void setTemporalSplatTime(std::optional<double> seconds, const TemporalSplatPreviewTimes& previews = {});
         using ExportLease = shaders::ShaderService::ExportLease;
         template <class T>
         static T shaderPreparationValue() {
@@ -1214,6 +1218,25 @@ namespace lfs::vis {
         std::uint64_t custom_effect_generation_ = 0;
         bool custom_frame_drawing_ = false; // the frame being drawn ran a custom effect
         float scene_time_ = 0.0f;
+        std::optional<double> temporal_splat_seconds_;
+        TemporalSplatPreviewTimes temporal_preview_times_;
+        struct TemporalMotionSlotKey {
+            core::Uuid uuid{};
+            const core::SplatData* model = nullptr;
+            size_t count = 0;
+            const void* rows = nullptr;
+            const void* timeline = nullptr;
+            bool operator==(const TemporalMotionSlotKey&) const = default;
+        };
+        std::vector<TemporalMotionSlotKey> temporal_motion_slots_;
+        std::vector<std::tuple<core::Uuid, size_t, std::shared_ptr<const core::TemporalPlaybackTimeline>>> temporal_motion_ranges_;
+        const core::SplatData* temporal_source_ = nullptr;
+        uint64_t temporal_source_generation_ = 0;
+        core::Tensor temporal_motion_gpu_;
+        std::optional<double> temporal_sample_seconds_;
+        std::optional<std::uint64_t> temporal_sample_live_revision_;
+        std::shared_ptr<const core::SplatData> temporal_sample_;
+        void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
         std::unique_ptr<ViewportInteropService> viewport_interop_;
@@ -1263,6 +1286,7 @@ namespace lfs::vis {
         lfs::event::ScopedHandler event_handlers_;
 
         friend class RenderingManagerEventsTest_SceneClearedResetsFrustumLoaderSyncCache_Test;
+        friend class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
         friend class SceneManager;
         friend class AlignDepthIntegrationTest;
         friend struct SplitOutputLifetimeTestAccess;

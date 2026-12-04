@@ -153,6 +153,7 @@ def _load_file_menu(monkeypatch, recent_paths=()):
     lf_stub.project_embed_dataset = lambda: embed_calls.append(True)
     lf_stub.load_config_file = lambda *_args, **_kwargs: None
     lf_stub.is_dataset_path = lambda _path: True
+    lf_stub._has_temporal_capture_manifest = lambda _path: False
     lf_stub.read_checkpoint_header = lambda _path: object()
     lf_stub.read_checkpoint_params = lambda _path: object()
     lf_stub.scene = SimpleNamespace(NodeType=SimpleNamespace(SPLAT="splat"))
@@ -975,6 +976,23 @@ def test_unrecognized_dataset_reports_modal_and_warning(monkeypatch):
     ]
 
 
+def test_import_dataset_routes_a_temporal_folder_to_the_existing_panel(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    file_menu = _load_file_menu(monkeypatch)
+    file_menu.lf.ui.open_dataset_folder_dialog = lambda: str(tmp_path)
+    file_menu.lf._has_temporal_capture_manifest = lambda path: path == str(tmp_path)
+    file_menu.lf.is_dataset_path = lambda _path: False
+    opened = []
+    monkeypatch.setitem(sys.modules, "lfs_plugins.import_panels",
+                        SimpleNamespace(open_new_project_panel=lambda path: opened.append(path) or True))
+
+    assert file_menu.ImportDatasetOperator().execute(None) == {"FINISHED"}
+    assert opened == [str(tmp_path)]
+    assert not file_menu.lf.message_dialogs
+
+
 def test_unrecognized_checkpoint_reports_modal_and_warning(monkeypatch):
     file_menu = _load_file_menu(monkeypatch)
     selected = "/tmp/not-a-checkpoint.ckpt"
@@ -1233,6 +1251,19 @@ def test_load_file_confirmation_preserves_one_ordered_batch(monkeypatch, paths):
         ((paths,),
          {"discard_changes": True, "replace": True, "stop_training": False, "_user_batch": True})
     ]
+
+
+def test_load_file_confirmation_resumes_native_sequence_command(monkeypatch):
+    file_menu = _load_file_menu(monkeypatch)
+    file_menu.lf.project_is_dirty = lambda: True
+    file_menu.lf.project_has_path = lambda: True
+    calls = []
+    file_menu.lf.load_files = lambda *args, **kwargs: pytest.fail("sequence lost its native import settings")
+    file_menu._show_load_file_confirmation(["/tmp/frame_1.ply"], False, True, True, calls.append)
+    assert calls == []
+    _, _, buttons, callback = file_menu.lf.confirm_dialogs[0]
+    callback(buttons[1])
+    assert calls == [False]
 
 
 def test_splat_picker_imports_ssog_as_splat(monkeypatch):

@@ -623,6 +623,7 @@ namespace lfs::core {
             // must not make a later normal launch enter safe mode.
             bool safe_mode = false;
             bool no_download = false;
+            bool temporal_training = false;
             bool reset_preferences = false;
             bool reset_layout = false;
             bool reset_all_settings = false;
@@ -716,6 +717,8 @@ namespace lfs::core {
             std::vector<int> disabled_camera_uids;
 
             [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
+            void apply_temporal_defaults();
+            [[nodiscard]] std::string validate_temporal_options() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -729,7 +732,10 @@ namespace lfs::core {
                                   USDC,
                                   RAD,
                                   SSOG,
-                                  GLB };
+                                  GLB,
+                                  LICHT,
+                                  TRIGSBIN,
+                                  ASOG };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -740,6 +746,9 @@ namespace lfs::core {
             case OutputFormat::SSOG: return ".ssog";
             case OutputFormat::SPZ: return ".spz";
             case OutputFormat::GLB: return ".glb";
+            case OutputFormat::LICHT: return ".licht";
+            case OutputFormat::TRIGSBIN: return ".trigsbin";
+            case OutputFormat::ASOG: return ".asog";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";
@@ -760,9 +769,17 @@ namespace lfs::core {
 
         // Parameters for the convert command
         struct LFS_CORE_API ConvertParameters {
+            std::optional<double> sequence_fps;
+            [[nodiscard]] bool valid_sequence_output() const {
+                return sequence_fps && *sequence_fps >= 1.0 && *sequence_fps <= 240.0 &&
+                       format == OutputFormat::PLY && !output_path.empty();
+            }
             std::filesystem::path input_path;
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;
+            std::optional<double> output_fps;
+            std::optional<double> motion_tolerance;
+            std::optional<double> opacity_tolerance;
             int sh_degree = 3; // 0-3, -1 = keep original
             int sog_iterations = 10;
             int lod_levels = 4;
@@ -876,6 +893,8 @@ namespace lfs::core {
             bool recenter = false, require_operator = false;
             bool overwrite = false, no_download = false, download_only = false;
         };
+
+        [[nodiscard]] LFS_CORE_API lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path);
 
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);

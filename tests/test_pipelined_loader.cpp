@@ -194,14 +194,15 @@ TEST_F(PipelinedImageLoaderTest, DecoderWarmupSharesDecodersInEitherLifetimeOrde
 }
 
 TEST_F(PipelinedImageLoaderTest, OriginalJpegUsesDirectDecodeWithoutColdReencoding) {
-    for (const bool high_precision : {false, true}) {
-        SCOPED_TRACE(high_precision);
+    for (const auto [high_precision, bypass] : {std::pair{false, false}, {true, false}, {false, true}}) {
+        SCOPED_TRACE(::testing::Message() << "16-bit=" << high_precision << ", bypass=" << bypass);
         auto settings = config();
         settings.use_16bit_color = high_precision;
         PipelinedImageLoader loader(settings);
         auto input = request(0, 0, false);
         input.params.resize_factor = 1;
         input.params.output_uint8 = !high_precision;
+        input.params.skip_blob_cache = bypass;
         loader.prefetch({input});
         const auto ready = loader.get();
         ASSERT_TRUE(ready.tensor.is_valid());
@@ -209,12 +210,14 @@ TEST_F(PipelinedImageLoaderTest, OriginalJpegUsesDirectDecodeWithoutColdReencodi
         const auto stats = loader.get_stats();
         EXPECT_EQ(stats.cold_path_misses, 0u);
         EXPECT_EQ(stats.cpu_decode_calls, 0u);
-        EXPECT_EQ(stats.hot_path_hits, 1u);
         input.sequence_id = 1;
         loader.prefetch({input});
         const auto repeated = loader.get();
+        EXPECT_GE(loader.get_stats().hot_path_hits, 1u);
         EXPECT_EQ(ready.tensor.to(DataType::Float32).cpu().to_vector(),
                   repeated.tensor.to(DataType::Float32).cpu().to_vector());
+        EXPECT_EQ(loader.get_stats().jpeg_cache_entries, bypass ? 0u : 1u);
+        EXPECT_EQ(loader.get_stats().spill_cache_entries, 0u);
     }
 }
 
@@ -442,6 +445,47 @@ TEST_F(PipelinedImageLoaderTest, TrainingStartupOnlyPrefetchesBoundedBatch) {
     }
 }
 
+TEST(PipelinedLoaderSampler, SynchronizedGroupsStayIntactWithBoundedPrefetch) {
+    const lfs::test::licht::TemporaryDirectory directory("lfs-synchronized-camera-batch");
+    const auto image_path = directory.path / "view.jpg";
+    save_image(image_path, Tensor::full({3, 32, 32}, 0.5f, Device::CPU));
+    PipelinedLoaderConfig loader_config;
+    loader_config.prefetch_count = 2;
+    const auto empty = Tensor::zeros({0}, Device::CPU);
+    std::vector<std::shared_ptr<Camera>> cameras;
+    for (int i = 0; i < 7; ++i) {
+        cameras.push_back(std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            1.f, 1.f, .5f, .5f, empty, empty, CameraModelType::PINHOLE,
+            image_path.filename().string(), image_path, std::filesystem::path{}, 32, 32, i));
+    }
+    auto dataset = std::make_shared<lfs::training::CameraDataset>(
+        cameras, lfs::training::DatasetConfig{});
+    auto groups = std::make_shared<const std::vector<std::vector<size_t>>>(
+        std::vector<std::vector<size_t>>{{0, 1, 2, 3, 4, 5}, {6}});
+    constexpr uint64_t seed = 42;
+    using Sampler = lfs::training::InfiniteRandomSampler;
+    lfs::training::PipelinedDataLoader<Sampler> loader(
+        dataset, Sampler(groups, seed, 0), loader_config);
+    Sampler expected(groups->size(), seed, 0);
+    for (int batch = 0; batch < 4; ++batch) {
+        const auto sampled = expected.next(1);
+        ASSERT_TRUE(sampled);
+        const auto& group = (*groups)[sampled->front()];
+        std::vector<Camera*> expected_cameras;
+        for (const auto index : group)
+            expected_cameras.push_back(cameras[index].get());
+        std::vector<Camera*> observed;
+        for (size_t view = 0; view < group.size(); ++view) {
+            const auto example = loader.next();
+            ASSERT_TRUE(example);
+            EXPECT_EQ(example->camera_batch_size, group.size());
+            observed.push_back(example->data.camera);
+        }
+        EXPECT_TRUE(std::is_permutation(observed.begin(), observed.end(), expected_cameras.begin()));
+    }
+}
+
 // Catches a CPU-decoded PNG still being downscaled by the host bilinear resampler
 // instead of the GPU Lanczos filter the JPEG path uses.
 TEST_F(PipelinedImageLoaderTest, PngMaxWidthUsesOneDecodeAndGpuLanczos) {
@@ -531,6 +575,18 @@ TEST_F(PipelinedImageLoaderTest, SkipBlobCacheIgnoresTheTrainingJpegCopy) {
 
     params.skip_blob_cache = true;
     EXPECT_EQ(loader.load_image_immediate(png_path, params).cpu().to_vector_uint8(), lossless);
+
+    request.sequence_id = 1;
+    request.params = params;
+    loader.prefetch({request});
+    EXPECT_EQ(loader.get().tensor.cpu().to_vector_uint8(), lossless);
+
+    PipelinedImageLoader uncached(config());
+    uncached.prefetch({request});
+    EXPECT_EQ(uncached.get().tensor.cpu().to_vector_uint8(), lossless);
+    EXPECT_EQ(uncached.get_stats().jpeg_cache_entries, 0u);
+    EXPECT_EQ(uncached.get_stats().jpeg_cache_bytes, 0u);
+    EXPECT_EQ(uncached.get_stats().spill_cache_entries, 0u);
 }
 
 // Catches the alpha-as-mask path resizing RGBA on the host: its RGB would then differ
@@ -647,6 +703,19 @@ TEST_F(PipelinedImageLoaderTest, AlphaAsMaskCacheKeepsResizedAlpha) {
     ASSERT_EQ(cached.size(), first.size());
     for (size_t pixel = 0; pixel < first.size(); ++pixel)
         EXPECT_EQ(cached[pixel], first[pixel]) << "pixel=" << pixel;
+
+    params.skip_blob_cache = true;
+    PipelinedImageLoader uncached(config());
+    ImageRequest input{};
+    input.path = image_path;
+    input.params = params;
+    input.extract_alpha_as_mask = true;
+    uncached.prefetch({input});
+    const auto bypassed = uncached.get();
+    ASSERT_TRUE(bypassed.mask);
+    EXPECT_EQ(bypassed.mask->cpu().to_vector(), first);
+    EXPECT_EQ(uncached.get_stats().jpeg_cache_entries, 0u);
+    EXPECT_EQ(uncached.get_stats().spill_cache_entries, 0u);
 }
 
 TEST_F(PipelinedImageLoaderTest, ImmediateCacheHitDoesNotRepeatResize) {
@@ -844,6 +913,13 @@ TEST_F(PipelinedImageLoaderTest, MaskCacheHitPreservesInvertAndThresholdSemantic
     }
     EXPECT_GT(zeros, 0u);
     EXPECT_GT(ones, 0u);
+
+    PipelinedImageLoader uncached(config());
+    normal_request.params.skip_blob_cache = true;
+    uncached.prefetch({normal_request});
+    EXPECT_EQ(mask_values(uncached.get()), normal_values);
+    EXPECT_EQ(uncached.get_stats().jpeg_cache_entries, 0u);
+    EXPECT_EQ(uncached.get_stats().spill_cache_entries, 0u);
 }
 
 TEST_F(PipelinedImageLoaderTest, MultipleRequestsPreserveIdsAndOptionalMask) {

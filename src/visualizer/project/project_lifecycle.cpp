@@ -9,8 +9,11 @@
 #include "core/resource_messages.hpp"
 #include "gui/editor/python_editor.hpp"
 #include "gui/panels/python_console_panel.hpp"
+#include "io/capture_omit_filter.hpp"
 #include "io/project_operations.hpp"
+#include "io/session_chapters.hpp"
 #include "io/sfm_observation_chapter.hpp"
+#include "python/runner.hpp"
 
 #include "core/assert.hpp"
 #include "core/checkpoint_format.hpp"
@@ -20,6 +23,7 @@
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
+#include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/modal_request.hpp"
 #include "core/parameter_manager.hpp"
@@ -54,6 +58,7 @@
 #include "scene/scene_manager.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/project_snapshot_chapters.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
@@ -402,6 +407,13 @@ namespace lfs::vis::project {
                             "project-trainer-restore-failed"),
                 });
             }
+        }
+
+        std::filesystem::path projectDatasetReferencePath(const std::filesystem::path& source, const SceneManager* scene_manager) {
+            if (lfs::core::native_fs::is_regular_file(source) && lfs::io::Loader::isDatasetPath(source) &&
+                !(scene_manager && scene_manager->hasTemporalCapture()))
+                return lfs::io::resolve_dataset_root(source);
+            return source;
         }
 
         [[nodiscard]] std::optional<
@@ -755,7 +767,7 @@ namespace lfs::vis::project {
             const RestoreFailureHandler& on_failure = {}) {
             const auto& live_scene = scene_manager.getScene();
             const auto bound_model = document.scene_graph().training_model_uuid();
-            if (!live_scene.hasTrainingData() || !bound_model ||
+            if (!live_scene.hasTrainingData(ckpt_params.temporal_training) || !bound_model ||
                 !bound_model->has_value() ||
                 **bound_model != live_scene.getTrainingModelNodeUuid()) {
                 reportTrainerRestoreFailure(
@@ -765,10 +777,13 @@ namespace lfs::vis::project {
                 return;
             }
 
-            const auto old_root =
-                lfs::io::resolve_dataset_root(ckpt_params.dataset.data_path);
+            const auto manifest_name = ckpt_params.dataset.data_path.filename();
+            const bool resolved_manifest = ckpt_params.temporal_training && lfs::core::has_extension(dataset_root, ".json");
             const auto new_root =
                 lfs::io::resolve_dataset_root(dataset_root);
+            const auto camera_root = resolved_manifest ? new_root : dataset_root;
+            const auto old_root =
+                lfs::io::resolve_dataset_root(ckpt_params.dataset.data_path);
             if (!old_root.empty() &&
                 old_root.lexically_normal() !=
                     new_root.lexically_normal()) {
@@ -785,18 +800,20 @@ namespace lfs::vis::project {
             }
             revalidateHydratedCameraImages(
                 scene_manager);
-            ckpt_params.dataset.data_path = dataset_root;
+            ckpt_params.dataset.data_path = ckpt_params.temporal_training && !resolved_manifest
+                                                ? camera_root / manifest_name
+                                                : dataset_root;
 
             // Reset path authority without re-applying
             // PRMS onto the live trainer (ownership
             // matrix rule 3).
-            scene_manager.setDatasetPath(dataset_root);
+            scene_manager.setDatasetPath(camera_root);
             if (auto* data_loader =
                     viewer.getDataLoader()) {
                 auto loader_params =
                     data_loader->getParameters();
                 loader_params.dataset.data_path =
-                    dataset_root;
+                    ckpt_params.dataset.data_path;
                 if (!ckpt_params.dataset.output_path
                          .empty()) {
                     loader_params.dataset.output_path =
@@ -807,7 +824,7 @@ namespace lfs::vis::project {
             if (auto* param_mgr =
                     viewer.getParameterManager()) {
                 param_mgr->getDatasetConfig().data_path =
-                    dataset_root;
+                    ckpt_params.dataset.data_path;
             }
 
             auto* trainer_manager =
@@ -906,8 +923,22 @@ namespace lfs::vis::project {
             const std::filesystem::path& rebase_from =
                 {},
             const RestoreFailureHandler& on_failure = {}) {
-            const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
+            const bool temporal = scene_manager.hasTemporalCapture();
+            const bool resolved_manifest = temporal && lfs::core::has_extension(dataset_root, ".json");
             const auto new_root = lfs::io::resolve_dataset_root(dataset_root);
+            const auto camera_root = resolved_manifest ? new_root : dataset_root;
+            auto training_source = dataset_root;
+            if (temporal && !resolved_manifest) {
+                if (lfs::core::has_extension(rebase_from, ".json")) {
+                    training_source = camera_root / rebase_from.filename();
+                } else if (auto manifest = lfs::training::temporal_capture_manifest_in_directory(camera_root)) {
+                    training_source = *manifest;
+                } else {
+                    reportTrainerRestoreFailure(viewer, "The temporal dataset folder is missing its capture manifest", on_failure);
+                    return;
+                }
+            }
+            const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
             if (!old_root.empty() &&
                 old_root.lexically_normal() !=
                     new_root.lexically_normal()) {
@@ -948,7 +979,7 @@ namespace lfs::vis::project {
                 return;
             }
             if (!scene_manager.getScene()
-                     .hasTrainingData()) {
+                     .hasTrainingData(temporal)) {
                 reportTrainerRestoreFailure(
                     viewer,
                     "Hydrated scene has no cameras", on_failure);
@@ -966,7 +997,11 @@ namespace lfs::vis::project {
 
             auto params =
                 parameter_manager->createForDataset(
-                    dataset_root, output_path);
+                    training_source, output_path);
+            if (temporal) {
+                params.temporal_training = true;
+                params.apply_temporal_defaults();
+            }
             auto initialization = document.project().training_initialization();
             if (!initialization) {
                 reportTrainerRestoreFailure(viewer, developerError(initialization.error()), on_failure);
@@ -1007,9 +1042,8 @@ namespace lfs::vis::project {
                 }
             }
             data_loader->setParameters(params);
-            scene_manager.setDatasetPath(dataset_root);
-            parameter_manager->getDatasetConfig()
-                .data_path = dataset_root;
+            scene_manager.setDatasetPath(camera_root);
+            parameter_manager->bindTrainingDataset(params.dataset, params.temporal_training, true);
 
             try {
                 auto trainer = std::make_unique<
@@ -1743,6 +1777,43 @@ namespace lfs::vis::project {
         selectedNodeUuids(VisualizerImpl& viewer);
 
         [[nodiscard]] lfs::Result<
+            lfs::io::project::EmbeddedPayloadProvenance>
+        payloadProvenance(
+            const SceneManager& manager,
+            const lfs::core::SceneNode& node,
+            const std::string& fourcc);
+
+        [[nodiscard]] bool hasMatchingEmbeddedDecision(
+            const lfs::io::project::ProjectChapter& project,
+            const lfs::core::Uuid& node_uuid,
+            const std::string_view fourcc) {
+            const auto decisions = project.embed_decisions();
+            if (!decisions) {
+                return false;
+            }
+            return std::ranges::any_of(*decisions, [&](const auto& decision) {
+                return decision.node_uuid == node_uuid &&
+                       decision.payload_fourcc == fourcc &&
+                       decision.decision == "embedded" &&
+                       !decision.reference_uuid;
+            });
+        }
+
+        [[nodiscard]] bool hasMatchingEmbeddedProvenance(
+            const lfs::io::project::ProjectChapter& project,
+            const lfs::core::Uuid& node_uuid,
+            const std::string_view fourcc) {
+            const auto provenance = project.embedded_payload_provenance();
+            if (!provenance) {
+                return false;
+            }
+            return std::ranges::any_of(*provenance, [&](const auto& record) {
+                return record.node_uuid == node_uuid &&
+                       record.fourcc == fourcc;
+            });
+        }
+
+        [[nodiscard]] lfs::Result<
             lfs::training::
                 ProjectSnapshotDocumentContext>
         captureTrainingDocumentContext(
@@ -1750,6 +1821,7 @@ namespace lfs::vis::project {
             const ProjectDocument& document,
             const lfs::io::project::CommitKind
                 durable_commit_kind,
+            const bool payload_dirty,
             std::optional<
                 lfs::io::project::WriterLockLease>
                 writer_lock_lease =
@@ -1811,10 +1883,7 @@ namespace lfs::vis::project {
                     existing = **current;
                 }
                 const auto dataset_ref_path =
-                    lfs::core::native_fs::is_regular_file(dataset_path) &&
-                            lfs::io::Loader::isDatasetPath(dataset_path)
-                        ? lfs::io::resolve_dataset_root(dataset_path)
-                        : dataset_path;
+                    projectDatasetReferencePath(dataset_path, viewer.getSceneManager());
                 if (auto minted =
                         lfs::io::project::
                             upsert_path_reference(
@@ -1842,10 +1911,12 @@ namespace lfs::vis::project {
                             minted.error()));
                 }
             }
+            const auto& scene = viewer.getScene();
+            const lfs::io::project::CaptureOmitFilter omit_filter(scene, {});
             decltype(lfs::training::ProjectSnapshotDocumentContext::camera_mask_sources) mask_sources;
             std::unordered_set<lfs::core::Uuid> mask_assets;
-            for (const auto* node : viewer.getScene().getNodes()) {
-                if (!node || !node->camera || !node->camera->mask_asset_uuid())
+            for (const auto* node : scene.getNodes()) {
+                if (!node || omit_filter.omits(node->uuid) || !node->camera || !node->camera->mask_asset_uuid())
                     continue;
                 const auto asset = *node->camera->mask_asset_uuid();
                 if (!mask_assets.insert(asset).second)
@@ -1859,6 +1930,226 @@ namespace lfs::vis::project {
                 if (!shared)
                     return std::move(shared).error();
                 mask_sources.emplace_back(asset, std::make_shared<const lfs::io::project::LazyChunkValue>(std::move(*shared)));
+            }
+            auto existing_nodes = document.scene_graph().nodes();
+            if (!existing_nodes) {
+                return std::move(existing_nodes).error();
+            }
+            const auto training_uuid = scene.getTrainingModelNodeUuid();
+            const auto* const scene_manager = viewer.getSceneManager();
+            lfs::io::project::ScenePayloadBindings payload_bindings;
+            for (const auto& record : *existing_nodes) {
+                if (record.uuid != training_uuid && record.payload &&
+                    !omit_filter.omits(record.uuid)) {
+                    payload_bindings.emplace(record.uuid, *record.payload);
+                }
+            }
+            decltype(lfs::training::ProjectSnapshotDocumentContext::splat_payloads) splat_payloads;
+            decltype(lfs::training::ProjectSnapshotDocumentContext::point_cloud_payloads) point_cloud_payloads;
+            decltype(lfs::training::ProjectSnapshotDocumentContext::mesh_payloads) mesh_payloads;
+            const auto* const source_reader = document.source_reader();
+            const auto has_live_source_chunk = [&](const lfs::io::project::Fourcc fourcc,
+                                                   const lfs::core::Uuid& uuid) {
+                if (!document.source_path() || !source_reader) {
+                    return false;
+                }
+                const auto* row = source_reader->find(fourcc, uuid);
+                return row != nullptr && row->is_live();
+            };
+            const bool document_dirty = document.dirty();
+            for (const auto* node : scene.getNodes()) {
+                if (!node || omit_filter.omits(node->uuid) || node->uuid == training_uuid) {
+                    continue;
+                }
+                const bool geometry =
+                    node->type == lfs::core::NodeType::SPLAT ||
+                    node->type == lfs::core::NodeType::POINTCLOUD ||
+                    node->type == lfs::core::NodeType::MESH;
+                if (!geometry) {
+                    continue;
+                }
+                auto binding = payload_bindings.find(node->uuid);
+                if (binding == payload_bindings.end()) {
+                    std::string fourcc;
+                    std::string source_kind;
+                    if (node->type == lfs::core::NodeType::SPLAT) {
+                        fourcc = "SPLT";
+                        source_kind = "generated";
+                    } else if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                        fourcc = "PCLD";
+                        source_kind = "pointcloud";
+                    } else {
+                        fourcc = "MESH";
+                        source_kind = "mesh";
+                    }
+                    binding = payload_bindings
+                                  .emplace(
+                                      node->uuid,
+                                      lfs::io::project::PayloadBinding{
+                                          .fourcc = std::move(fourcc),
+                                          .instance_uuid = node->uuid,
+                                          .reference_uuid = std::nullopt,
+                                          .source_kind = std::move(source_kind),
+                                      })
+                                  .first;
+                } else if (node->type == lfs::core::NodeType::SPLAT &&
+                           binding->second.fourcc == "DSRC" &&
+                           node->payload_hydration == lfs::core::PayloadHydrationState::Loaded &&
+                           (payload_dirty || node->payload_diverged)) {
+                    binding->second = lfs::io::project::PayloadBinding{
+                        .fourcc = "SPLT",
+                        .instance_uuid = node->uuid,
+                        .reference_uuid = std::nullopt,
+                        .source_kind = "generated",
+                    };
+                }
+                const auto& fourcc = binding->second.fourcc;
+                const auto instance_uuid = binding->second.instance_uuid;
+                if (fourcc == "DSRC") {
+                    if (!has_live_source_chunk(lfs::io::project::FOURCC_DSRC, instance_uuid) &&
+                        mask_assets.insert(instance_uuid).second) {
+                        const auto* source = document.find_dataset_source(instance_uuid);
+                        if (!source) {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::DataLoss,
+                                "An embedded splat payload is missing.",
+                                std::format("Training snapshot splat {} has no DSRC payload",
+                                            instance_uuid.to_string()),
+                                "DSRC");
+                        }
+                        auto shared = source->share();
+                        if (!shared) {
+                            return std::move(shared).error();
+                        }
+                        mask_sources.emplace_back(
+                            instance_uuid,
+                            std::make_shared<const lfs::io::project::LazyChunkValue>(std::move(*shared)));
+                    }
+                    continue;
+                }
+                if (fourcc != "SPLT" && fourcc != "PCLD" && fourcc != "MESH") {
+                    continue;
+                }
+                const auto fourcc_tag = fourcc == "SPLT"   ? lfs::io::project::FOURCC_SPLT
+                                        : fourcc == "PCLD" ? lfs::io::project::FOURCC_PCLD
+                                                           : lfs::io::project::FOURCC_MESH;
+                const bool in_memory_on_document =
+                    (fourcc == "SPLT" && document.find_splat(instance_uuid) != nullptr) ||
+                    (fourcc == "PCLD" && document.find_point_cloud(instance_uuid) != nullptr) ||
+                    (fourcc == "MESH" && document.find_mesh(instance_uuid) != nullptr);
+                const bool on_disk = has_live_source_chunk(fourcc_tag, instance_uuid);
+                const bool loaded = node->payload_hydration == lfs::core::PayloadHydrationState::Loaded;
+                const bool live_payload_dirty = loaded && payload_dirty;
+                const bool clean_on_disk =
+                    !live_payload_dirty && on_disk && (!in_memory_on_document || !document_dirty);
+                if (!clean_on_disk) {
+                    if (fourcc == "SPLT") {
+                        if (!live_payload_dirty && document.find_splat(instance_uuid)) {
+                            splat_payloads.emplace_back(
+                                instance_uuid,
+                                std::make_shared<const lfs::io::project::SplatChapterPayload>(
+                                    *document.find_splat(instance_uuid)));
+                        } else if (loaded) {
+                            std::unique_ptr<lfs::core::SplatData> extracted_model;
+                            const lfs::core::SplatData* model = node->model.get();
+                            if (!model) {
+                                extracted_model = scene.extractConsolidatedNodeModel(node->uuid);
+                                model = extracted_model.get();
+                            }
+                            if (!model) {
+                                return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                    lfs::ErrorCode::DataLoss,
+                                    "A loaded splat node has no model.",
+                                    node->uuid.to_string(),
+                                    "SPLT");
+                            }
+                            auto captured = lfs::io::project::SplatChapterPayload::capture(
+                                *model, lfs::io::project::SplatSourceKind::Generated, false);
+                            if (!captured) {
+                                return std::move(captured).error();
+                            }
+                            splat_payloads.emplace_back(
+                                instance_uuid,
+                                std::make_shared<const lfs::io::project::SplatChapterPayload>(
+                                    std::move(*captured)));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("SPLT node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    } else if (fourcc == "PCLD") {
+                        if (!live_payload_dirty && document.find_point_cloud(instance_uuid)) {
+                            point_cloud_payloads.emplace_back(instance_uuid, *document.find_point_cloud(instance_uuid));
+                        } else if (loaded && node->point_cloud) {
+                            point_cloud_payloads.emplace_back(
+                                instance_uuid, lfs::io::project::PointCloudPayload(node->point_cloud));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("PCLD node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    } else {
+                        if (!live_payload_dirty && document.find_mesh(instance_uuid)) {
+                            mesh_payloads.emplace_back(instance_uuid, *document.find_mesh(instance_uuid));
+                        } else if (loaded && node->mesh) {
+                            mesh_payloads.emplace_back(
+                                instance_uuid, lfs::io::project::MeshPayload(node->mesh));
+                        } else {
+                            return fail<lfs::training::ProjectSnapshotDocumentContext>(
+                                lfs::ErrorCode::FailedPrecondition,
+                                "An unloaded node has no clean project payload.",
+                                std::format("MESH node {} cannot be written as empty",
+                                            node->uuid.to_string()),
+                                "project.partial_save");
+                        }
+                    }
+                }
+                if (!hasMatchingEmbeddedDecision(project, node->uuid, fourcc)) {
+                    const std::string reason =
+                        node->type == lfs::core::NodeType::SPLAT &&
+                                node->name == lfs::core::kSkyboxBackgroundNodeName
+                            ? "generated skybox background shell"
+                            : "project-owned scene payload";
+                    if (auto decision = project.upsert_embed_decision({
+                            .uuid = node->uuid,
+                            .node_uuid = node->uuid,
+                            .payload_fourcc = fourcc,
+                            .decision = "embedded",
+                            .reference_uuid = std::nullopt,
+                            .reason = reason,
+                        });
+                        !decision) {
+                        return std::move(decision).error();
+                    }
+                }
+                if (!hasMatchingEmbeddedProvenance(project, node->uuid, fourcc)) {
+                    lfs::io::project::EmbeddedPayloadProvenance provenance{
+                        .uuid = node->uuid,
+                        .node_uuid = node->uuid,
+                        .fourcc = fourcc,
+                        .import_locator = {.preferred = std::format("generated:{}", node->uuid.to_string()),
+                                           .base = lfs::io::project::LocatorBase::Absolute,
+                                           .absolute_fallback = std::nullopt},
+                        .import_fingerprint = {},
+                        .content_xxh3_128 = {},
+                    };
+                    if (scene_manager) {
+                        auto resolved = payloadProvenance(*scene_manager, *node, fourcc);
+                        if (!resolved) {
+                            return std::move(resolved).error();
+                        }
+                        provenance = std::move(*resolved);
+                    }
+                    if (auto recorded = project.upsert_embedded_payload_provenance(provenance); !recorded) {
+                        return std::move(recorded).error();
+                    }
+                }
             }
             return lfs::training::
                 ProjectSnapshotDocumentContext{
@@ -1896,6 +2187,10 @@ namespace lfs::vis::project {
                         std::move(
                             writer_lock_lease),
                     .camera_mask_sources = std::move(mask_sources),
+                    .payload_bindings = std::move(payload_bindings),
+                    .splat_payloads = std::move(splat_payloads),
+                    .point_cloud_payloads = std::move(point_cloud_payloads),
+                    .mesh_payloads = std::move(mesh_payloads),
                 };
         }
 
@@ -3002,15 +3297,30 @@ namespace lfs::vis::project {
                     UNAVAILABLE));
             return false;
         }
-        if (auto problem =
-                describeDatasetFolderProblem(new_root)) {
+        auto source = new_root;
+        if (const auto& manifest = pending_dataset_relocation_->temporal_manifest) {
+            if (manifest->empty()) {
+                const auto discovered = lfs::training::temporal_capture_manifest_in_directory(new_root);
+                if (!discovered) {
+                    set_error(LOC(lichtfeld::Strings::DatasetRelocate::UNAVAILABLE));
+                    return false;
+                }
+                source = *discovered;
+            } else {
+                source /= *manifest;
+            }
+            if (const auto capture = lfs::training::read_temporal_capture(source, new_root); !capture) {
+                set_error(std::string(capture.error().user_message()));
+                return false;
+            }
+        } else if (auto problem = describeDatasetFolderProblem(new_root)) {
             set_error(std::move(*problem));
             return false;
         }
         auto retry =
             std::move(pending_dataset_relocation_->retry);
         pending_dataset_relocation_.reset();
-        retry(new_root);
+        retry(source);
         return true;
     }
 
@@ -3025,6 +3335,7 @@ namespace lfs::vis::project {
 
     void ProjectLifecycle::beginPendingDatasetRelocation(
         std::filesystem::path missing_path,
+        std::optional<std::filesystem::path> temporal_manifest,
         std::function<void(const std::filesystem::path&)>
             retry) {
         const auto epoch =
@@ -3032,6 +3343,7 @@ namespace lfs::vis::project {
         pending_dataset_relocation_ =
             PendingDatasetRelocation{
                 .missing_path = std::move(missing_path),
+                .temporal_manifest = std::move(temporal_manifest),
                 .open_epoch = epoch,
                 .retry = std::move(retry),
             };
@@ -3062,8 +3374,12 @@ namespace lfs::vis::project {
         if (rebase_from.empty()) {
             rebase_from = missing_path;
         }
+        const auto* scene_manager = viewer_.getSceneManager();
+        std::optional<std::filesystem::path> manifest;
+        if (scene_manager && scene_manager->hasTemporalCapture())
+            manifest = lfs::core::has_extension(rebase_from, ".json") ? rebase_from.filename() : std::filesystem::path{};
         beginPendingDatasetRelocation(
-            std::move(missing_path),
+            std::move(missing_path), std::move(manifest),
             [this, epoch,
              output_path = std::move(output_path),
              old_root = std::move(rebase_from)](
@@ -3117,7 +3433,7 @@ namespace lfs::vis::project {
         const auto epoch =
             epoch_.load(std::memory_order_acquire);
         beginPendingDatasetRelocation(
-            std::move(missing_path),
+            std::move(missing_path), ckpt_params.temporal_training ? std::optional(ckpt_params.dataset.data_path.filename()) : std::nullopt,
             [this, epoch, checkpoint_uuid, ckpt_params,
              expected_iteration](
                 const std::filesystem::path& new_root) {
@@ -4275,6 +4591,8 @@ namespace lfs::vis::project {
                 "Dataset embedding requires a titled project",
                 "project.dataset_embed"));
         }
+        if (auto supported = document_->validate_dataset_embedding(viewer_.getTrainer() && viewer_.getTrainer()->isTemporalTraining()); !supported)
+            return reportDatasetEmbedStartFailure(std::move(supported));
         if (isTrainingWriteWindowOpen()) {
             return reportDatasetEmbedStartFailure(fail<void>(
                 lfs::ErrorCode::FailedPrecondition,
@@ -4726,6 +5044,8 @@ namespace lfs::vis::project {
                 -> std::optional<
                     lfs::training::
                         ProjectSnapshotDocumentContext> {
+                const std::lock_guard document_lock(
+                    document_access_mutex_);
                 if (!document_) {
                     return std::nullopt;
                 }
@@ -4741,6 +5061,8 @@ namespace lfs::vis::project {
                                   CommitKind::Recovered
                             : lfs::io::project::
                                   CommitKind::Explicit,
+                        payload_dirty_.load(
+                            std::memory_order_acquire),
                         snapshotWriterLease(dest));
                 if (!context) {
                     LOG_WARN(
@@ -4843,8 +5165,10 @@ namespace lfs::vis::project {
                     create_error.message(),
                     "project.project_location");
             }
-            const auto stem = sanitizedProjectFileStem(
-                lfs::core::path_to_utf8(dataset.data_path.filename()));
+            const auto dataset_name = trainer->getParams().temporal_training
+                                          ? dataset.data_path.parent_path().filename()
+                                          : dataset.data_path.filename();
+            const auto stem = sanitizedProjectFileStem(lfs::core::path_to_utf8(dataset_name));
             lfs::Error last_error = lifecycleError(
                 lfs::ErrorCode::Unavailable,
                 "The training project could not be created.",
@@ -5132,6 +5456,16 @@ namespace lfs::vis::project {
         if (!trainer || !document_) {
             return false;
         }
+        const auto live_training_uuid =
+            viewer_.getScene().getTrainingModelNodeUuid();
+        if (!live_training_uuid.is_nil()) {
+            const auto stored_training_uuid =
+                document_->scene_graph().training_model_uuid();
+            if (!stored_training_uuid || !*stored_training_uuid ||
+                **stored_training_uuid != live_training_uuid) {
+                return true;
+            }
+        }
         // A paused training loop points at the next iteration, while its
         // checkpoint contains the last completed iteration. Compare using
         // the same iteration that the snapshot writer records.
@@ -5197,6 +5531,8 @@ namespace lfs::vis::project {
                       CommitKind::Recovered
                 : lfs::io::project::
                       CommitKind::Explicit,
+            payload_dirty_.load(
+                std::memory_order_acquire),
             snapshotWriterLease(snapshot_destination));
         if (!context) {
             return lfs::Status::failure(
@@ -6806,6 +7142,11 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::prepareForEditModeTransition() {
+        if (const auto* scene = viewer_.getSceneManager(); scene && !scene->canDetachTrainingMotion()) {
+            return fail<void>(lfs::ErrorCode::FailedPrecondition, LOC("training_panel.temporal_edit_unavailable"),
+                              "Edit Mode cannot preserve temporal motion when detaching the trainer",
+                              "project.temporal_training");
+        }
         auto* const trainer = viewer_.getTrainer();
         if (!trainer) {
             return {};
@@ -6877,12 +7218,30 @@ namespace lfs::vis::project {
             return lfs::Status::failure(
                 std::move(existing_nodes).error());
         }
+        const lfs::io::project::CaptureOmitFilter
+            omit_filter(scene, {});
         lfs::io::project::ScenePayloadBindings
             bindings;
         for (const auto& record : *existing_nodes) {
-            if (record.payload) {
+            if (record.payload &&
+                !omit_filter.omits(record.uuid)) {
                 bindings.emplace(
                     record.uuid, *record.payload);
+            }
+        }
+
+        std::unordered_map<lfs::core::Uuid, lfs::core::Uuid> sequence_frame_owners;
+        if (const auto* gui = viewer_.getGuiManager()) {
+            for (const auto* clip : gui->sequencerUI().numberedPlyClips()) {
+                const auto* container = scene.getNodeByUuid(clip->node_uuid);
+                if (!container || omit_filter.omits(container->uuid))
+                    continue;
+                for (const auto& frame : clip->frames) {
+                    const auto* node = scene.getNodeByUuid(frame.node_uuid);
+                    if (node && node->parent_id == container->id && !node->payload_diverged &&
+                        lfs::io::project::isPortablePlySequenceLocator(lfs::core::path_to_utf8(frame.path.filename())))
+                        sequence_frame_owners.emplace(node->uuid, container->uuid);
+                }
             }
         }
 
@@ -6899,6 +7258,9 @@ namespace lfs::vis::project {
                     node->uuid);
                 continue;
             }
+            if (omit_filter.omits(node->uuid)) {
+                continue;
+            }
             const bool geometry =
                 node->type ==
                     lfs::core::NodeType::SPLAT ||
@@ -6909,9 +7271,25 @@ namespace lfs::vis::project {
             if (!geometry) {
                 continue;
             }
-            const auto existing =
-                bindings.find(node->uuid);
+            const auto existing = bindings.find(node->uuid);
+            const auto frame_owner = sequence_frame_owners.find(node->uuid);
+            if (node->type == lfs::core::NodeType::SPLAT && node->uuid != training_uuid &&
+                frame_owner != sequence_frame_owners.end() &&
+                (existing == bindings.end() || existing->second.fourcc == "SEQR")) {
+                bindings.insert_or_assign(node->uuid, PayloadBinding{
+                                                          .fourcc = "SEQR",
+                                                          .instance_uuid = frame_owner->second,
+                                                          .source_kind = "ply_sequence_frame"});
+                continue;
+            }
             if (existing != bindings.end()) {
+                if (existing->second.fourcc == "SEQR" && !viewer_.isProjectSessionRestorePending()) {
+                    existing->second = PayloadBinding{
+                        .fourcc = "SPLT",
+                        .instance_uuid = node->uuid,
+                        .source_kind = "generated"};
+                    continue;
+                }
                 // Keep the original encoding for view-only saves. Geometry edits
                 // must capture the current resident splats instead of reusing the
                 // uploaded DSRC bytes and silently losing those edits on reopen.
@@ -7506,6 +7884,8 @@ namespace lfs::vis::project {
                     std::move(snapshot).error());
             }
             auto dataset_path = loadedDatasetPath();
+            if (const auto* trainer = viewer_.getTrainer(); trainer && trainer->getParams().temporal_training)
+                dataset_path = trainer->getParams().dataset.data_path;
             lfs::training::absolutize_dataset_path_for_snapshot(
                 dataset_path);
             if (!dataset_path.empty()) {
@@ -7523,10 +7903,7 @@ namespace lfs::vis::project {
                     existing = **current;
                 }
                 const auto dataset_ref_path =
-                    lfs::core::native_fs::is_regular_file(dataset_path) &&
-                            lfs::io::Loader::isDatasetPath(dataset_path)
-                        ? lfs::io::resolve_dataset_root(dataset_path)
-                        : dataset_path;
+                    projectDatasetReferencePath(dataset_path, viewer_.getSceneManager());
                 auto minted =
                     lfs::io::project::
                         upsert_path_reference(
@@ -8015,6 +8392,8 @@ namespace lfs::vis::project {
                               CommitKind::Recovered
                         : lfs::io::project::
                               CommitKind::Explicit,
+                    payload_dirty_.load(
+                        std::memory_order_acquire),
                     recovery_session_ &&
                             recovered_master_path_ &&
                             normalized->lexically_normal() ==
@@ -9061,7 +9440,8 @@ namespace lfs::vis::project {
                                         0.20F + 0.55F * static_cast<float>(completed) /
                                                     static_cast<float>(total));
                                 }
-                            });
+                            },
+                            lfs::core::CheckpointModelUse::RestoreTraining);
                     if (!staged) {
                         const auto detail =
                             developerError(staged.error());
@@ -9520,7 +9900,7 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::newProject(
-        const ProjectSwitchDisposition disposition) {
+        const ProjectSwitchDisposition disposition, const NewProjectPurpose purpose) {
         if (auto preflight =
                 preflightSwitch(disposition);
             !preflight) {
@@ -9544,7 +9924,7 @@ namespace lfs::vis::project {
             return lfs::Status::failure(
                 std::move(created).error());
         }
-        if (deferCollisionSwitch([this, disposition] { return newProject(disposition); }))
+        if (deferCollisionSwitch([this, disposition, purpose] { return newProject(disposition, purpose); }))
             return {};
         if (!viewer_.getDataLoader() ||
             !viewer_.getDataLoader()->clearScene()) {
@@ -9554,6 +9934,8 @@ namespace lfs::vis::project {
                 "The scene clear request was rejected before switching projects",
                 "project.new");
         }
+        if (purpose == NewProjectPurpose::NewDocument)
+            lfs::python::reset_slam_project();
         stopHydrationThreads();
         cached_project_info_.reset();
         cached_bound_checkpoint_iteration_.reset();
@@ -10379,10 +10761,7 @@ namespace lfs::vis::project {
             }
         }
         auto dataset_root =
-            lfs::core::native_fs::is_regular_file(dataset_path) &&
-                    lfs::io::Loader::isDatasetPath(dataset_path)
-                ? lfs::io::resolve_dataset_root(dataset_path)
-                : dataset_path;
+            projectDatasetReferencePath(dataset_path, viewer_.getSceneManager());
         return ProjectTrainingSource{
             .parameters = std::move(*snapshot),
             .dataset_root = std::move(dataset_root),
@@ -10551,6 +10930,7 @@ namespace lfs::vis::project {
             .dataset_external_available =
                 resolveExternalDatasetRoot(*document_).has_value() ||
                 live_dataset_available,
+            .dataset_embedding_supported = document_->supports_dataset_embedding(viewer_.getTrainer() && viewer_.getTrainer()->isTemporalTraining()),
             .embedded_dataset_complete = [&] {
                 auto embedded = document_->parameters().embedded_dataset();
                 return embedded && *embedded && (*embedded)->complete; }(),

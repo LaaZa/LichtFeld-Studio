@@ -75,6 +75,7 @@ namespace lfs::vis {
 
     class LFS_VIS_API VisualizerImpl : public Visualizer {
         friend class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+        friend class SequencerFrameDemandTest_AppendedNumberedSourcesPlayIndependentlyAndRestore_Test;
         friend class gui::GuiManager;
         friend class gui::AsyncTaskManager;
         friend class gui::CollisionJobsTest;
@@ -157,7 +158,7 @@ namespace lfs::vis {
         [[nodiscard]] bool loadFileWouldReplaceScene(
             bool is_dataset,
             bool replace) const;
-        bool resetUntitledSessionForReplaceLoad();
+        bool resetUntitledSessionForReplaceLoad(bool cancel_pending_import = true);
         lfs::Result<ProjectOpenOutcome>
         projectOpen(
             const std::filesystem::path& path,
@@ -481,6 +482,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_HydratedDatasetReopenAllImagesMissingDoesNotCrash_Test;
         friend class VisualizerImplResetTest_MissingDatasetProjectArmsRelocationInsteadOfImport_Test;
         friend class VisualizerImplResetTest_RelocateProjectDatasetRestoresTrainerFromNewRoot_Test;
+        friend class VisualizerImplResetTest_RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences_Test;
         friend class VisualizerImplResetTest_RelocateRejectsFolderWithoutDatasetElements_Test;
         friend class VisualizerImplResetTest_OpeningAnotherProjectClearsPendingRelocation_Test;
         friend class VisualizerImplResetTest_MissingCheckpointDatasetProjectArmsRelocationInsteadOfInstall_Test;

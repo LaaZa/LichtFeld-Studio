@@ -120,6 +120,9 @@
   "vr.status_runtime_lost": "Votre environnement d'exécution OpenXR a été perdu. Redémarrez LichtFeld Studio pour vous reconnecter.",
   "vr.status_unavailable": "RV indisponible : {}",
   "vr.enter_blocked": "Impossible d'entrer en RV. Il faut une scène gaussienne en mode édition, sans entraînement, outil modal ni export en cours.",
+  "project.temporal_capture_external": "Les jeux de données de capture temporelle doivent rester externes.",
+  "scene.remove_temporal_camera_group": "Supprimez le groupe de caméras pour retirer ses observations temporelles.",
+  "scene.temporal_operation_unavailable": "Cette opération est indisponible pour les splats temporels.",
   "vr.enter_failed": "Impossible d'entrer en RV. {}",
   "vr.stopped": "La RV s'est arrêtée. {}",
   "preferences.gamepad_controls": "Périphérique et commandes",
@@ -157,6 +160,16 @@
   "io.no_finite_seed_points": "Le nuage de points ne contient aucun point initial fini. Une initialisation aléatoire sera utilisée.",
   "io.dataset_camera_invalid_focal": "{} caméra(s) du jeu de données ont été ignorées car leur focale est nulle, négative ou non finie (exemples : {}).",
   "io.dataset_camera_no_valid_focal": "Aucune caméra du jeu de données n’a une focale valide. Vérifiez l’étalonnage des caméras et rechargez le jeu de données.",
+  "io.temporal_motion_error": "La gaussienne {} présente l’erreur de position échantillonnée maximale, {}, au-dessus de la limite de {} unités de scène",
+  "io.motion_tolerance_invalid": "La tolérance de mouvement doit être positive et finie",
+  "io.opacity_tolerance_invalid": "La tolérance d’opacité exige une sortie PLY ou ASOG et une valeur comprise entre zéro et un",
+  "io.temporal_fps_required": "Saisissez la fréquence d’images de sortie pour cet élément, qui n’a aucune fréquence enregistrée.",
+  "io.temporal_fps_recorded": "Utilisez la fréquence enregistrée de {} images/s. Le passage à {} images/s nécessite un rééchantillonnage.",
+  "io.temporal_fps_endpoints": "À {} images/s, les deux extrémités de la capture de {:.6g} secondes ne coïncident pas avec les images de sortie.",
+  "io.asog_linear_fade": "ASOG ne peut pas conserver le fondu linéaire du clip {}.",
+  "io.trigsbin_clip_bounds": "TRiGS ne peut pas conserver les limites de clip entre deux images ou hors de la capture.",
+  "io.temporal_fps_invalid": "La fréquence d’images de sortie doit être positive et finie",
+  "io.asog_opacity_tolerance": "Le seuil d’opacité ASOG passe de {:.6g} à {:.6g}. Autorisez une erreur alpha d’au moins {} par gaussienne",
   "io.mesh_nonfinite_vertices": "Le maillage contient des coordonnées de sommets non finies.",
   "io.colmap_skipped_invalid_pose": "L’import COLMAP a ignoré des images dont la pose est invalide (nombre : {} ; exemples : {} [{}])",
   "ui.vram_window_1m": "1 min",
@@ -564,6 +577,8 @@
     "status.showing_projects.other": "Affichage de {count} projets"
   },
   "training": {
+    "frame": "Image",
+    "parameters_rejected": "Les paramètres d’entraînement n’ont pas été appliqués.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -896,7 +911,7 @@
       "max_screen_share": "Définit la limite de taille à l'écran pour chaque Gaussian. Baissez-la pour éviter les splats surdimensionnés, taches floues ou fausses surfaces en nappe couvrant trop la vue ; augmentez-la lorsque de grandes surfaces réelles nécessitent de plus grands splats. 0 ou 1 désactive la limite.",
       "screen_share_penalty": "Contrôle la force avec laquelle les splats trop grands à l'écran sont poussés à rétrécir. Augmentez lorsque de grands splats dominent ; baissez si des surfaces larges importantes s'effondrent.",
       "strategy": "La stratégie principale d'entraînement qui décide comment les Gaussians sont ajoutés, affinés ou élagués. Utilisez MRNF par défaut; utilisez MCMC ou IGS+ pour comparer le comportement ou traiter des cas spécifiques.",
-      "iterations": "Le nombre prévu d'étapes d'optimisation. En mode Auto, le planning utilise environ 100 itérations par image d'entraînement active, avec un minimum de 30 000 itérations. Augmentez pour les scènes complexes ou une convergence plus propre; diminuez pour des aperçus rapides.",
+      "iterations": "Le nombre prévu d'étapes d'optimisation. En mode Auto, le planning utilise environ 100 itérations par image d'entraînement active, avec un minimum de 30 000 itérations. Augmentez pour les scènes complexes ou une convergence plus propre; diminuez pour des aperçus rapides. Pour les jeux de données temporels, le mode automatique utilise 100 itérations par instant de capture actif, avec un minimum de 6 000.",
       "max_gaussians": "La limite supérieure de taille du modèle. Augmentez-la pour plus de détail si la VRAM le permet; réduisez-la pour limiter la mémoire, le coût d'entraînement et la taille de sortie.",
       "sh_degree": "Contrôle la quantité de couleur dépendante du point de vue que chaque Gaussian peut représenter. Utilisez 3 pour la meilleure qualité; des valeurs plus basses pour un entraînement plus rapide, moins de VRAM ou des scènes surtout diffuses.",
       "mask_mode": "Contrôle l'effet des masques sur la perte d'entraînement et l'opacité. Utilisez-le avec des masques objet/arrière-plan pour isoler le sujet, ignorer des zones indésirables ou imposer l'alpha.",
@@ -923,7 +938,7 @@
       "bg_modulation": "Choisit le fond d'entraînement derrière les pixels transparents ou vides. Color utilise la couleur fixe choisie. Modulation fait varier un fond RGB uni avec des couleurs sinusoïdales. Image utilise une image choisie. Random génère un bruit RGB par pixel à chaque étape.",
       "invert_masks": "Inverse le sens du masque. Utilisez-le lorsque vos masques noir et blanc utilisent la couleur opposée pour la région masquée.",
       "use_alpha_as_mask": "Utilise la transparence de l'image comme masque d'entraînement. Utilisez-le quand les images RGBA contiennent déjà le masque et qu'aucun fichier séparé n'est nécessaire.",
-      "steps_scaler": "Met à l'échelle ensemble les réglages basés sur des étapes. Auto utilise environ 100 itérations par image active, avec un minimum de 30 000 itérations.",
+      "steps_scaler": "Met à l'échelle ensemble les réglages basés sur des étapes. Auto utilise environ 100 itérations par image active, avec un minimum de 30 000 itérations. Pour les jeux de données temporels, le mode automatique utilise 100 itérations par instant de capture actif, avec un minimum de 6 000.",
       "densify_vram": "Jusqu'où la densification peut encore croître avant de manquer de VRAM, mesuré à chaque raffinement. La barre compare les Gaussiens actuels au maximum qui tient. Un peu de VRAM reste toujours libre pour les étapes d'entraînement et les raffinements."
     },
     "section.masking": "Paramètres de Masque",
@@ -1079,6 +1094,8 @@
     "format.ssog": "SSOG (chargement progressif PlayCanvas)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.asog": "ASOG (.asog)",
+    "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
     "format.usdz_nurec": "USDZ (NuRec)",
@@ -1518,6 +1535,7 @@
     "stop": "Arrêter l'Entraînement",
     "reset": "Réinitialiser l'Entraînement",
     "clear": "Effacer",
+    "temporal_edit_unavailable": "Le mode édition ne peut pas conserver le mouvement de ce modèle entraîné.",
     "switch_edit_mode": "Mode Édition",
     "save_project": "Enregistrer le projet",
     "project_saved": "Projet enregistré !",
@@ -1780,6 +1798,9 @@
     "load_without_saving": "Charger sans enregistrer"
   },
   "new_project": {
+    "browse_sequence": "Séquence…",
+    "temporal_dataset": "Jeu de données temporel",
+    "temporal_summary": "{frames} instants · {seconds} s",
     "title": "Nouveau projet",
     "name": "Nom du projet",
     "source": "Source",
@@ -1814,6 +1835,7 @@
     "cannot_open": "Impossible d'ouvrir"
   },
   "file_drop": {
+    "open_video": "Ouvrir la vidéo",
     "drop_video_project_separately": "Déposez les vidéos et les projets séparément. Les éléments répertoriés n'ont pas été ouverts.",
     "supported_formats_detail": "Formats pris en charge : .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap ou répertoires de jeux de données/captures",
     "blocked_during_training": "Arrêtez l'entraînement avant de charger une nouvelle scène.",
@@ -1821,6 +1843,9 @@
     "cancelled_by_project_switch": "Le fichier déposé n’a pas été chargé, car une opération sur le projet a commencé. Déposez-le à nouveau pour le charger."
   },
   "export_dialog": {
+    "motion_tolerance": "Limite d’erreur du mouvement (unités de scène)",
+    "output_fps": "Fréquence d’export (IPS)",
+    "opacity_tolerance": "Limite d’erreur d’opacité (0–1)",
     "folder_name": "Nom du dossier",
     "lod_levels": "Niveaux LOD",
     "lod_ratio": "Ratio LOD",
@@ -1838,6 +1863,8 @@
     "import_splat_action": "Importer un splat...",
     "new_project_action": "Nouveau projet...",
     "format_description": {
+      "trigsbin": "Splats animés en temps continu",
+      "asog": "Splats animés avec mouvement quantifié",
       "ply": "Édition et échange",
       "sog": "Format SuperSplat compressé",
       "ssog": "Niveaux de détail en streaming",
@@ -2168,6 +2195,7 @@
     "disabled": "Désactivé"
   },
   "image_preview": {
+    "resize_thumbnails": "Faites glisser pour redimensionner les miniatures, double-cliquez pour réinitialiser",
     "sam_title": "Masque · SAM2.1",
     "sam_positive": "Premier plan +",
     "sam_negative": "Arrière-plan −",
@@ -2817,6 +2845,16 @@
     "popularity_unavailable": "Données de popularité indisponibles."
   },
   "sequencer": {
+    "source_sampling_fps": "Fréquence d’échantillonnage de l’aperçu (FPS)",
+    "source_frame_number": "Aller à l’image (à partir de 1)",
+    "source_first": "Première image",
+    "source_previous": "Image précédente",
+    "source_reverse": "Inverser le sens de lecture",
+    "source_next": "Image suivante",
+    "source_last": "Dernière image",
+    "source_once": "Répétition : une fois",
+    "source_loop": "Répétition : boucle",
+    "source_pingpong": "Répétition : aller-retour",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Expansion",
     "reveal_effect_unroll": "Déroulement",
@@ -2898,6 +2936,16 @@
     "save_camera_path": "Enregistrer le parcours caméra…",
     "clear_camera_path": "Effacer la timeline caméra…",
     "clear_camera_path_hint": "Effacer les images clés caméra et les clips d’animation ? La séquence PLY chargée est conservée.",
+    "import_as_sequence": "Importer comme séquence",
+    "import_single_splat": "Importer un splat",
+    "import_separate_splats": "Importer séparément",
+    "import_group": "Groupe de séquence",
+    "import_group_frames": "{} ({} images)",
+    "import_duplicate_frames": "Numéros d’image en double",
+    "import_missing_frames": "Numéros d’image manquants",
+    "add_ply_sequence": "Ajouter une séquence PLY…",
+    "ply_sequence_nonportable_frame": "Renommez l’image PLY sans deux-points ni barres obliques inverses : {}",
+    "video_hide_added_ply_sequences": "Masquez les séquences PLY ajoutées avant d’exporter la vidéo.",
     "load_ply_sequence": "Charger une séquence PLY…"
   },
   "file_association": {
@@ -3195,6 +3243,8 @@
     "scroll_panel_tabs_down": "Faire défiler les onglets vers le bas"
   },
   "runtime": {
+    "import_scene_busy": "Attendez la fin de l’opération sur la scène, puis réessayez l’importation.",
+    "import_project_reset_failed": "Impossible de réinitialiser le projet pour importer le jeu de données.",
     "apriltag_scan": "Recherche AprilTag",
     "apriltag_worker_required": "La recherche AprilTag doit être exécutée dans un script de l’éditeur en arrière-plan ou via la tâche MCP",
     "apriltag_scanning": "Recherche des AprilTags",
@@ -4134,6 +4184,7 @@
   "external_training.result_best": "Meilleure évaluation : étape {step} · {count} gaussiennes · SH{degree}",
   "external_training.result_last": "Dernier enregistrement : étape {step} · {count} gaussiennes · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "Démarrage du suivi de la caméra",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

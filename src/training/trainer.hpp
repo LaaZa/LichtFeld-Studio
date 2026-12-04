@@ -13,12 +13,15 @@
 #include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
+#include "components/temporal_motion.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/exif.hpp"
 #include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor.hpp"
 #include "dataset.hpp"
 #include "io/project_recovery.hpp"
@@ -49,6 +52,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <stop_token>
 #include <string_view>
 #include <thread>
@@ -236,8 +240,17 @@ namespace lfs::training {
 
         ~Trainer();
 
+        struct TemporalInitialization {
+            std::span<const TemporalMotion> motion;
+        };
+
         // Initialize trainer - must be called before training
-        std::expected<void, std::string> initialize(const lfs::core::param::TrainingParameters& params);
+        std::expected<void, std::string> initialize(
+            const lfs::core::param::TrainingParameters& params,
+            std::vector<std::shared_ptr<core::Camera>> capture_cameras = {},
+            std::optional<TemporalInitialization> temporal = std::nullopt);
+
+        [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
@@ -299,6 +312,25 @@ namespace lfs::training {
         [[nodiscard]] const std::optional<EvalMetrics>& latest_evaluation() const { return latest_evaluation_; }
 
         // Get current training state
+        struct TemporalFrameProgress {
+            int index;
+            int total;
+        };
+        bool isTemporalTraining() const {
+            std::lock_guard lock(params_mutex_);
+            return params_.temporal_training;
+        }
+        // Called on the trainer thread at the reporting or post-step boundary.
+        std::optional<core::TemporalFrameSample> currentTemporalSample() const {
+            if (!temporal_range_)
+                return std::nullopt;
+            const auto frame = activeTemporalFrame();
+            if (frame.index == 0)
+                return std::nullopt;
+            return core::TemporalFrameSample{frame.index, frame.total, activeTemporalSeconds()};
+        }
+        double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
+        TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
         // A paused step has not run yet. Report the model's completed step,
         // while retaining the executing iteration for hooks and schedules.
@@ -335,7 +367,7 @@ namespace lfs::training {
         // on reader_stream: beginModelRead orders the reads after the last
         // consistent parameter state; endModelRead records the reads so the next
         // optimizer step waits for them (GPU-side, no CPU blocking).
-        void beginModelRead(cudaStream_t reader_stream);
+        std::uint64_t beginModelRead(cudaStream_t reader_stream);
         void endModelRead(cudaStream_t reader_stream);
 
         cudaStream_t trainingStream() const { return training_stream_; }
@@ -560,7 +592,8 @@ namespace lfs::training {
 
         // Frozen: .codex_tmp/error-architecture-analysis.md Section 7.3.
         enum class StepDisposition : std::uint8_t { Continue,
-                                                    Stop };
+                                                    Stop,
+                                                    AccumulatedView };
         enum class StepPhase : std::uint8_t {
             AcquireData,
             Forward,
@@ -627,11 +660,21 @@ namespace lfs::training {
                                                            const BackgroundSHMask* mask);
 
         // Protected method for processing a single training step
+
+        struct CameraBatch {
+            size_t size = 1;
+            size_t completed = 0;
+            bool committed = false;
+            core::Tensor loss;
+            TemporalRasterTensors temporal_pose;
+            TemporalRasterTensors fastgs_temporal_gradients;
+        };
         [[nodiscard]] lfs::Result<StepDisposition> train_step(
             int iter,
             lfs::core::Camera* cam,
             lfs::core::Tensor gt_image,
-            std::stop_token stop_token = {});
+            CameraBatch& batch,
+            std::stop_token stop_token);
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
             const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
@@ -770,6 +813,8 @@ namespace lfs::training {
 
         // Cleanup method for re-initialization
         void cleanup();
+        [[nodiscard]] lfs::Result<core::TemporalSplatTimeRange> compute_temporal_range() const;
+        [[nodiscard]] lfs::Status initialize_temporal_state(TemporalInitialization input);
 
         lfs::Result<int> camera_slot_count() const;
         // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
@@ -921,6 +966,7 @@ namespace lfs::training {
 
         lfs::core::Scene* scene_ = nullptr;
         std::shared_ptr<CameraDataset> train_dataset_;
+        std::optional<core::TemporalSplatTimeRange> temporal_range_;
         std::shared_ptr<CameraDataset> val_dataset_;
         std::unordered_map<int, lfs::core::PhotoExif> photograph_exif_;
         std::shared_ptr<lfs::io::PipelinedImageLoader> active_image_loader_;
@@ -1225,6 +1271,8 @@ namespace lfs::training {
         std::atomic<bool> shutdown_complete_{false};
 
         // Current training state
+        std::atomic<double> active_temporal_seconds_{-1.0};
+        std::atomic<TemporalFrameProgress> active_temporal_frame_{TemporalFrameProgress{0, 0}};
         std::atomic<int> current_iteration_{0};
         std::atomic<float> current_loss_{0.0f};
 
@@ -1259,6 +1307,7 @@ namespace lfs::training {
         static constexpr size_t READER_DONE_RING = 4;
         cudaEvent_t params_ready_event_ = nullptr;
         bool params_ready_recorded_ = false;
+        std::uint64_t params_ready_revision_ = 0;
         std::array<cudaEvent_t, READER_DONE_RING> reader_done_events_{};
         uint32_t reader_done_head_ = 0;
         uint32_t reader_done_pending_ = 0;
@@ -1295,6 +1344,7 @@ namespace lfs::training {
             float* pinned = nullptr; // [loss, weight of the reported region]
             cudaEvent_t done = nullptr;
             int iter = 0;
+            std::optional<core::TemporalFrameSample> temporal;
             bool in_flight = false;
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};

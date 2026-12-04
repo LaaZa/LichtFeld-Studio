@@ -78,6 +78,7 @@
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -378,10 +379,19 @@ namespace lfs::python {
                     nb::list paths;
                     for (const auto& path : event.paths)
                         paths.append(lfs::core::path_to_utf8(path));
-                    if (g_show_load_file_confirmation_with_batch)
+                    if (event.continue_load) {
+                        // Preserve the public callback arity for both registration APIs.
+                        auto file_menu = nb::module_::import_("lfs_plugins.file_menu");
+                        file_menu.attr("_show_load_file_confirmation")(
+                            paths, event.is_dataset, event.replace, event.user_batch,
+                            nb::cpp_function([resume = event.continue_load](bool stop_training) {
+                                resume(stop_training);
+                            }));
+                    } else if (g_show_load_file_confirmation_with_batch) {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace, event.user_batch);
-                    else
+                    } else {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace);
+                    }
                 } catch (const std::exception& error) {
                     LOG_ERROR("Load-file confirmation callback error: {}", error.what());
                 }
@@ -3694,6 +3704,22 @@ namespace lfs::python {
             "Open a save file dialog for SPZ files. Returns empty string if cancelled.");
 
         m.def(
+            "save_asog_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveAsogFileDialog(default_name));
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for an ASOG file. Returns empty string if cancelled.");
+
+        m.def(
+            "save_trigsbin_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveTrigsbinFileDialog(default_name));
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for a TRiGS file. Returns empty string if cancelled.");
+
+        m.def(
             "save_glb_file_dialog",
             [](const std::string& default_name) -> std::string {
                 auto result = lfs::vis::gui::SaveGlbFileDialog(default_name);
@@ -5000,6 +5026,11 @@ namespace lfs::python {
                 const auto* node = scene->getNode(node_name);
                 if (!node) {
                     LOG_WARN("save_node_to_disk: node not found: '{}'", node_name);
+                    return;
+                }
+                if (const auto* manager = get_scene_manager(); manager && &manager->getScene() == scene &&
+                                                               manager->isTemporalSplatExportBlocked(core::ExportFormat::PLY, std::span(&node_name, 1))) {
+                    LOG_WARN("{}", LOC("scene.temporal_operation_unavailable"));
                     return;
                 }
 
@@ -6384,13 +6415,50 @@ namespace lfs::python {
             "Persist and immediately apply MCP HTTP server preferences");
 
         m.def(
+            "is_temporal_splat_export_blocked",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return !sm || sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
+                },
+                                        true);
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Check the native export policy for the selected splat nodes");
+
+        m.def(
+            "temporal_splat_export_error",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string(LOC("scene.temporal_operation_unavailable"));
+                },
+                                        std::string(LOC("scene.temporal_operation_unavailable")));
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Return the native export rejection reason, or an empty string when allowed.");
+
+        m.def(
             "get_vr_state",
             [] {
                 const auto state = vis::app_store().vr_state.get();
                 nb::dict result;
-                result["available"] = state.available;
+                const auto temporal_blocked = invoke_on_viewer([]() -> std::optional<bool> {
+                    const auto* sm = get_scene_manager();
+                    if (!sm)
+                        return std::nullopt;
+                    return sm->hasVisibleTemporalSplats();
+                },
+                                                               std::nullopt);
+                result["available"] = state.available && !temporal_blocked.value_or(true);
                 result["active"] = state.active;
-                result["status"] = LOCF(state.status_key, state.status_detail);
+                result["temporal_blocked"] = temporal_blocked.value_or(false);
+                if (!temporal_blocked.has_value())
+                    result["status"] = LOC("runtime.scene_manager_unavailable");
+                else if (*temporal_blocked)
+                    result["status"] = LOC("scene.temporal_operation_unavailable");
+                else
+                    result["status"] = LOCF(state.status_key, state.status_detail);
                 return result;
             },
             "Get whether VR can be entered, whether it is active, and the runtime status");

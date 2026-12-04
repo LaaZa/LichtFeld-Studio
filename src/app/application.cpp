@@ -33,6 +33,7 @@
 #include "slam/session.hpp"
 #include "tcp/include/tcp_publisher.hpp"
 #include "tcp/include/tcp_responder.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/session_colors.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
@@ -64,12 +65,15 @@
 #include <curand.h>
 #include <format>
 #include <future>
+#include <limits>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <print>
 #include <rasterization_api.h>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #ifdef WIN32
 #include <windows.h>
@@ -376,6 +380,11 @@ namespace lfs::app {
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
 
+            if (checkpoint_params.temporal_training) {
+                checkpoint_params.export_formats = params.export_formats;
+                if (auto error = checkpoint_params.validate_temporal_options(); !error.empty())
+                    return std::unexpected(error);
+            }
             if (checkpoint_params.dataset.data_path.empty()) {
                 return std::unexpected("Checkpoint has no dataset path and none provided via --data-path");
             }
@@ -399,7 +408,7 @@ namespace lfs::app {
                 }
             }
 
-            auto splat_result = core::load_checkpoint_splat_data(*params.resume_checkpoint);
+            auto splat_result = core::load_checkpoint_splat_data(*params.resume_checkpoint, {}, core::CheckpointModelUse::RestoreTraining);
             if (!splat_result) {
                 return std::unexpected(std::format("Failed to load checkpoint splat data: {}", splat_result.error()));
             }
@@ -583,8 +592,8 @@ namespace lfs::app {
             std::error_code dataset_error;
             const bool same_dataset = cli_params.dataset.data_path.empty() ||
                                       lfs::core::native_fs::equivalent(
-                                          io::resolve_dataset_root(cli_params.dataset.data_path),
-                                          checkpoint_dataset_root, dataset_error);
+                                          checkpoint_params.temporal_training ? cli_params.dataset.data_path : io::resolve_dataset_root(cli_params.dataset.data_path),
+                                          checkpoint_params.temporal_training ? checkpoint_dataset_path : checkpoint_dataset_root, dataset_error);
             const auto snapshot_source_path = same_dataset
                                                   ? recovery_document.document().source_path()
                                                   : std::nullopt;
@@ -592,22 +601,26 @@ namespace lfs::app {
                 checkpoint_params.dataset.data_path = cli_params.dataset.data_path;
             } else {
                 std::optional<std::filesystem::path> resolved_dataset;
+                const auto is_dataset_source = [&](const std::filesystem::path& candidate) {
+                    return checkpoint_params.temporal_training ? core::native_fs::is_regular_file(candidate)
+                                                               : core::native_fs::is_directory(candidate);
+                };
                 if (const auto dataset_ref =
                         recovery_document.document().project().dataset_reference();
                     dataset_ref && *dataset_ref) {
                     auto external = io::project::resolve_path_reference(
                         recovery_document.document().references(), path.parent_path(), **dataset_ref);
-                    if (external && lfs::core::native_fs::is_regular_file(*external) &&
+                    if (!checkpoint_params.temporal_training && external && lfs::core::native_fs::is_regular_file(*external) &&
                         io::Loader::isDatasetPath(*external)) {
                         external = io::resolve_dataset_root(*external);
                     }
-                    if (external && lfs::core::native_fs::is_directory(*external)) {
+                    if (external && is_dataset_source(*external)) {
                         resolved_dataset = std::move(*external);
                     }
                 }
-                if (!resolved_dataset && !checkpoint_dataset_root.empty() &&
-                    lfs::core::native_fs::is_directory(checkpoint_dataset_root)) {
-                    resolved_dataset = checkpoint_dataset_root;
+                const auto& source = checkpoint_params.temporal_training ? checkpoint_dataset_path : checkpoint_dataset_root;
+                if (!resolved_dataset && !source.empty() && is_dataset_source(source)) {
+                    resolved_dataset = source;
                 }
                 if (!resolved_dataset) {
                     const auto manifest = recovery_document.document().parameters().embedded_dataset();
@@ -685,9 +698,15 @@ namespace lfs::app {
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
 
+            if (checkpoint_params.temporal_training) {
+                checkpoint_params.export_formats = cli_params.export_formats;
+                if (auto error = checkpoint_params.validate_temporal_options(); !error.empty())
+                    return training_project_error(lfs::ErrorCode::InvalidArgument, error, LFS_SOURCE_SITE_CURRENT());
+            }
+
             auto hydration =
                 recovery_document.document()
-                    .hydrate(scene);
+                    .hydrate(scene, {}, {}, core::CheckpointModelUse::RestoreTraining);
             if (!hydration) {
                 return std::move(hydration)
                     .error()
@@ -739,7 +758,8 @@ namespace lfs::app {
                         LFS_SOURCE_SITE_CURRENT(), std::move(fields));
                 }
             }
-            if (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
+            // The temporal capture loader resolves sidecars inside each frame dataset.
+            if (!checkpoint_params.temporal_training && checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
                 auto mask_source = io::Loader::create()->load(
                     checkpoint_params.dataset.data_path,
                     io::LoadOptions{
@@ -806,6 +826,83 @@ namespace lfs::app {
                         ->iteration,
                 .snapshot_source_path = snapshot_source_path,
             };
+        }
+
+        void trainWithTcp(const core::param::TrainingParameters& params,
+                          const std::shared_ptr<vis::TrainerManager>& manager,
+                          HeadlessRunCoordinator& coordinator) {
+            tcp::ResponderServer responder(params.server.tcp_server_connection_port, manager);
+            tcp::PublisherServer publisher(params.server.tcp_broadcast_connection_port, manager);
+
+            responder.start();
+            publisher.start();
+            LOG_INFO("Responder server listening on {}", responder.getEndpoint());
+            LOG_INFO("Publisher server listening on {}", publisher.getEndpoint());
+
+            std::mutex completion_mutex;
+            std::condition_variable completion_cv;
+            std::optional<core::events::state::TrainingCompleted> completion;
+            lfs::event::ScopedHandler completion_subscription;
+            completion_subscription.subscribe<core::events::state::TrainingCompleted>(
+                [&](const core::events::state::TrainingCompleted& event) {
+                    {
+                        std::lock_guard lock(completion_mutex);
+                        if (completion) {
+                            return;
+                        }
+                        completion = event;
+                    }
+                    completion_cv.notify_all();
+                });
+
+            if (!manager->startTraining()) {
+                throw std::runtime_error("Failed to start TCP headless training");
+            }
+
+            bool stop_requested = false;
+            std::optional<std::chrono::steady_clock::time_point> stop_deadline;
+            std::string completion_error;
+            std::unique_lock completion_lock(completion_mutex);
+            while (!completion) {
+                completion_cv.wait_for(completion_lock, std::chrono::milliseconds(100));
+                if (completion) {
+                    break;
+                }
+
+                if (coordinator.interrupted() && !stop_requested) {
+                    stop_requested = true;
+                    stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                    completion_lock.unlock();
+                    LOG_INFO("Interrupt signal received, requesting TCP training stop");
+                    manager->stopTraining();
+                    completion_lock.lock();
+                }
+
+                if (manager->isFinished()) {
+                    completion_error = "Training reached a terminal state without a completion event";
+                    break;
+                }
+                if (stop_deadline && std::chrono::steady_clock::now() >= *stop_deadline) {
+                    completion_error = "Timed out waiting for interrupted TCP training to save and stop";
+                    break;
+                }
+            }
+            completion_lock.unlock();
+
+            if (!manager->waitForCompletion()) {
+                throw std::runtime_error("Training worker did not finish after terminal event");
+            }
+
+            if (!completion_error.empty()) {
+                throw std::runtime_error(completion_error);
+            }
+            if (!completion) {
+                throw std::runtime_error("TCP training completion was not observed");
+            }
+
+            publisher.stop();
+            responder.stop();
+            responder.join();
         }
 
         int runHeadlessWithTCP(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
@@ -940,78 +1037,7 @@ namespace lfs::app {
                 core::Tensor::trim_memory_pool();
 
                 try {
-                    tcp::ResponderServer responder(params->server.tcp_server_connection_port, manager);
-                    tcp::PublisherServer publisher(params->server.tcp_broadcast_connection_port, manager);
-
-                    responder.start();
-                    publisher.start();
-                    LOG_INFO("Responder server listening on {}", responder.getEndpoint());
-                    LOG_INFO("Publisher server listening on {}", publisher.getEndpoint());
-
-                    std::mutex completion_mutex;
-                    std::condition_variable completion_cv;
-                    std::optional<core::events::state::TrainingCompleted> completion;
-                    lfs::event::ScopedHandler completion_subscription;
-                    completion_subscription.subscribe<core::events::state::TrainingCompleted>(
-                        [&](const core::events::state::TrainingCompleted& event) {
-                            {
-                                std::lock_guard lock(completion_mutex);
-                                if (completion) {
-                                    return;
-                                }
-                                completion = event;
-                            }
-                            completion_cv.notify_all();
-                        });
-
-                    if (!manager->startTraining()) {
-                        throw std::runtime_error("Failed to start TCP headless training");
-                    }
-
-                    bool stop_requested = false;
-                    std::optional<std::chrono::steady_clock::time_point> stop_deadline;
-                    std::string completion_error;
-                    std::unique_lock completion_lock(completion_mutex);
-                    while (!completion) {
-                        completion_cv.wait_for(completion_lock, std::chrono::milliseconds(100));
-                        if (completion) {
-                            break;
-                        }
-
-                        if (coordinator.interrupted() && !stop_requested) {
-                            stop_requested = true;
-                            stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-                            completion_lock.unlock();
-                            LOG_INFO("Interrupt signal received, requesting TCP training stop");
-                            manager->stopTraining();
-                            completion_lock.lock();
-                        }
-
-                        if (manager->isFinished()) {
-                            completion_error = "Training reached a terminal state without a completion event";
-                            break;
-                        }
-                        if (stop_deadline && std::chrono::steady_clock::now() >= *stop_deadline) {
-                            completion_error = "Timed out waiting for interrupted TCP training to save and stop";
-                            break;
-                        }
-                    }
-                    completion_lock.unlock();
-
-                    if (!manager->waitForCompletion()) {
-                        throw std::runtime_error("Training worker did not finish after terminal event");
-                    }
-
-                    if (!completion_error.empty()) {
-                        throw std::runtime_error(completion_error);
-                    }
-                    if (!completion) {
-                        throw std::runtime_error("TCP training completion was not observed");
-                    }
-
-                    publisher.stop();
-                    responder.stop();
-                    responder.join();
+                    trainWithTcp(*params, manager, coordinator);
                 } catch (const std::exception& e) {
                     LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
                     return 1;
@@ -1098,6 +1124,121 @@ namespace lfs::app {
             return 0;
         }
 
+        int runHeadlessTemporal(core::param::TrainingParameters& params, HeadlessRunCoordinator& coordinator) {
+            const auto requested_stem = params.dataset.output_stem();
+            const auto stem = requested_stem.empty() ? "temporal" : requested_stem;
+            const auto output = params.dataset.output_path / core::utf8_to_path(stem + ".ply");
+            const auto partial_output = params.dataset.output_path / core::utf8_to_path(stem + "-partial.ply");
+            const auto project = params.dataset.project_file();
+            for (const auto* path : {&output, &partial_output, &project}) {
+                if (core::native_fs::exists(*path)) {
+                    LOG_ERROR("Temporal output already exists: {}", core::path_to_utf8(*path));
+                    return 1;
+                }
+            }
+            const auto frames = training::read_temporal_capture(params.dataset.data_path, params.dataset.data_path.parent_path());
+            if (!frames) {
+                LOG_ERROR("{}", lfs::format_for_developer(frames.error()));
+                return 1;
+            }
+            auto captures = training::loadTemporalTrainingCapture(params, *frames, coordinator.stop_token());
+            if (!captures) {
+                LOG_ERROR("{}", lfs::format_for_developer(captures.error()));
+                return coordinator.interrupted() ? coordinator.interrupted_exit_code() : 1;
+            }
+            auto prepared = training::prepareTemporalTrainingInput(params, std::move(*captures), coordinator.stop_token());
+            if (!prepared) {
+                LOG_ERROR("{}", lfs::format_for_developer(prepared.error()));
+                return coordinator.interrupted() ? coordinator.interrupted_exit_code() : 1;
+            }
+            captures->clear();
+            if (!params.cli_step_values_set && !params.overrides.has_optimization_key("steps_scaler")) {
+                std::unordered_set<double> times;
+                for (const auto& camera : prepared->scene->getActiveCameras()) {
+                    if (const auto t = camera->capture_seconds())
+                        times.insert(*t);
+                }
+                if (!times.empty()) {
+                    constexpr size_t steps_per_time = 100;
+                    constexpr size_t minimum_steps = 6000;
+                    if (times.size() > static_cast<size_t>(std::numeric_limits<int>::max()) / steps_per_time) {
+                        LOG_ERROR("Temporal iteration count exceeds the trainer limit");
+                        return 1;
+                    }
+                    const size_t target = std::max(minimum_steps, times.size() * steps_per_time);
+                    if (params.optimization.iterations != target) {
+                        auto scaled = params.optimization.scaled_to_iterations(target);
+                        const float user_scaler = params.optimization.steps_scaler > 0.f
+                                                      ? params.optimization.steps_scaler / params.optimization.image_count_scaler
+                                                      : 1.f;
+                        scaled.image_count_scaler = scaled.steps_scaler / user_scaler;
+                        if (const auto error = scaled.validate(); !error.empty()) {
+                            LOG_ERROR("Auto-scaled temporal schedule invalid: {}", error);
+                            return 1;
+                        }
+                        params.optimization = std::move(scaled);
+                        LOG_INFO("Auto-scaled headless temporal schedule to {} iterations ({} capture timestamps)",
+                                 target, times.size());
+                    }
+                }
+            }
+            auto trainer = std::make_unique<training::Trainer>(*prepared->scene);
+            if (!params.python_scripts.empty()) {
+                trainer->set_python_scripts(params.python_scripts);
+                vis::gui::panels::PythonScriptManagerState::getInstance().setScripts(params.python_scripts);
+                if (!python::ensure_plugins_loaded(true)) {
+                    LOG_ERROR("Failed to load plugins before running headless Python scripts");
+                    return 1;
+                }
+            }
+            if (const auto initialized = trainer->initialize(
+                    params, prepared->scene->getActiveCameras(),
+                    training::Trainer::TemporalInitialization{prepared->motion});
+                !initialized) {
+                LOG_ERROR("Failed to initialize temporal trainer: {}", initialized.error());
+                return 1;
+            }
+            prepared->motion.clear();
+            training::grant_headless_project_saves(*trainer, params);
+            std::shared_ptr<vis::TrainerManager> manager;
+            if (params.server.tcp_connection) {
+                manager = std::make_shared<vis::TrainerManager>();
+                manager->setTrainer(std::move(trainer));
+                try {
+                    trainWithTcp(params, manager, coordinator);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Headless TCP lifecycle failed: {}", e.what());
+                    return 1;
+                }
+                if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
+                    LOG_ERROR("Training error: {}", manager->getLastError());
+                    return 1;
+                }
+            } else if (const auto trained = trainer->train(coordinator.stop_token()); !trained) {
+                LOG_ERROR("{}", lfs::format_for_developer(trained.error()));
+                return 1;
+            }
+            auto* active_trainer = manager ? manager->getTrainer() : trainer.get();
+            const auto updates = active_trainer->get_strategy_mutable().get_optimizer().get_step_count(training::ParamType::Means);
+            const bool interrupted = updates < active_trainer->get_total_iterations() &&
+                                     (active_trainer->has_stopped() || coordinator.interrupted() ||
+                                      (manager && manager->getStateMachine().getFinishReason() == vis::FinishReason::UserStopped));
+            const int exit_code = interrupted && coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
+            const auto& destination = interrupted ? partial_output : output;
+            if (interrupted && updates == 0)
+                return exit_code;
+            if (core::native_fs::exists(destination)) {
+                LOG_ERROR("Temporal output already exists: {}", core::path_to_utf8(destination));
+                return interrupted ? exit_code : 1;
+            }
+            if (const auto saved = training::exportTemporalTrainingModel(*active_trainer, destination); !saved) {
+                LOG_ERROR("{}", lfs::format_for_developer(saved.error()));
+                return 1;
+            }
+            LOG_INFO("Saved temporal PLY to {}", core::path_to_utf8(destination));
+            return exit_code;
+        }
+
         int runHeadless(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
             if (params->slam_capture_path) {
                 return runHeadlessSlam(*params);
@@ -1112,6 +1253,17 @@ namespace lfs::app {
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
             HeadlessRunCoordinator coordinator;
             HeadlessPluginSignalGuard plugin_signals;
+            if (params->temporal_training) {
+                const auto result = runHeadlessTemporal(*params, coordinator);
+                core::teardown_gpu_before_exit();
+                if (result == 0)
+                    core::mark_clean_exit();
+                if (!params->python_scripts.empty()) {
+                    python::finalize();
+                    core::flush_and_exit(result);
+                }
+                return result;
+            }
             const auto export_and_shutdown = [&coordinator](std::unique_ptr<training::Trainer>& trainer,
                                                             const core::param::TrainingParameters& export_params,
                                                             core::Scene& scene) {
@@ -1630,15 +1782,19 @@ namespace lfs::app {
 
     void analyzeCudaContextDistribution() {
         auto& p = lfs::diagnostics::VramProfiler::instance();
+        const auto report_limit_status = [](const cudaError_t status, const char* operation) {
+            if (status != cudaSuccess)
+                LOG_WARN("CUDA startup {} failed: {}", operation, cudaGetErrorString(status));
+        };
 
         // Phase 1: primary context creation. cudaFree(nullptr) forces the primary
         // context to exist on device 0.
-        cudaFree(nullptr);
+        report_limit_status(cudaFree(nullptr), "context initialization");
 
         // Shrink the per-thread stack reserve from the 1 KiB default. Our kernels do not
         // recurse and have small frames; 256 B is comfortable and avoids ~144-192 MiB of
         // unused driver stack reservation on high-SM GPUs.
-        cudaDeviceSetLimit(cudaLimitStackSize, 256);
+        report_limit_status(cudaDeviceSetLimit(cudaLimitStackSize, 256), "stack limit update");
 
         // Phase 2: default cudaMallocAsync pool. Query its initial backing reservation.
         std::size_t pool_reserved = 0;
@@ -1661,9 +1817,9 @@ namespace lfs::app {
         std::size_t printf_fifo = 0;
         std::size_t per_thread_stack = 0;
         std::size_t malloc_heap = 0;
-        cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize);
-        cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize);
-        cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize);
+        report_limit_status(cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize), "printf FIFO query");
+        report_limit_status(cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize), "stack limit query");
+        report_limit_status(cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize), "heap limit query");
 
         // Stack is per-thread; total reservation = stack * max_threads_per_sm * num_sms.
         cudaDeviceProp prop{};
@@ -2033,7 +2189,7 @@ namespace lfs::app {
             }
         }
 
-        if (params->optimization.headless && params->server.tcp_connection) {
+        if (params->optimization.headless && params->server.tcp_connection && !params->temporal_training) {
             return runHeadlessWithTCP(std::move(params));
         }
 

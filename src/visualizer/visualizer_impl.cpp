@@ -996,7 +996,7 @@ namespace lfs::vis {
                                        int node_count, int sh_degree, bool rad_flip_y,
                                        bool rad_streamable, int spz_version,
                                        bool include_provenance,
-                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
             if (auto* gm = python::get_gui_manager()) {
                 std::vector<std::string> names;
                 names.reserve(node_count);
@@ -1008,7 +1008,7 @@ namespace lfs::vis {
                                                rad_flip_y,
                                                rad_streamable,
                                                spz_version,
-                                               include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                                               include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
             }
         });
         callback_cleanup_.add([] { python::set_export_callback(nullptr); });
@@ -2136,6 +2136,11 @@ namespace lfs::vis {
             // Keep the completion handoff metadata-only. Rendering consumes the
             // dirty bit on the next frame; no viewport teardown/re-setup occurs here.
             sync_viewer_mip_filter_with_training();
+            if (gui_manager_ && getTrainer() && getTrainer()->isTemporalTraining()) {
+                auto& sequencer = gui_manager_->sequencerUI();
+                sequencer.controller().pause();
+                gui_manager_->panelLayout().setShowSequencer(false);
+            }
 
             ui::PointCloudModeChanged{
                 .enabled = false,
@@ -2715,7 +2720,7 @@ namespace lfs::vis {
         return gui_animation_frame_interval_;
     }
 
-    void VisualizerImpl::waitForNextEvent(const bool is_training, const bool continuous_animation) {
+    void VisualizerImpl::waitForNextEvent(const bool /*is_training*/, const bool continuous_animation) {
         if (!window_manager_)
             return;
         if (vr_active_ && vr_->running()) {
@@ -2821,8 +2826,19 @@ namespace lfs::vis {
 
     void VisualizerImpl::updateVrSession() {
         const auto request = std::exchange(vr_request_, std::nullopt);
+        if (vr_active_ && request == false) {
+            exitVr();
+            return;
+        }
         if (!vr_active_ && request != true)
             return;
+        if (scene_manager_ && scene_manager_->hasVisibleTemporalSplats()) {
+            if (vr_active_)
+                exitVr();
+            lfs::ErrorBus::instance().publish(vrNotice(
+                lfs::ErrorCode::Unsupported, LOC("scene.temporal_operation_unavailable"), LFS_SOURCE_SITE_CURRENT()));
+            return;
+        }
         auto* const context = window_manager_ ? window_manager_->getVulkanContext() : nullptr;
         const bool training = trainer_manager_ &&
                               (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending());
@@ -2831,7 +2847,7 @@ namespace lfs::vis {
                              op::operators().hasModalOperator() ||
                              (gui_manager_ && (gui_manager_->isViewportExportLocked() || gui_manager_->isModalWindowOpen()));
         if (vr_active_) {
-            if (request == false || blocked || !vr_->active() ||
+            if (blocked || !vr_->active() ||
                 app_store().scene_generation.get() != vr_scene_generation_)
                 exitVr();
         } else if (blocked || !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
@@ -3817,7 +3833,7 @@ namespace lfs::vis {
                    SceneManager::ContentType::Dataset;
     }
 
-    bool VisualizerImpl::resetUntitledSessionForReplaceLoad() {
+    bool VisualizerImpl::resetUntitledSessionForReplaceLoad(const bool cancel_pending_import) {
         if (!project_lifecycle_) {
             return true;
         }
@@ -3827,7 +3843,7 @@ namespace lfs::vis {
         if (project_lifecycle_->isBlankUntitledSession()) {
             return true;
         }
-        if (gui_manager_) {
+        if (gui_manager_ && cancel_pending_import) {
             gui_manager_->asyncTasks().cancelImport();
         }
         std::optional<lfs::io::project::ParameterManagerSnapshot>
@@ -3847,7 +3863,7 @@ namespace lfs::vis {
             loader_params = data_loader_->getParameters();
         }
         if (auto created = project_lifecycle_->newProject(
-                ProjectSwitchDisposition::DiscardChanges);
+                ProjectSwitchDisposition::DiscardChanges, project::ProjectLifecycle::NewProjectPurpose::ReplaceLoad);
             !created) {
             LOG_ERROR(
                 "Replace-load session reset failed: {}",
@@ -3894,11 +3910,21 @@ namespace lfs::vis {
                 cmd.is_dataset, cmd.replace, cmd.discard_changes)) {
             return false;
         }
+        std::function<void(bool)> continue_load;
+        if (cmd.preserve_view || cmd.ply_sequence_fps > 0.0f) {
+            continue_load = [cmd](bool stop_training) {
+                auto confirmed = cmd;
+                confirmed.discard_changes = true;
+                confirmed.stop_training = stop_training;
+                confirmed.emit();
+            };
+        }
         lfs::core::events::cmd::ShowLoadFileConfirmation{
             .paths = cmd.paths.empty() ? std::vector<std::filesystem::path>{cmd.path} : cmd.paths,
             .is_dataset = cmd.is_dataset,
             .replace = cmd.replace,
-            .user_batch = cmd.user_batch}
+            .user_batch = cmd.user_batch,
+            .continue_load = std::move(continue_load)}
             .emit();
         return true;
     }
@@ -5116,7 +5142,11 @@ namespace lfs::vis {
     void VisualizerImpl::performReset() {
         assert(scene_manager_ && scene_manager_->hasDataset());
 
-        const auto path = scene_manager_->getDatasetPath();
+        const auto& previous_params = data_loader_->getParameters();
+        const auto* trainer = trainer_manager_ ? trainer_manager_->getTrainer() : nullptr;
+        const auto& source_params = trainer ? trainer->getParams() : previous_params;
+        const bool temporal = source_params.temporal_training;
+        const auto path = temporal ? source_params.dataset.data_path : scene_manager_->getDatasetPath();
         if (path.empty()) {
             LOG_ERROR("Cannot reset: empty path");
             return;
@@ -5144,11 +5174,11 @@ namespace lfs::vis {
             preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
         }
 
-        const auto& previous_params = data_loader_->getParameters();
-        const auto& init_path = previous_params.init_path;
+        const auto init_path = previous_params.init_path;
         std::optional<lfs::core::param::TrainingParameters> reset_params;
         if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
             reset_params = param_mgr->createForDataset(path, {});
+            reset_params->temporal_training = temporal;
             if (trainer_manager_) {
                 reset_params->dataset = trainer_manager_->getEditableDatasetParams();
                 reset_params->dataset.data_path = path;
@@ -5227,7 +5257,7 @@ namespace lfs::vis {
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {
         const bool dataset_editable = !trainer_manager_ || trainer_manager_->isDatasetEditable();
-        auto result = parameter_manager_->importConfigFile(path, dataset_editable);
+        auto result = parameter_manager_->importConfigFile(path, dataset_editable, getTrainer() && getTrainer()->isTemporalTraining());
         if (!result) {
             state::ConfigLoadFailed{.path = path, .error = std::string(result.error().detail())}.emit();
             return;

@@ -35,6 +35,8 @@
 #include <stdexcept>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -941,7 +943,28 @@ namespace lfs::core {
             copy._shN.capacity() < copy._shN.shape()[0]) {
             copy._shN.reserve(copy._shN.shape()[0]);
         }
+        copy.temporal_rows = temporal_rows;
+        copy.playback_timeline = playback_timeline;
+        copy.temporal_time_range = temporal_time_range;
         return copy;
+    }
+
+    SplatData SplatData::render_pose(Tensor means, Tensor rotations, Tensor logits) const {
+        SplatData view;
+        view._active_sh_degree = _active_sh_degree;
+        view._max_sh_degree = _max_sh_degree;
+        view._scene_scale = _scene_scale;
+        view._means = std::move(means);
+        view._rotation = std::move(rotations);
+        view._opacity = std::move(logits);
+        view._scaling = _scaling;
+        view._sh0 = _sh0;
+        view._shN = _shN;
+        view._shN_value_bounds = _shN_value_bounds;
+        view._deleted = _deleted;
+        view._deleted_count.store(_deleted_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        view._deleted_mask_version.store(_deleted_mask_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return view;
     }
 
     SplatData SplatData::clone() const {
@@ -995,6 +1018,9 @@ namespace lfs::core {
             _deleted_mask_version.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
         copy._frozen_ranges = _frozen_ranges;
+        copy.temporal_rows = temporal_rows;
+        copy.playback_timeline = playback_timeline;
+        copy.temporal_time_range = temporal_time_range;
         return copy;
     }
 
@@ -1020,6 +1046,9 @@ namespace lfs::core {
           _capacity_ensure(std::move(other._capacity_ensure)),
           _param_layout_generation(other._param_layout_generation),
           lod_tree(std::move(other.lod_tree)),
+          temporal_rows(std::move(other.temporal_rows)),
+          temporal_time_range(std::exchange(other.temporal_time_range, std::nullopt)),
+          playback_timeline(std::move(other.playback_timeline)),
           _frozen_ranges(std::move(other._frozen_ranges)) {
         // Reset the moved-from object
         other._active_sh_degree = 0;
@@ -1052,6 +1081,9 @@ namespace lfs::core {
 
             // Move LOD tree
             lod_tree = std::move(other.lod_tree);
+            temporal_rows = std::move(other.temporal_rows);
+            playback_timeline = std::move(other.playback_timeline);
+            temporal_time_range = std::exchange(other.temporal_time_range, std::nullopt);
             _deleted_count.store(other._deleted_count.load(std::memory_order_relaxed),
                                  std::memory_order_relaxed);
             _deleted_mask_version.store(other._deleted_mask_version.load(std::memory_order_relaxed),
@@ -2012,6 +2044,40 @@ namespace lfs::core {
         refresh_deleted_count();
     }
 
+    void SplatData::copy_temporal_rows_from(const SplatData& source, const std::span<const int> indices) {
+        const auto gather = [&](const auto& rows) {
+            using Rows = std::remove_const_t<typename std::decay_t<decltype(rows)>::element_type>;
+            if (!rows)
+                return std::shared_ptr<Rows>{};
+            auto kept = std::make_shared<Rows>();
+            kept->reserve(indices.size());
+            for (const int index : indices)
+                kept->push_back(rows->at(static_cast<size_t>(index)));
+            return kept;
+        };
+        auto gathered = gather(source.temporal_rows);
+        if (source.playback_timeline) {
+            auto kept = std::make_shared<TemporalPlaybackTimeline>(*source.playback_timeline);
+            kept->groups.clear();
+            std::vector<size_t> ends;
+            size_t end = 0;
+            for (const auto& group : source.playback_timeline->groups) {
+                end += group.rows;
+                ends.push_back(end);
+            }
+            for (const int index : indices) {
+                const auto group = std::upper_bound(ends.begin(), ends.end(), size_t(index)) - ends.begin();
+                const int clip = source.playback_timeline->groups.at(group).clip;
+                if (kept->groups.empty() || kept->groups.back().clip != clip)
+                    kept->groups.push_back({0, clip});
+                ++kept->groups.back().rows;
+            }
+            playback_timeline = std::move(kept);
+        }
+        temporal_time_range = source.temporal_time_range;
+        temporal_rows = std::move(gathered);
+    }
+
     size_t SplatData::apply_deleted() {
         if (!_deleted.is_valid() || !_means.is_valid()) {
             return 0;
@@ -2066,7 +2132,7 @@ namespace lfs::core {
         if (kept_indices.ndim() > 1)
             kept_indices = kept_indices.reshape({kept_numel});
         kept_indices = kept_indices.to(DataType::Int32);
-        const auto kept_indices_host = _frozen_ranges.empty()
+        const auto kept_indices_host = _frozen_ranges.empty() && !has_temporal_motion()
                                            ? std::vector<int>{}
                                            : kept_indices.to_vector_int();
 
@@ -2097,6 +2163,9 @@ namespace lfs::core {
         };
 
         try {
+            SplatData kept_motion;
+            if (has_temporal_motion())
+                kept_motion.copy_temporal_rows_from(*this, kept_indices_host);
             // Gather params and shN into pooled tensors first. Homing is the first
             // overwrite of exportable regions; a throw during gather restores by
             // handles alone.
@@ -2175,6 +2244,8 @@ namespace lfs::core {
                 remap_frozen_ranges_after_keep(old_size, kept_indices_host);
             }
             clear_deleted();
+            temporal_rows = std::move(kept_motion.temporal_rows);
+            playback_timeline = std::move(kept_motion.playback_timeline);
 
             const size_t removed = old_size - new_size;
             LOG_INFO("apply_deleted: removed {} gaussians ({} -> {})", removed, old_size, new_size);
@@ -2840,6 +2911,26 @@ namespace lfs::core {
         const PointCloud& pcd,
         int capacity,
         SplatTensorAllocator tensor_allocator) {
+        auto result = init_model_from_pointcloud(params, std::move(scene_center), pcd, capacity,
+                                                 std::move(tensor_allocator), {});
+        if (!result)
+            return std::unexpected(std::string(result.error().user_message()));
+        return std::move(*result);
+    }
+
+    std::expected<SplatData, lfs::Error> init_model_from_pointcloud(
+        const param::TrainingParameters& params,
+        Tensor scene_center,
+        const PointCloud& pcd,
+        int capacity,
+        SplatTensorAllocator tensor_allocator,
+        std::span<const std::size_t> cohort_ends) {
+        const auto failure = [](lfs::ErrorCode code, std::string message, lfs::core::SourceSite site) {
+            return std::unexpected(lfs::make_error({.code = code,
+                                                    .domain = lfs::ErrorDomain::Core,
+                                                    .user_message = std::move(message),
+                                                    .detection = site}));
+        };
 
         try {
             LOG_DEBUG("=== init_model_from_pointcloud starting ===");
@@ -2886,7 +2977,7 @@ namespace lfs::core {
                 if (!pcd.means.is_valid() || !pcd.colors.is_valid()) {
                     LOG_ERROR("Point cloud has invalid means or colors: means.is_valid()={}, colors.is_valid()={}",
                               pcd.means.is_valid(), pcd.colors.is_valid());
-                    return std::unexpected("Point cloud has invalid means or colors");
+                    return failure(lfs::ErrorCode::InvalidArgument, "Point cloud has invalid means or colors", LFS_SOURCE_SITE_CURRENT());
                 }
 
                 LOG_DEBUG("  Converting pcd.means to CUDA...");
@@ -2947,6 +3038,26 @@ namespace lfs::core {
             };
 
             const size_t num_points = positions.size(0);
+            if (!cohort_ends.empty() &&
+                (cohort_ends.front() == 0 || cohort_ends.back() != num_points ||
+                 std::adjacent_find(cohort_ends.begin(), cohort_ends.end(), std::greater_equal{}) != cohort_ends.end() ||
+                 params.optimization.random))
+                return failure(lfs::ErrorCode::InvalidArgument, "Invalid point cloud seed cohorts", LFS_SOURCE_SITE_CURRENT());
+            // Temporal seed scales are computed within each capture cohort.
+            const bool use_mrnf_seed_scaling =
+                cohort_ends.empty() && param::is_mrnf_strategy(params.optimization.strategy);
+            const auto initial_neighbor_distances = [&](const Tensor& rows) {
+                if (cohort_ends.empty())
+                    return compute_mean_neighbor_distances(rows);
+                std::vector<Tensor> local_distances;
+                local_distances.reserve(cohort_ends.size());
+                std::size_t first = 0;
+                for (const auto end : cohort_ends) {
+                    local_distances.push_back(compute_mean_neighbor_distances(rows.slice(0, first, end)));
+                    first = end;
+                }
+                return Tensor::cat(local_distances, 0);
+            };
             const int64_t feature_shape = static_cast<int64_t>(
                 std::pow(params.optimization.sh_degree + 1, 2));
 
@@ -3032,13 +3143,13 @@ namespace lfs::core {
                 // Fill the preallocated parameters in place so the pool sees no full-size temporaries.
                 means_.copy_from(params.optimization.random ? positions.mul(scene_scale) : positions);
 
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (use_mrnf_seed_scaling) {
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_, scaling_);
                     else
                         scaling_.zero_();
                 } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_).clamp_min(1e-7f);
+                    auto nn_dist = initial_neighbor_distances(means_).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
                     scaling_.copy_from(nn_dist
                                            .mul(params.optimization.init_scaling)
@@ -3070,12 +3181,12 @@ namespace lfs::core {
                 }
 
                 Tensor scaling_temp;
-                if (lfs::core::param::is_mrnf_strategy(params.optimization.strategy)) {
+                if (use_mrnf_seed_scaling) {
                     scaling_temp = Tensor::zeros({num_points, 3}, Device::CUDA);
                     if (num_points >= 3)
                         cuda::mrnf_knn_log_scales(means_temp, scaling_temp);
                 } else {
-                    auto nn_dist = compute_mean_neighbor_distances(means_temp).clamp_min(1e-7f);
+                    auto nn_dist = initial_neighbor_distances(means_temp).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
                     scaling_temp = nn_dist
                                        .mul(params.optimization.init_scaling)
@@ -3134,8 +3245,12 @@ namespace lfs::core {
             return result;
 
         } catch (const std::exception& e) {
-            return std::unexpected(
-                std::format("Failed to initialize SplatData: {}", e.what()));
+            return std::unexpected(lfs::make_error({
+                .code = lfs::ErrorCode::Internal,
+                .domain = lfs::ErrorDomain::Core,
+                .user_message = std::format("Failed to initialize SplatData: {}", e.what()),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
         }
     }
 

@@ -22,6 +22,7 @@
 #include "core/events.hpp"
 #include "core/json_utils.hpp"
 #include "core/logger.hpp"
+#include "core/optimization_properties.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_display_name.hpp"
@@ -42,6 +43,7 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/render_constants.hpp"
 #include "sequencer/keyframe.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/noise_infill.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/apriltag_calibration.hpp"
@@ -208,6 +210,7 @@ namespace lfs::app {
                  info.auto_save_on_close},
                 {"dataset_external_available",
                  info.dataset_external_available},
+                {"dataset_embedding_supported", info.dataset_embedding_supported},
                 {"embedded_dataset_complete",
                  info.embedded_dataset_complete},
                 {"embedded_dataset_entries",
@@ -986,7 +989,11 @@ namespace lfs::app {
             }
         }
 
-        json optimization_params_json(core::param::OptimizationParameters params, const bool advanced_only) {
+        json optimization_params_json(core::param::OptimizationParameters params, const bool advanced_only, const vis::TrainerManager* trainer) {
+            if (trainer && trainer->getTrainer() && trainer->getTrainer()->isTemporalTraining()) {
+                for (const auto& property : core::param::temporal_calibration_properties())
+                    params.*property.field = false;
+            }
             params.resolve_mrnf_capacity_defaults();
             auto ref = core::prop::PropertyObjectRef::cpp(&params);
             const auto group = core::prop::PropertyRegistry::instance().get_group_snapshot("optimization");
@@ -1938,6 +1945,8 @@ namespace lfs::app {
                                                                                   const std::optional<int> sh_degree,
                                                                                   const bool include_provenance = true,
                                                                                   io::SsogSaveOptions ssog_options = {}) {
+            if (auto reason = scene_manager.temporalSplatExportError(format, node_names); !reason.empty())
+                return std::unexpected(std::move(reason));
             if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Conflict)
                 return std::unexpected(LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_REQUIRED,
                                             core::required_scene_export_extension(format)));
@@ -3127,8 +3136,19 @@ namespace lfs::app {
                             trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
                             return std::unexpected("Cannot load a dataset while training is active or stopping. Stop training and wait for completion first.");
                         }
+                        using DatasetLoad = mcp::SharedSceneToolBackend::DatasetLoad;
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (gui && gui->asyncTasks().canCancelDatasetImport())
+                            return std::unexpected("A synchronized dataset import is already pending.");
+                        if (training::is_synchronized_colmap_capture_manifest(path)) {
+                            if (!gui || !gui->asyncTasks().queueSynchronizedColmapImport(path, params))
+                                return std::unexpected("Could not start synchronized dataset import.");
+                            return DatasetLoad::Queued;
+                        }
                         viewer->setParameters(params);
-                        return viewer->loadDataset(path);
+                        if (auto loaded = viewer->loadDataset(path); !loaded)
+                            return std::unexpected(std::move(loaded).error());
+                        return DatasetLoad::Completed;
                     });
                 },
             .load_checkpoint =
@@ -3851,7 +3871,7 @@ namespace lfs::app {
                     auto* const params = viewer_impl->getParameterManager();
                     if (!params)
                         return json{{"error", "Training parameters are not available"}};
-                    return optimization_params_json(params->copyActiveParams(), advanced_only);
+                    return optimization_params_json(params->copyActiveParams(), advanced_only, viewer_impl->getTrainerManager());
                 });
             });
 
@@ -3894,6 +3914,11 @@ namespace lfs::app {
                         auto converted = optimization_value_from_json(*meta, value);
                         if (!converted)
                             return json{{"error", converted.error().user_message()}};
+                        if (auto* trainer = viewer_impl->getTrainerManager(); trainer && trainer->isFixedTemporalProperty(id)) {
+                            if (std::any_cast<bool>(*converted))
+                                return json{{"error", std::string(LOC("training.parameters_rejected")) + " " + core::prop::property_display_name(*meta)}};
+                            continue;
+                        }
                         changes.push_back({std::move(*meta), std::move(*converted)});
                     }
 
@@ -3918,39 +3943,44 @@ namespace lfs::app {
                         }
                     }
                     const auto before = params->copyActiveParams();
-                    if (strategy) {
-                        params->modifyActiveParams([&](auto&) {
-                            params->setActiveStrategy(*strategy);
-                            // Presets keep independent values; a GUT value left in the IGS+ slot would be invalid.
-                            if (*strategy == core::param::kStrategyIGSPlus)
-                                params->getActiveParams().gut = false;
-                        });
-                    }
+                    const auto* const trainer = viewer_impl->getTrainerManager();
+                    const bool manual_temporal_edit = trainer && trainer->getTrainer() &&
+                                                      trainer->getTrainer()->isTemporalTraining() &&
+                                                      std::ranges::any_of(changes, [](const Change& change) { return change.meta.id == "iterations"; });
+                    const std::string_view manual_temporal_strategy =
+                        strategy ? std::string_view(*strategy) : std::string_view(params->getActiveStrategy());
                     std::vector<std::any> previous;
                     previous.reserve(changes.size());
-                    params->modifyActiveParams([&](auto& p) {
-                        auto ref = core::prop::PropertyObjectRef::cpp(&p);
-                        for (const auto& change : changes) {
-                            previous.push_back(change.meta.getter(ref));
-                            change.meta.setter(ref, change.value);
-                        }
-                    });
-                    if (const auto error = params->copyActiveParams().validate(); !error.empty()) {
-                        params->modifyActiveParams([&](auto& p) {
-                            auto ref = core::prop::PropertyObjectRef::cpp(&p);
-                            for (size_t i = changes.size(); i-- > 0;)
-                                changes[i].meta.setter(ref, previous[i]);
-                        });
-                        if (strategy)
-                            params->modifyActiveParams([&](auto&) { params->setActiveStrategy(before.strategy); });
-                        return json{{"error", error}};
+                    try {
+                        params->modifyActiveParams([&](auto& active) {
+                            auto candidate = strategy ? params->getCurrentParams(*strategy) : active;
+                            if (strategy && *strategy == core::param::kStrategyIGSPlus)
+                                candidate.gut = false;
+                            auto ref = core::prop::PropertyObjectRef::cpp(&candidate);
+                            for (const auto& change : changes) {
+                                previous.push_back(change.meta.getter(ref));
+                                change.meta.setter(ref, change.value);
+                            }
+                            if (auto error = candidate.validate(); !error.empty())
+                                throw std::invalid_argument(error);
+                            if (const auto* trainer = viewer_impl->getTrainerManager()) {
+                                if (auto error = trainer->validateTemporalOptimizationEdit(candidate); !error.empty())
+                                    throw std::invalid_argument(error);
+                            }
+                            if (strategy)
+                                params->setActiveStrategy(*strategy);
+                            params->getActiveParams() = std::move(candidate);
+                        },
+                                                   manual_temporal_edit ? std::optional<std::string_view>{manual_temporal_strategy} : std::nullopt);
+                    } catch (const std::invalid_argument& rejection) {
+                        return json{{"error", rejection.what()}};
                     }
                     if (strategy)
                         registry.notify("optimization", "strategy", before.strategy, *strategy);
                     for (size_t i = 0; i < changes.size(); ++i)
                         registry.notify("optimization", changes[i].meta.id, previous[i], changes[i].value);
 
-                    auto result = optimization_params_json(params->copyActiveParams(), false);
+                    auto result = optimization_params_json(params->copyActiveParams(), false, viewer_impl->getTrainerManager());
                     result["success"] = true;
                     return result;
                 });
@@ -6074,7 +6104,7 @@ namespace lfs::app {
                 .load_path = [](const std::string& path) { return python::load_camera_path(path); },
                 .set_playback_speed = [](const float speed) { python::set_playback_speed(speed); },
                 .load_ply_sequence =
-                    [viewer_impl](const std::string& directory, const float fps) -> lfs::Result<void> {
+                    [viewer_impl](const std::string& directory, const float fps, const bool numbered_order, const bool append) -> lfs::Result<void> {
                     auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
                     if (!gui_manager)
                         return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
@@ -6082,8 +6112,15 @@ namespace lfs::app {
                             .domain = lfs::ErrorDomain::MCP,
                             .user_message = "Sequencer unavailable",
                             .detection = LFS_SOURCE_SITE_CURRENT()}));
-                    return gui_manager->sequencerUI().loadPlySequenceFromDirectory(core::utf8_to_path(directory), fps);
+                    return gui_manager->sequencerUI().loadPlySequenceFromDirectory(core::utf8_to_path(directory), fps, numbered_order, append);
                 },
+                .set_ply_source_playback =
+                    [viewer_impl](const std::string& value, const std::optional<size_t> frame, const std::optional<bool> playing) {
+                        auto* const gui = viewer_impl ? viewer_impl->getGuiManager() : nullptr;
+                        const auto uuid = core::Uuid::from_string(value);
+                        return gui && uuid && !uuid->is_nil() &&
+                               gui->sequencerUI().applyPlySourceTransport(*uuid, {.frame = frame, .playing = playing}).has_value();
+                    },
                 .scrub_to_time =
                     [viewer_impl](const float time, const bool update_camera) {
                         auto* const gui_manager = viewer_impl ? viewer_impl->getGuiManager() : nullptr;

@@ -81,7 +81,8 @@ def _resolve_slam_capture(path: str) -> str:
 def _open_dataset_import_checked(path: str) -> None:
     from .import_panels import open_new_project_panel
 
-    if lf.is_dataset_path(path):
+    # The import panel validates temporal manifests on its existing worker.
+    if lf._has_temporal_capture_manifest(path) or lf.is_dataset_path(path):
         if not open_new_project_panel(path):
             raise RuntimeError("dataset import dialog is unavailable")
         return
@@ -608,12 +609,16 @@ def _show_stop_training_confirmation(
     )
 
 
-def _show_load_file_confirmation(paths, is_dataset: bool, replace: bool, user_batch: bool = False) -> None:
+def _show_load_file_confirmation(paths, is_dataset: bool, replace: bool,
+                                 user_batch: bool = False, continue_load=None) -> None:
     title = lf.ui.tr(
         "load_dataset_popup.save_title" if is_dataset else "unsaved_work.title"
     )
 
     def _proceed(stop_training: bool) -> None:
+        if continue_load is not None:
+            continue_load(stop_training)
+            return
         if not is_dataset:
             lf.load_files(paths, discard_changes=True, replace=replace,
                           stop_training=stop_training, _user_batch=user_batch)

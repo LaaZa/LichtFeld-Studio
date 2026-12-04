@@ -28,6 +28,11 @@
     border-right-color: @{border};
 }
 
+#filmstrip-resize:hover,
+#filmstrip-resize:active {
+    background-color: @{alpha(primary,0.45)};
+}
+
 #preview-toolbar, #sampled-color-controls, #shortcut-help {
     border-bottom-color: @{border};
     background-color: @{surface};
@@ -45,6 +50,12 @@
     color: @{text};
     background-color: @{alpha(background,0.85)};
     padding: 1dp 3dp;
+}
+
+.thumb-mask-icon {
+    image-color: @{alpha(success,0.78)};
+    background-color: @{alpha(background,0.85)};
+    border-radius: 2dp;
 }
 
 .thumb-item:focus-visible, .nav-arrow:focus-visible, .btn-copy:focus-visible {

@@ -33,6 +33,7 @@
 
 namespace lfs::core {
 
+    enum class ExportFormat;
     using NodeId = int32_t;
     constexpr NodeId NULL_NODE = -1;
 
@@ -381,6 +382,7 @@ namespace lfs::core {
         Scene(Scene&&) = default;
         Scene& operator=(Scene&&) = default;
 
+        [[nodiscard]] std::optional<std::string_view> cameraRemovalError(NodeId id) const;
         void removeNode(std::string name, bool keep_children = false);
         void removeNodeById(NodeId id, bool keep_children = false);
         [[nodiscard]] std::vector<std::pair<Uuid, std::unique_ptr<lfs::core::SplatData>>> detachSplatModelsForRemoval(
@@ -658,7 +660,7 @@ namespace lfs::core {
             size_t slot_index = 0;
         };
         [[nodiscard]] std::vector<VisibleSplatNodeSlot> getVisibleSplatNodeSlots() const;
-        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots() const;
+        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots(const SplatData* expected_model = nullptr) const;
 
         struct SplatSnapshot {
             std::shared_ptr<lfs::core::SplatData> data;
@@ -793,7 +795,7 @@ namespace lfs::core {
         [[nodiscard]] const lfs::core::Tensor& getSceneCenter() const { return scene_center_; }
         [[nodiscard]] bool imagesHaveAlpha() const { return images_have_alpha_; }
 
-        [[nodiscard]] bool hasTrainingData() const;
+        [[nodiscard]] bool hasTrainingData(bool include_temporal = true) const;
 
         [[nodiscard]] std::shared_ptr<lfs::core::Camera> getCameraByUid(int uid);
         [[nodiscard]] std::shared_ptr<const lfs::core::Camera> getCameraByUid(int uid) const;
@@ -803,6 +805,9 @@ namespace lfs::core {
         getAllCamerasCached() const;
         [[nodiscard]] std::uint64_t cameraListGeneration() const noexcept {
             return camera_list_generation_;
+        }
+        [[nodiscard]] std::uint64_t cameraTrainingGeneration() const noexcept {
+            return camera_training_generation_;
         }
         [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getActiveCameras() const;
         // Rebases every camera node's asset paths from old_root to new_root and
@@ -861,11 +866,14 @@ namespace lfs::core {
         bool hasNodes() const { return !nodes_.empty(); }
 
         std::vector<const SceneNode*> getVisibleNodes() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
         [[nodiscard]] std::vector<std::shared_ptr<const lfs::core::Camera>> getVisibleCameras() const;
         // Immutable snapshot; the training thread and the UI read it concurrently.
         [[nodiscard]] std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>>
         getVisibleCamerasCached() const;
         [[nodiscard]] std::vector<glm::mat4> getVisibleCameraSceneTransforms() const;
+        void setTemporalCameraFrame(std::optional<double> seconds);
+        [[nodiscard]] std::optional<double> temporalCameraFrame() const;
         [[nodiscard]] std::optional<glm::mat4> getCameraSceneTransformByUid(int uid) const;
 
         void invalidateCache(const bool notify_viewport = true) {
@@ -944,6 +952,7 @@ namespace lfs::core {
         int transaction_depth_ = 0;
         int transient_transaction_depth_ = 0;
         std::uint64_t camera_list_generation_ = 0;
+        std::uint64_t camera_training_generation_ = 0;
         void flushMutations();
         void removeConsolidatedNodeData(NodeId id);
         void rebuildConsolidatedTransformIndices() const;
@@ -987,6 +996,8 @@ namespace lfs::core {
         mutable std::atomic<bool> transform_cache_valid_{false};
         mutable std::mutex camera_cache_mutex_;
         mutable std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>> cached_visible_cameras_;
+        std::optional<double> temporal_camera_frame_;
+        [[nodiscard]] bool isCameraVisibleInViewport(const SceneNode& node) const;
         mutable uint64_t cached_visible_cameras_render_generation_ = 0;
         mutable uint64_t cached_visible_cameras_camera_list_generation_ = 0;
         mutable std::shared_ptr<const std::vector<std::shared_ptr<lfs::core::Camera>>> cached_all_cameras_;

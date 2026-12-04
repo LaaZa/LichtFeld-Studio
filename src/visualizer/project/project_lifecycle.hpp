@@ -254,10 +254,14 @@ namespace lfs::vis::project {
         void cancelCleanup();
         [[nodiscard]] lfs::Result<void> clean(
             const std::filesystem::path& destination, const lfs::core::Uuid& expected_commit);
+        // An explicit New Project resets Camera Tracking. An import that replaces
+        // the scene preserves tracking and any export delivering its result.
+        enum class NewProjectPurpose { NewDocument,
+                                       ReplaceLoad };
         [[nodiscard]] lfs::Result<void>
         newProject(
-            ProjectSwitchDisposition disposition =
-                ProjectSwitchDisposition::RequireClean);
+            ProjectSwitchDisposition disposition = ProjectSwitchDisposition::RequireClean,
+            NewProjectPurpose purpose = NewProjectPurpose::NewDocument);
         [[nodiscard]] lfs::Result<void>
         createProjectAt(
             const std::filesystem::path& path,
@@ -782,6 +786,7 @@ namespace lfs::vis::project {
 
         struct PendingDatasetRelocation {
             std::filesystem::path missing_path;
+            std::optional<std::filesystem::path> temporal_manifest;
             std::uint64_t open_epoch = 0;
             std::function<void(const std::filesystem::path&)>
                 retry;
@@ -804,6 +809,7 @@ namespace lfs::vis::project {
         [[nodiscard]] bool keepStoredCheckpointChapters() const;
         void beginPendingDatasetRelocation(
             std::filesystem::path missing_path,
+            std::optional<std::filesystem::path> temporal_manifest,
             std::function<void(const std::filesystem::path&)>
                 retry);
         void armMissingDatasetReload(

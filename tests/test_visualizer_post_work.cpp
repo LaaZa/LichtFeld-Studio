@@ -25,13 +25,16 @@
 #include "core/resource_messages.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/user_paths.hpp"
 #include "gui/gizmo_manager.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/import_error.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/scene_tree_session.hpp"
+#include "gui/video_export_utils.hpp"
 #include "io/cache_image_loader.hpp"
+#include "training/components/temporal_motion_state.hpp"
 // Python's Windows headers define PLATFORM, also used as a localization key.
 #pragma push_macro("PLATFORM")
 #undef PLATFORM
@@ -66,6 +69,7 @@
 #include "tools/unified_tool_registry.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/ppisp_file.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/dataset.hpp"
 #include "training/strategies/mcmc.hpp"
 #include "training/trainer.hpp"
@@ -1865,6 +1869,383 @@ namespace lfs::vis {
         }));
     }
 
+    TEST_F(CameraMaskApplyTest, ExplicitSaveAfterSkyboxTrainingPersistsBackgroundNode) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = std::filesystem::path(PROJECT_ROOT_PATH) / "data/bicycle";
+        if (!std::filesystem::is_directory(dataset / "images_8"))
+            GTEST_SKIP() << "bicycle dataset unavailable";
+        const auto project = temporary_.path / "skybox-save.licht";
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+        auto& dataset_config = viewer.getParameterManager()->getDatasetConfig();
+        dataset_config.images = "images_8";
+        dataset_config.max_width = 64;
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 500;
+            params.max_cap = 512;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        ASSERT_TRUE(viewer.projectSaveAs(project, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+
+        // Match user-stopped training: training stops without auto-saving,
+        // handleTrainingCompleted inserts the Background SPLT node, and then the
+        // user triggers an explicit Save Project while the finished trainer flushes CKPT.
+        ASSERT_TRUE(viewer.startTraining());
+        ASSERT_TRUE(wait([&] {
+            auto* trainer = viewer.getTrainer();
+            return trainer && trainer->get_current_iteration() >= 2;
+        }));
+        viewer.getTrainerManager()->stopTraining();
+        ASSERT_TRUE(wait([&] {
+            return viewer.getTrainerManager()->isFinished() &&
+                   !viewer.getTrainerManager()->isCompletionPending();
+        }));
+        const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
+        ASSERT_NE(bg_node, nullptr);
+        const auto bg_uuid = bg_node->uuid;
+
+        {
+            auto before_save = io::project::ProjectDocument::open(project);
+            ASSERT_TRUE(before_save) << lfs::format_for_developer(before_save.error());
+            EXPECT_TRUE(before_save->checkpoint_uuids().empty());
+            EXPECT_EQ(before_save->find_splat(bg_uuid), nullptr);
+        }
+
+        const auto saved_req = viewer.projectSave(false);
+        ASSERT_TRUE(saved_req) << lfs::format_for_developer(saved_req.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+        ASSERT_TRUE(viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error.empty())
+            << viewer.getTrainer()->get_project_snapshot_metrics().last_writer_error;
+
+        auto saved = io::project::ProjectDocument::open(project);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_FALSE(saved->checkpoint_uuids().empty());
+        const auto nodes = saved->scene_graph().nodes();
+        ASSERT_TRUE(nodes);
+        int bg_count = 0;
+        for (const auto& rec : *nodes) {
+            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+                ++bg_count;
+                EXPECT_EQ(rec.uuid, bg_uuid);
+                ASSERT_TRUE(rec.payload.has_value());
+                EXPECT_EQ(rec.payload->fourcc, "SPLT");
+                EXPECT_NE(saved->find_splat(rec.uuid), nullptr);
+            }
+        }
+        EXPECT_EQ(bg_count, 1);
+    }
+
+    TEST_F(CameraMaskApplyTest, TrainingSnapshotHandlesUnloadedDivergedEditedGeometryAndSaveAsWithUnsavedDsrc) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = temporary_.path / "snapshot-extra-geometry-dataset";
+        const auto init = temporary_.path / "init-extra.ply";
+        const auto project_a = temporary_.path / "extra-a.licht";
+        const auto project_b = temporary_.path / "extra-b.licht";
+        write_transforms_dataset_with_cameras(dataset, 2);
+        const std::array<std::uint8_t, 3> rgb{128, 128, 128};
+        for (int i = 1; i <= 2; ++i)
+            ASSERT_TRUE(core::save_png(dataset / std::format("frame_{:04}.png", i), rgb.data(), 1, 1, 3, 8, 1));
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        auto init_splat = lfs::test::licht::make_splat(8);
+        ASSERT_TRUE(io::save_ply(*init_splat, {.output_path = init, .binary = true, .async = false}));
+
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 2000;
+            params.max_cap = 64;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .init_path = init,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+
+        auto& scene = viewer.getScene();
+        const auto diverged_id = scene.addSplat("DivergedExtra", lfs::test::licht::make_splat(6));
+        ASSERT_NE(diverged_id, core::NULL_NODE);
+        scene.markPayloadDiverged(diverged_id);
+        const auto diverged_uuid = scene.getNodeById(diverged_id)->uuid;
+
+        const auto cloud_id = scene.addPointCloud("ExtraCloud", lfs::test::licht::make_point_cloud(3));
+        ASSERT_NE(cloud_id, core::NULL_NODE);
+        const auto cloud_uuid = scene.getNodeById(cloud_id)->uuid;
+
+        const auto mesh_id = scene.addMesh("ExtraMesh", lfs::test::licht::make_triangle_mesh());
+        ASSERT_NE(mesh_id, core::NULL_NODE);
+        const auto mesh_uuid = scene.getNodeById(mesh_id)->uuid;
+
+        ASSERT_TRUE(viewer.projectSaveAs(project_a, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        // Add a transient group owning an unloaded non-transient child splat and select it
+        // to verify training snapshot capture omits the entire transient subtree from SCNG and SELM.
+        const auto transient_group_id = scene.addGroup("TransientOverlay");
+        ASSERT_NE(transient_group_id, core::NULL_NODE);
+        scene.getNodeById(transient_group_id)->transient = true;
+        const auto transient_child_id = scene.addSplat("TransientOverlayChild", lfs::test::licht::make_splat(2), transient_group_id);
+        ASSERT_NE(transient_child_id, core::NULL_NODE);
+        scene.getNodeById(transient_child_id)->model.reset();
+        scene.getNodeById(transient_child_id)->payload_hydration = core::PayloadHydrationState::Unloaded;
+        viewer.getSceneManager()->selectNode(transient_group_id);
+
+        // Simulate a reopened project where the previously-diverged SPLT node is
+        // still clean on disk but not yet hydrated in memory.
+        auto* diverged_node = scene.getNodeById(diverged_id);
+        ASSERT_NE(diverged_node, nullptr);
+        ASSERT_TRUE(diverged_node->payload_diverged);
+        diverged_node->model.reset();
+        diverged_node->payload_hydration = core::PayloadHydrationState::Unloaded;
+
+        // Edit ExtraCloud without setting payload_diverged; MODEL_CHANGED marks payload_dirty_.
+        auto* cloud_node = scene.getNodeById(cloud_id);
+        ASSERT_NE(cloud_node, nullptr);
+        ASSERT_FALSE(cloud_node->payload_diverged);
+        cloud_node->point_cloud = lfs::test::licht::make_point_cloud(7);
+        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+
+        // Attach an unsaved in-memory DSRC camera mask (absent from project_a on disk)
+        // before starting training so Save As must carry the dirty DSRC across rebind.
+        const auto nodes = scene.getNodes();
+        const auto cam_it = std::ranges::find_if(nodes, [](const auto* n) { return n && n->camera; });
+        ASSERT_NE(cam_it, nodes.end());
+        const auto* cam_node = *cam_it;
+        const auto [width, height, channels] = core::probe_image_info(cam_node->camera->image_path());
+        auto mask_png = std::make_shared<const std::vector<std::byte>>(
+            core::image_codecs::encode_png(std::vector<std::uint8_t>(width * height, 255), width, height, 1));
+        ASSERT_TRUE(viewer.applyCameraMask(cam_node->uuid, cam_node->camera->image_path(), mask_png, width, height));
+        const auto mask_asset = cam_node->camera->mask_asset_uuid();
+        ASSERT_TRUE(mask_asset.has_value());
+
+        ASSERT_TRUE(viewer.startTraining());
+        ASSERT_TRUE(wait([&] {
+            auto* trainer = viewer.getTrainer();
+            return trainer && trainer->get_current_iteration() >= 2;
+        }));
+        viewer.getTrainerManager()->stopTraining();
+        ASSERT_TRUE(wait([&] {
+            return viewer.getTrainerManager()->isFinished() &&
+                   !viewer.getTrainerManager()->isCompletionPending();
+        }));
+
+        // Save As routes through finished trainer snapshot capture -> captureTrainingDocumentContext
+        // -> ProjectDocument::save_as, exercising unloaded diverged SPLT reuse, dirty non-diverged
+        // PCLD capture, clean deferred MESH reuse, transient subtree omission, and unsaved DSRC retention.
+        const auto save_b = viewer.projectSaveAs(project_b, false);
+        ASSERT_TRUE(save_b) << lfs::format_for_developer(save_b.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        std::error_code remove_err;
+        std::filesystem::remove(project_a, remove_err);
+        ASSERT_FALSE(std::filesystem::exists(project_a));
+
+        {
+            auto opened_b = io::project::ProjectDocument::open(project_b);
+            ASSERT_TRUE(opened_b) << lfs::format_for_developer(opened_b.error());
+            EXPECT_FALSE(opened_b->checkpoint_uuids().empty());
+            const auto* b_splat = opened_b->find_splat(diverged_uuid);
+            ASSERT_NE(b_splat, nullptr);
+            auto b_hydrated = b_splat->hydrate();
+            ASSERT_TRUE(b_hydrated) << lfs::format_for_developer(b_hydrated.error());
+            EXPECT_EQ((*b_hydrated)->size(), 6u);
+            const auto* b_cloud = opened_b->find_point_cloud(cloud_uuid);
+            ASSERT_NE(b_cloud, nullptr);
+            ASSERT_NE(b_cloud->point_cloud(), nullptr);
+            EXPECT_EQ(b_cloud->point_cloud()->size(), 7u);
+            EXPECT_NE(opened_b->find_mesh(mesh_uuid), nullptr);
+            EXPECT_TRUE(opened_b->selection().selected_node_uuids().empty());
+            const auto* b_mask = opened_b->find_dataset_source(*mask_asset);
+            ASSERT_NE(b_mask, nullptr);
+            EXPECT_EQ(b_mask->size(), mask_png->size());
+        }
+
+        // Verify subsequent in-place explicit save after snapshot adoption
+        // (through synchronizeDocumentFromViewer) still preserves unloaded diverged SPLT,
+        // omits the transient subtree, carries the DSRC mask, and persists new PCLD edits.
+        auto* cloud_node_after = scene.getNodeById(cloud_id);
+        ASSERT_NE(cloud_node_after, nullptr);
+        cloud_node_after->point_cloud = lfs::test::licht::make_point_cloud(9);
+        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+
+        const auto save_b_inplace = viewer.projectSave(false);
+        ASSERT_TRUE(save_b_inplace) << lfs::format_for_developer(save_b_inplace.error());
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+
+        auto opened_b2 = io::project::ProjectDocument::open(project_b);
+        ASSERT_TRUE(opened_b2) << lfs::format_for_developer(opened_b2.error());
+        const auto* b2_cloud = opened_b2->find_point_cloud(cloud_uuid);
+        ASSERT_NE(b2_cloud, nullptr);
+        ASSERT_NE(b2_cloud->point_cloud(), nullptr);
+        EXPECT_EQ(b2_cloud->point_cloud()->size(), 9u);
+        const auto* b2_splat = opened_b2->find_splat(diverged_uuid);
+        ASSERT_NE(b2_splat, nullptr);
+        auto b2_hydrated = b2_splat->hydrate();
+        ASSERT_TRUE(b2_hydrated) << lfs::format_for_developer(b2_hydrated.error());
+        EXPECT_EQ((*b2_hydrated)->size(), 6u);
+        EXPECT_NE(opened_b2->find_mesh(mesh_uuid), nullptr);
+        EXPECT_NE(opened_b2->find_dataset_source(*mask_asset), nullptr);
+    }
+
+    TEST_F(CameraMaskApplyTest, ExplicitSaveAfterSecondSkyboxTrainingReplacesBackgroundNode) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = std::filesystem::path(PROJECT_ROOT_PATH) / "data/bicycle";
+        if (!std::filesystem::is_directory(dataset / "images_8"))
+            GTEST_SKIP() << "bicycle dataset unavailable";
+        const auto project = temporary_.path / "skybox-replace.licht";
+        ASSERT_TRUE(event::LocalizationManager::getInstance().initialize(
+            (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        const auto* context = viewer.getWindowManager()->getVulkanContext();
+        if (!context || !context->externalMemoryInteropEnabled())
+            GTEST_SKIP() << "Vulkan external memory interop unavailable";
+        const auto wait = [&](auto condition) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!condition() && std::chrono::steady_clock::now() < deadline) {
+                viewer.pumpPostedWorkForProjectWrite();
+                viewer.getGuiManager()->asyncTasks().pollImportCompletion();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return condition();
+        };
+        auto& dataset_config = viewer.getParameterManager()->getDatasetConfig();
+        dataset_config.images = "images_8";
+        dataset_config.max_width = 64;
+        viewer.getParameterManager()->modifyActiveParams([](auto& params) {
+            params.iterations = 500;
+            params.max_cap = 512;
+            params.sh_degree = 0;
+            params.enable_eval = false;
+            params.bg_mode = core::param::BackgroundMode::Skybox;
+            params.save_steps.clear();
+            params.eval_steps.clear();
+            params.start_refine = 0;
+            params.stop_refine = 0;
+        });
+        core::events::cmd::LoadFile{
+            .path = dataset,
+            .is_dataset = true,
+            .centralize_dataset = "off",
+            .discard_changes = true}
+            .emit();
+        ASSERT_TRUE(wait([&] { return !viewer.getGuiManager()->asyncTasks().isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        ASSERT_TRUE(viewer.projectSaveAs(project, false));
+        ASSERT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+
+        const auto run_stop_and_save = [&]() -> core::Uuid {
+            EXPECT_TRUE(viewer.startTraining());
+            EXPECT_TRUE(wait([&] {
+                auto* trainer = viewer.getTrainer();
+                return trainer && trainer->get_current_iteration() >= 2;
+            }));
+            viewer.getTrainerManager()->stopTraining();
+            EXPECT_TRUE(wait([&] {
+                return viewer.getTrainerManager()->isFinished() &&
+                       !viewer.getTrainerManager()->isCompletionPending();
+            }));
+            const auto* bg_node = viewer.getScene().getNode(std::string(core::kSkyboxBackgroundNodeName));
+            EXPECT_NE(bg_node, nullptr);
+            const auto bg_uuid = bg_node ? bg_node->uuid : core::Uuid{};
+            const auto saved_req = viewer.projectSave(false);
+            EXPECT_TRUE(saved_req) << (saved_req ? std::string{} : lfs::format_for_developer(saved_req.error()));
+            EXPECT_TRUE(wait([&] { return !viewer.projectPollWrite()->running; }));
+            EXPECT_TRUE(viewer.projectPollWrite()->error.empty()) << viewer.projectPollWrite()->error;
+            return bg_uuid;
+        };
+
+        const auto bg1_uuid = run_stop_and_save();
+        ASSERT_FALSE(bg1_uuid.is_nil());
+        lfs::core::events::cmd::ResetTraining{}.emit();
+        ASSERT_TRUE(wait([&] { return viewer.getTrainerManager()->getState() == TrainingState::Ready; }));
+        const auto bg2_uuid = run_stop_and_save();
+        ASSERT_FALSE(bg2_uuid.is_nil());
+        ASSERT_NE(bg2_uuid, bg1_uuid);
+
+        auto saved = io::project::ProjectDocument::open(project);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_EQ(saved->find_splat(bg1_uuid), nullptr);
+        EXPECT_NE(saved->find_splat(bg2_uuid), nullptr);
+        const auto saved_nodes = saved->scene_graph().nodes();
+        ASSERT_TRUE(saved_nodes);
+        int bg_count = 0;
+        for (const auto& rec : *saved_nodes) {
+            if (rec.type == "splat" && rec.name == core::kSkyboxBackgroundNodeName) {
+                ++bg_count;
+                EXPECT_EQ(rec.uuid, bg2_uuid);
+            }
+        }
+        EXPECT_EQ(bg_count, 1);
+    }
+
     TEST_F(CameraMaskApplyTest, DeletedCameraMaskIsPrunedButRetainedBySharedUndo) {
         if (!cuda_device_available())
             GTEST_SKIP() << "CUDA device unavailable";
@@ -2055,6 +2436,10 @@ namespace lfs::vis {
 
     class SequencerFrameDemandTest : public VisualizerImplResetTest {
     protected:
+        core::ModalRequest takePlyDropChoice(gui::RmlModalOverlay& overlay) {
+            return takeModalRequest(overlay.queue_mutex_, overlay.queue_);
+        }
+
         void SetUp() override {
             VisualizerImplResetTest::SetUp();
             ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
@@ -2068,6 +2453,147 @@ namespace lfs::vis {
 
     using SequencerPanelClockTest = SequencerFrameDemandTest;
 
+    TEST_F(SequencerFrameDemandTest, ObjectTransportKeepsTemporalSourcesIndependent) {
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        const auto add_source = [&](const char* name, const double start) {
+            auto model = lfs::test::licht::make_splat(1);
+            model->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+            model->temporal_time_range = core::TemporalSplatTimeRange{start, start + 1.01};
+            return scene.getNodeById(scene.addSplat(name, std::move(model)))->uuid;
+        };
+        const auto first = add_source("First", 2.0);
+        const auto second = add_source("Second", 10.0);
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto initial = sequencer.plySourceTransport(first);
+        ASSERT_TRUE(initial);
+        ASSERT_GT(initial->frame_count, 1u);
+        sequencer.controller().seek(0.4f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("Second");
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FLOAT_EQ(sequencer.controller().playhead(), 0.4f);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
+        sequencer.controller().seek(0.0f);
+        sequencer.tickPlaybackBeforeSceneRender();
+        viewer.getSceneManager()->selectNode("First");
+        sequencer.tickPlaybackBeforeSceneRender();
+        const auto initial_revision = sequencer.sourceTransportRevision();
+
+        const auto last = sequencer.applyPlySourceTransport(first, {.frame = initial->frame_count - 1});
+        ASSERT_TRUE(last);
+        EXPECT_EQ(last->requested_frame, last->frame_count - 1);
+        const auto* renderer = viewer.getRenderingManager();
+        ASSERT_NE(renderer, nullptr);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 3.01);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(second), 10.0);
+        EXPECT_EQ(sequencer.plySourceTransport(second)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.frame = last->frame_count}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), last);
+        const auto resampled = sequencer.applyPlySourceTransport(first, {.frame = 36, .fps = 48.0f});
+        ASSERT_TRUE(resampled);
+        EXPECT_EQ(resampled->requested_frame, 36u);
+        EXPECT_FALSE(sequencer.applyPlySourceTransport(first, {.fps = std::numeric_limits<float>::quiet_NaN()}));
+        EXPECT_EQ(sequencer.plySourceTransport(first), resampled);
+        EXPECT_EQ(sequencer.sourceTransportRevision(), initial_revision);
+
+        const auto playing = sequencer.applyPlySourceTransport(second, {.loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(playing);
+        EXPECT_TRUE(playing->playing);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_FALSE(sequencer.controller().isPlaying());
+
+        const auto reverse = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::PING_PONG, .reverse = true, .toggle = true});
+        ASSERT_TRUE(reverse && reverse->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->reverse);
+        EXPECT_FALSE(sequencer.source_previews_.at(first).clock.playbackReverse());
+        EXPECT_GT(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_GT(renderer->temporal_preview_times_.at(second), 10.0);
+
+        const auto second_time = renderer->temporal_preview_times_.at(second);
+        scene.setNodeVisibility(scene.getNodeByUuid(second)->id, false);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(second).clock.isPlaying());
+        EXPECT_DOUBLE_EQ(sequencer.temporal_positions_.at(second), second_time);
+
+        sequencer.controller().seek(0.5f);
+        sequencer.controller().play();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.at(first).owns_playhead);
+        EXPECT_NEAR(renderer->temporal_preview_times_.at(first), 2.0 + sequencer.controller().playhead(), 1e-6);
+        sequencer.controller().pause();
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto once = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::ONCE, .reverse = true, .toggle = true});
+        ASSERT_TRUE(once && once->playing);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(sequencer.plySourceTransport(first)->requested_frame, 0u);
+        EXPECT_FALSE(sequencer.plySourceTransport(first)->playing);
+        EXPECT_DOUBLE_EQ(renderer->temporal_preview_times_.at(first), 2.0);
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        const auto loop = sequencer.applyPlySourceTransport(first, {.frame = 1, .loop = LoopMode::LOOP, .toggle = true});
+        ASSERT_TRUE(loop && loop->playing && loop->reverse);
+        sequencer.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_GT(sequencer.plySourceTransport(first)->requested_frame, 1u);
+        EXPECT_TRUE(sequencer.plySourceTransport(first)->playing);
+        ASSERT_TRUE(sequencer.applyPlySourceTransport(first, {.toggle = true}));
+        EXPECT_FALSE(sequencer.needsAnimationFrame(false));
+
+        scene.removeNodeById(scene.getNodeByUuid(second)->id);
+        sequencer.tickPlaybackBeforeSceneRender();
+        EXPECT_FALSE(sequencer.source_previews_.contains(second));
+    }
+
+    TEST_F(SequencerFrameDemandTest, SourceClockUsesExactDurationAndRejectsUnsupportedBounds) {
+        SequencerController clock;
+        const auto timeline_duration = clock.clipDuration();
+        ASSERT_TRUE(clock.setSourcePlaybackDuration(0.01));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        EXPECT_FLOAT_EQ(clock.timeline().clipDuration(), timeline_duration);
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(0.0));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(std::numeric_limits<double>::infinity()));
+        EXPECT_FALSE(clock.setSourcePlaybackDuration(sequencer::MAX_SEQUENCER_TIME_SECONDS + 1.0));
+        EXPECT_FLOAT_EQ(clock.clipDuration(), 0.01f);
+        clock.play();
+        clock.update(0.006f);
+        EXPECT_TRUE(clock.isPlaying());
+        clock.update(0.006f);
+        EXPECT_FALSE(clock.isPlaying());
+        EXPECT_FLOAT_EQ(clock.playhead(), 0.01f);
+    }
+
+    TEST_F(SequencerFrameDemandTest, VideoExportSnapshotRejectsVisibleTemporalSplatsInMixedScenes) {
+        VisualizerImpl viewer(projectOptions());
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        scene.addSplat("static source", lfs::test::licht::make_splat(1));
+
+        auto temporal = lfs::test::licht::make_splat(1);
+        temporal->temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(1);
+        temporal->temporal_time_range = core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto id = scene.addSplat("temporal source", std::move(temporal));
+
+        using core::ExportFormat;
+        const std::vector<std::string> static_only{"static source"};
+        const std::vector<std::string> temporal_only{"temporal source", "missing source"};
+        const std::vector<std::string> mixed{"static source", "temporal source"};
+        EXPECT_FALSE(manager.isTemporalSplatExportBlocked(ExportFormat::SPZ, static_only));
+        EXPECT_FALSE(manager.isTemporalSplatExportBlocked(ExportFormat::PLY, temporal_only));
+        EXPECT_TRUE(manager.isTemporalSplatExportBlocked(ExportFormat::SPZ, temporal_only));
+        EXPECT_TRUE(manager.isTemporalSplatExportBlocked(ExportFormat::PLY, mixed));
+
+        EXPECT_FALSE(gui::captureVideoExportSceneSnapshot(manager, gui::VideoExportCapture::ImmediateRender));
+        scene.setNodeVisibility(id, false);
+        EXPECT_TRUE(gui::captureVideoExportSceneSnapshot(manager, gui::VideoExportCapture::ImmediateRender));
+    }
+
     TEST_F(SequencerPanelClockTest, PreservesIdleTimeForGestures) {
         VisualizerImpl viewer(projectOptions());
         auto& manager = viewer.getGuiManager()->sequencerUI();
@@ -2075,6 +2601,307 @@ namespace lfs::vis {
         manager.last_panel_frame_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(2);
         EXPECT_FLOAT_EQ(manager.advancePanelClock(), .1f);
         EXPECT_GE(manager.panel_elapsed_time_ - before, 2.f);
+    }
+
+    TEST_F(SequencerFrameDemandTest, NumberedPlyDropsUseTheSharedSequenceImporter) {
+        const auto directory = temporary_.path / "sequence-drop";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        const auto model = lfs::test::licht::make_splat(1);
+        const auto first = directory / "frame_1.ply";
+        const auto second = directory / "frame_2.ply";
+        const auto tenth = directory / "frame_10.ply";
+        for (const auto& path : {first, second, tenth})
+            ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+
+        std::ofstream(directory / "sequence.json") << R"({"type":"lichtfeld.splat_sequence","version":1,"fps":18,"frames":["frame_1.ply","frame_2.ply","frame_10.ply"]})";
+        EXPECT_FALSE(gui::SequencerUIManager::datasetCaptureManifest(directory));
+
+        const std::vector<std::vector<std::filesystem::path>> drops{
+            {directory},
+            {tenth},
+            {tenth, first}};
+        for (size_t index = 0; index < drops.size(); ++index) {
+            SCOPED_TRACE(index);
+            if (index == 1) {
+                std::ofstream(directory / "sequence.json")
+                    << R"({"fps":18,"frames":[{"ply":"frame_1.ply"},{"ply":"frame_2.ply"},{"ply":"frame_10.ply"}]})";
+            }
+            VisualizerImpl viewer(projectOptions());
+            Viewport viewport(200, 200);
+            InputController input(nullptr, viewport);
+            std::vector<std::string> paths;
+            for (const auto& path : drops[index])
+                paths.push_back(core::path_to_utf8(path));
+            auto* const gui = viewer.getGuiManager();
+            auto* const overlay = gui->modalOverlay();
+            input.handleFileDrop(paths);
+            ASSERT_TRUE(waitUntil([&] {
+                gui->asyncTasks().pollImportCompletion();
+                overlay->activatePending();
+                return overlay->current().has_value();
+            }));
+            EXPECT_FALSE(gui->sequencer().hasPlySequence());
+            auto modal = takePlyDropChoice(*overlay);
+            ASSERT_EQ(modal.key, "ply-sequence-import");
+            EXPECT_EQ(modal.buttons[1].disabled, index != 1);
+            EXPECT_EQ(modal.submit_button_label, index == 1 ? LOC("sequencer.import_single_splat") : LOC("sequencer.import_as_sequence"));
+            ASSERT_FALSE(modal.buttons.front().disabled);
+            EXPECT_NE(modal.body_rml.find(index == 2 ? R"(value="24")" : R"(value="18")"), std::string::npos);
+            modal.on_result({.button_label = LOC("sequencer.import_as_sequence"),
+                             .form_values = {{"group", "0"}, {"fps", index == 2 ? "36" : "18"}}});
+
+            const auto* clip = viewer.getGuiManager()->sequencer().plySequence();
+            ASSERT_NE(clip, nullptr);
+            ASSERT_EQ(clip->frames.size(), index == 2 ? 2u : 3u);
+            EXPECT_EQ(clip->frames.front().path, first);
+            EXPECT_EQ(clip->frames.back().path, tenth);
+            if (index == 2)
+                EXPECT_FLOAT_EQ(clip->fps, 36.0f);
+            else
+                EXPECT_FLOAT_EQ(clip->fps, 18.0f);
+            if (index != 2)
+                EXPECT_EQ(clip->frames[1].path, second);
+            if (index == 0) {
+                auto& transport = gui->sequencerUI();
+                const auto uuid = clip->node_uuid;
+                const auto preview = transport.applyPlySourceTransport(uuid, {.frame = 0, .reverse = true, .toggle = true});
+                ASSERT_TRUE(preview && preview->playing && preview->reverse);
+                EXPECT_EQ(preview->requested_frame, clip->frames.size() - 1);
+                EXPECT_FALSE(gui->sequencer().isPlaying());
+                EXPECT_FALSE(gui->sequencer().playbackReverse());
+                transport.object_tick_.reset();
+                transport.tickPlaybackBeforeSceneRender();
+                ASSERT_TRUE(transport.plySourceTransport(uuid)->playing);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, clip->frames.size() - 1);
+                (void)transport.scrubToTime(0.0f, false);
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 0u);
+
+                const float timeline_fps = clip->fps;
+                gui->sequencer().seek(1.0f / timeline_fps);
+                const auto edited = transport.applyPlySourceTransport(uuid, {.fps = 6.0f});
+                ASSERT_TRUE(edited && edited->numbered_sequence);
+                EXPECT_EQ(edited->requested_frame, 1u);
+
+                const auto playing = transport.applyPlySourceTransport(uuid, {.reverse = false, .toggle = true});
+                ASSERT_TRUE(playing && playing->playing);
+                const auto retimed = transport.applyPlySourceTransport(uuid, {.fps = 12.0f});
+                ASSERT_TRUE(retimed && retimed->playing);
+                EXPECT_EQ(retimed->requested_frame, 1u);
+                EXPECT_FLOAT_EQ(clip->fps, timeline_fps);
+                EXPECT_FLOAT_EQ(gui->sequencer().playhead(), 1.0f / timeline_fps);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.ply_player_.displayedFrame() == 1u;
+                }));
+                transport.object_tick_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(125);
+                transport.tickPlaybackBeforeSceneRender();
+                EXPECT_EQ(transport.plySourceTransport(uuid)->requested_frame, 2u);
+                ASSERT_TRUE(waitUntil([&] {
+                    transport.drainPlySequenceStream();
+                    transport.applyPlySequenceFrame();
+                    return transport.ply_player_.displayedFrame() == 2u;
+                }));
+            }
+        }
+    }
+
+    TEST_F(SequencerFrameDemandTest, AppendedNumberedSourcesPlayIndependentlyAndRestore) {
+        const auto first = temporary_.path / "first";
+        const auto second = temporary_.path / "second";
+        const auto model = lfs::test::licht::make_splat(1);
+        for (const auto& directory : {first, second}) {
+            ASSERT_TRUE(std::filesystem::create_directory(directory));
+            for (size_t frame = 0; frame < 3; ++frame) {
+                const auto path = directory / std::format("frame_{}.ply", frame);
+                ASSERT_TRUE(io::save_ply(*model, {.output_path = path, .binary = true, .async = false}));
+            }
+        }
+
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.input_controller_ = std::make_unique<InputController>(nullptr, viewer.getViewport());
+        auto& gui = *viewer.getGuiManager();
+        auto& manager = gui.sequencerUI();
+        EXPECT_FALSE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(first, 18.0f, true));
+        const auto first_uuid = gui.sequencer().plySequence()->node_uuid;
+        EXPECT_FALSE(manager.loadPlySequenceFrames(second, {second / "frame:01.ply"}, 12.0f, true));
+        EXPECT_EQ(gui.sequencer().plySequence()->node_uuid, first_uuid);
+        ASSERT_TRUE(manager.loadPlySequenceFromDirectory(second, 12.0f, true, true));
+        const auto clips = manager.numberedPlyClips();
+        ASSERT_EQ(clips.size(), 2u);
+        EXPECT_EQ(clips[0]->node_uuid, first_uuid);
+        const auto second_uuid = clips[1]->node_uuid;
+        ASSERT_NE(first_uuid, second_uuid);
+        auto video_error = std::make_shared<std::string>();
+        core::events::state::VideoExportFailed::when([video_error](const auto& event) {
+            *video_error = event.error;
+        });
+        const auto rejected_video = temporary_.path / "unsupported-numbered-sources.mp4";
+        core::events::cmd::SequencerExportVideo{
+            .width = 1280,
+            .height = 720,
+            .framerate = 24,
+            .crf = 18,
+            .path = core::path_to_utf8(rejected_video)}
+            .emit();
+        EXPECT_EQ(*video_error, LOC("sequencer.video_hide_added_ply_sequences"));
+        EXPECT_FALSE(std::filesystem::exists(rejected_video));
+        ASSERT_TRUE(manager.applyPlySourceTransport(first_uuid, {.frame = 1u}));
+        ASSERT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 2u, .fps = 24.0f}));
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["displayed_frame"] == 1 && status["sources"][0]["displayed_frame"] == 2;
+        }));
+
+        using namespace lfs::vis::project;
+        using namespace lfs::io::project;
+        using lfs::test::licht::require_result;
+        const auto saved = require_result(captureGuiSession(viewer, ProjectSessionChapters{}, {}));
+        const auto entries = saved.sequencer.dom().get_json("ply_sequences");
+        ASSERT_TRUE(entries && entries->size() == 2);
+        EXPECT_TRUE((*entries)[0]["primary"].get<bool>());
+        EXPECT_FALSE((*entries)[1]["primary"].get<bool>());
+        EXPECT_FLOAT_EQ((*entries)[1]["fps"].get<float>(), 12.0f);
+
+        const auto project_file = temporary_.path / "numbered-sources.licht";
+        ASSERT_NE(viewer.project_lifecycle_, nullptr);
+        const auto stored = viewer.project_lifecycle_->saveAs(project_file, false);
+        ASSERT_TRUE(stored) << lfs::format_for_developer(stored.error());
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            viewer.project_lifecycle_->updateMaintenance();
+            return !viewer.jobs().anyRunning(JobType::ProjectWrite);
+        }));
+        const auto document = ProjectDocument::open(project_file);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        EXPECT_TRUE(document->splat_uuids().empty());
+        const auto graph = require_result(document->scene_graph().nodes());
+        EXPECT_EQ(std::ranges::count_if(graph, [](const auto& node) {
+                      return node.payload && node.payload->fourcc == "SEQR";
+                  }),
+                  6);
+
+        std::vector<CameraBookmarkProjectState> bookmarks;
+        auto prepared = require_result(prepareGuiSessionRestore(saved));
+        prepared.ply_sequence_directories = {first, second};
+        applyGuiSession(viewer, std::move(prepared), bookmarks);
+        const auto restored = manager.numberedPlyClips();
+        ASSERT_EQ(restored.size(), 2u);
+        EXPECT_EQ(restored[0]->node_uuid, first_uuid);
+        EXPECT_EQ(restored[1]->node_uuid, second_uuid);
+        ASSERT_TRUE(waitUntil([&] {
+            manager.tickPlaybackBeforeSceneRender();
+            const auto status = nlohmann::json::parse(manager.plyPlayerStatusJson());
+            return status["sources"][0]["displayed_frame"] == 2 && status["resident"] == 3;
+        }));
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto second_id = scene.getNodeIdByUuid(second_uuid);
+        const auto* primary_frame = scene.getNodeByUuid(restored[0]->frames.front().node_uuid);
+        ASSERT_NE(primary_frame, nullptr);
+        const auto primary_frame_name = primary_frame->name;
+        ASSERT_TRUE(viewer.getSceneManager()->removeNodesByIdsWithResult({second_id}, false));
+        (void)scene.swapNodeModel(primary_frame_name, lfs::test::licht::make_splat(2));
+        manager.tickPlaybackBeforeSceneRender();
+        EXPECT_EQ(manager.numberedPlyClips().size(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        manager.tickPlaybackBeforeSceneRender();
+        ASSERT_EQ(manager.numberedPlyClips().size(), 2u);
+        EXPECT_TRUE(manager.applyPlySourceTransport(second_uuid, {.frame = 0u}));
+    }
+
+    TEST_F(SequencerFrameDemandTest, DropChoicePreservesSingleImportAndSelectsOnlyOneGroup) {
+        const auto directory = temporary_.path / "sequence-choice";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        const auto model = lfs::test::licht::make_splat(1);
+        for (const auto* name : {"a_1.ply", "a_2.ply", "b_00.ply", "b_3.ply", "unrelated.ply"})
+            ASSERT_TRUE(io::save_ply(*model, {.output_path = directory / name, .binary = true, .async = false}));
+
+        VisualizerImpl viewer(projectOptions());
+        Viewport viewport(200, 200);
+        InputController input(nullptr, viewport);
+        auto* const gui = viewer.getGuiManager();
+        auto* const overlay = gui->modalOverlay();
+        const auto wait_for_choice = [&] {
+            return waitUntil([&] {
+                gui->asyncTasks().pollImportCompletion();
+                overlay->activatePending();
+                return overlay->current().has_value();
+            });
+        };
+
+        const auto wanted = directory / "a_2.ply";
+        input.handleFileDrop({core::path_to_utf8(wanted)});
+        ASSERT_TRUE(wait_for_choice());
+        EXPECT_EQ(viewer.getScene().getNodeCount(), 0u);
+        ASSERT_TRUE(overlay->dismiss(LOC("common.cancel")));
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        input.handleFileDrop({core::path_to_utf8(wanted)});
+        ASSERT_TRUE(wait_for_choice());
+        ASSERT_TRUE(overlay->dismiss(LOC("sequencer.import_single_splat")));
+        ASSERT_TRUE(waitUntil([&] {
+            gui->asyncTasks().pollImportCompletion();
+            return viewer.getScene().getNodeCount() == 1u;
+        }));
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        core::events::cmd::LoadFile{
+            .path = directory / "a_1.ply",
+            .is_dataset = false,
+            .discard_changes = true,
+            .user_batch = true}
+            .emit();
+        ASSERT_TRUE(waitUntil([&] {
+            gui->asyncTasks().pollImportCompletion();
+            return viewer.getScene().getNodeCount() == 2u;
+        }));
+        EXPECT_FALSE(overlay->current().has_value());
+        EXPECT_FALSE(gui->sequencer().hasPlySequence());
+
+        ASSERT_TRUE(viewer.resetUntitledSessionForReplaceLoad());
+        input.handleFileDrop({core::path_to_utf8(directory)});
+        ASSERT_TRUE(wait_for_choice());
+        auto modal = takePlyDropChoice(*overlay);
+        ASSERT_EQ(modal.key, "ply-sequence-import");
+        EXPECT_NE(modal.body_rml.find(LOC("sequencer.import_missing_frames")), std::string::npos);
+        modal.on_result({.button_label = LOC("sequencer.import_as_sequence"),
+                         .form_values = {{"group", "1"}, {"fps", "30"}}});
+        const auto* clip = gui->sequencer().plySequence();
+        ASSERT_NE(clip, nullptr);
+        ASSERT_EQ(clip->frames.size(), 2u);
+        EXPECT_EQ(clip->frames.front().path, directory / "b_00.ply");
+        EXPECT_EQ(clip->frames.back().path, directory / "b_3.ply");
+        EXPECT_FLOAT_EQ(clip->fps, 30.0f);
+        EXPECT_FALSE(gui->asyncTasks().isImporting());
+        EXPECT_EQ(viewer.getScene().getNode("unrelated"), nullptr);
+    }
+
+    TEST_F(SequencerFrameDemandTest, TemporalRasterRangesSampleDifferentTimes) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA is unavailable";
+
+        const auto model = lfs::test::licht::make_splat(2);
+        auto means = model->means_raw().cuda();
+        auto rotations = model->rotation_raw().cuda();
+        auto logits = core::Tensor::zeros({2, 1}, core::Device::CUDA);
+        lfs::training::TemporalMotion moving;
+        moving.center_seconds = 1.0;
+        const std::array motion{moving, moving};
+        constexpr auto words = sizeof(lfs::training::TemporalMotion) / sizeof(std::int32_t);
+        auto host = core::Tensor::empty({motion.size(), words}, core::Device::CPU, core::DataType::Int32);
+        std::memcpy(host.ptr<std::int32_t>(), motion.data(), sizeof(motion));
+        const std::array ranges{
+            lfs::training::TemporalRasterRange{1, 1.0},
+            lfs::training::TemporalRasterRange{1, 100.0},
+        };
+        const auto pose = lfs::training::deform_temporal_tensors(
+            means, rotations, logits, {.motion = host.cuda()}, nullptr, {}, ranges);
+        const auto opacity = pose.logits.cpu().to_vector();
+        ASSERT_EQ(opacity.size(), 2u);
+        EXPECT_FLOAT_EQ(opacity[0], 0.0f);
+        EXPECT_FLOAT_EQ(opacity[1], -80.0f);
     }
 
     TEST_F(SequencerFrameDemandTest, ApplyCurrentViewRecordsHistory) {
@@ -2123,21 +2950,23 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        using State = gui::SequencerUIManager::PlyStreamFrameState;
-        sequencer.ply_stream_states_.assign(2, State::Resident);
-        sequencer.last_ply_sequence_frame_ = 1;
+        using State = PlySequencePlayer::PlyStreamFrameState;
+        sequencer.ply_player_.frame_states_.assign(2, State::Resident);
+        sequencer.ply_player_.displayed_frame_ = 1;
         const auto status = [&] { return nlohmann::json::parse(sequencer.plyPlayerStatusJson()); };
-        const auto generation = sequencer.ply_stream_generation_.load();
-        sequencer.ply_stream_completed_.push_back(
+        const auto generation = sequencer.ply_player_.generation_.load();
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
         EXPECT_FALSE(status()["on_target"].get<bool>());
         EXPECT_EQ(status()["displayed_frame"], 1);
+        sequencer.applyPlySequenceFrame();
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Failed);
         sequencer.requestPlySequenceFrame(0, true);
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Queued);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Queued);
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_states_[0] = State::Loading;
+        sequencer.ply_player_.frame_states_[0] = State::Loading;
         EXPECT_TRUE(status().value("requested_frame_failed", false));
 
         controller.seek(1.0f);
@@ -2145,19 +2974,19 @@ namespace lfs::vis {
         EXPECT_TRUE(status()["on_target"].get<bool>());
         controller.seek(0.0f);
         // Cancellation and stale completions cannot hide a known failure.
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .cancelled = true});
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation + 1, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .model = lfs::test::licht::make_splat(2)});
         sequencer.drainPlySequenceStream();
         EXPECT_FALSE(status().value("requested_frame_failed", true));
-        EXPECT_EQ(sequencer.ply_stream_states_[0], State::Resident);
+        EXPECT_EQ(sequencer.ply_player_.frame_states_[0], State::Resident);
 
-        sequencer.ply_stream_completed_.push_back(
+        sequencer.ply_player_.completions_.push_back(
             {.generation = generation, .frame_index = 0, .error = "Frame file is missing"});
         sequencer.drainPlySequenceStream();
         EXPECT_TRUE(status().value("requested_frame_failed", false));
@@ -2176,10 +3005,10 @@ namespace lfs::vis {
         controller.setPlySequence(temporary_.path, "sequence",
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
-        sequencer.ply_stream_states_ = {gui::SequencerUIManager::PlyStreamFrameState::Resident,
-                                        gui::SequencerUIManager::PlyStreamFrameState::Loading};
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_ = {PlySequencePlayer::PlyStreamFrameState::Resident,
+                                               PlySequencePlayer::PlyStreamFrameState::Loading};
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         controller.seek(0.25f);
         const auto pending = sequencer.preparePlySequenceExportFrame(1);
@@ -2187,8 +3016,8 @@ namespace lfs::vis {
         EXPECT_FALSE(*pending);
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Resident;
-        sequencer.loaded_ply_sequence_frames_.push_back(1);
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Resident;
+        sequencer.ply_player_.resident_frames_.push_back(1);
         const auto ready = sequencer.preparePlySequenceExportFrame(1);
         ASSERT_TRUE(ready);
         EXPECT_TRUE(*ready);
@@ -2196,16 +3025,16 @@ namespace lfs::vis {
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(second));
         sequencer.tickPlaybackBeforeSceneRender();
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 1u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 1u);
         sequencer.finishPlySequenceExport();
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, 0u);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, 0u);
         EXPECT_TRUE(scene.isNodeEffectivelyVisible(first));
         EXPECT_FALSE(scene.isNodeEffectivelyVisible(second));
         EXPECT_FLOAT_EQ(controller.playhead(), 0.25f);
         EXPECT_TRUE(controller.isPlaying());
         controller.pause();
-        sequencer.loaded_ply_sequence_frames_ = {0};
-        sequencer.ply_stream_states_[1] = gui::SequencerUIManager::PlyStreamFrameState::Failed;
+        sequencer.ply_player_.resident_frames_ = {0};
+        sequencer.ply_player_.frame_states_[1] = PlySequencePlayer::PlyStreamFrameState::Failed;
         EXPECT_FALSE(sequencer.preparePlySequenceExportFrame(1));
         sequencer.finishPlySequenceExport();
         EXPECT_FALSE(controller.isPlaying());
@@ -2343,8 +3172,8 @@ namespace lfs::vis {
                                   {temporary_.path / "frame_0.ply", temporary_.path / "frame_1.ply"},
                                   {"frame_0", "frame_1"}, 1.0f);
         ASSERT_EQ(controller.timeline().realKeyframeCount(), 0);
-        sequencer.ply_stream_states_.assign(2, gui::SequencerUIManager::PlyStreamFrameState::Resident);
-        sequencer.last_ply_sequence_frame_ = 0;
+        sequencer.ply_player_.frame_states_.assign(2, PlySequencePlayer::PlyStreamFrameState::Resident);
+        sequencer.ply_player_.displayed_frame_ = 0;
         controller.play();
         expect_demand(true);
         const auto first_frame = controller.plySequenceFrameIndex(controller.playhead());
@@ -2358,22 +3187,22 @@ namespace lfs::vis {
         }
         EXPECT_GT(controller.playhead(), 0.0f);
         EXPECT_EQ(controller.plySequenceFrameIndex(controller.playhead()), first_frame);
-        EXPECT_EQ(sequencer.last_ply_sequence_frame_, first_frame);
+        EXPECT_EQ(sequencer.ply_player_.displayed_frame_, first_frame);
         expect_demand(true);
         controller.pause();
         expect_demand(false);
 
         // Stage worker handoff states deterministically, without filesystem timing.
-        sequencer.ply_stream_inflight_ = true;
+        sequencer.ply_player_.inflight_ = true;
         expect_demand(true);
-        sequencer.ply_stream_inflight_ = false;
-        sequencer.ply_stream_completed_.push_back({.generation = sequencer.ply_stream_generation_.load() + 1});
+        sequencer.ply_player_.inflight_ = false;
+        sequencer.ply_player_.completions_.push_back({.generation = sequencer.ply_player_.generation_.load() + 1});
         expect_demand(true);
         sequencer.drainPlySequenceStream();
         expect_demand(false);
-        sequencer.ply_stream_requests_.push_back(0);
+        sequencer.ply_player_.requests_.push_back(0);
         expect_demand(true);
-        sequencer.ply_stream_requests_.clear();
+        sequencer.ply_player_.requests_.clear();
         expect_demand(false);
 
         // Remove unrelated pending panel localization while probing PiP alone.
@@ -8071,6 +8900,333 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_EQ(params.add_splat_freeze, std::vector<bool>{true});
         EXPECT_FLOAT_EQ(params.freeze_lr_scale, 0.05f);
         EXPECT_TRUE(params.exclude_frozen_add_splats_from_export);
+    }
+
+    TEST(SynchronizedColmapCaptureTest, UsesNanosecondOriginAndRejectsMismatchedCameraClocks) {
+        const auto root = std::filesystem::path("capture");
+        constexpr std::int64_t origin = 1700000000000000000;
+        nlohmann::json timestamps{
+            {"logical_origin_timestamp_ns", origin},
+            {"cameras", {
+                            {"cam0", {{"timestamp_ns", {origin + 1, origin + 40000001}}}},
+                            {"cam1", {{"timestamp_ns", {origin + 1, origin + 40000001}}}},
+                        }},
+        };
+        auto capture = lfs::training::parse_synchronized_colmap_capture(timestamps, root);
+        ASSERT_TRUE(capture);
+        ASSERT_EQ(capture->size(), 2u);
+        EXPECT_DOUBLE_EQ(capture->front().seconds, 1e-9);
+        EXPECT_NEAR(capture->back().seconds, 0.040000001, 1e-15);
+        EXPECT_EQ(capture->front().dataset, root);
+        ASSERT_TRUE(capture->front().colmap);
+        EXPECT_EQ(capture->front().colmap->cameras, (std::vector<std::string>{"cam0", "cam1"}));
+
+        timestamps["cameras"]["cam1"]["timestamp_ns"][1] = origin + 40000002;
+        EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
+        timestamps["cameras"]["cam1"]["timestamp_ns"] = timestamps["cameras"]["cam0"]["timestamp_ns"];
+        const auto synchronized = timestamps;
+        for (const auto* camera : {"cam0", "cam1"})
+            timestamps["cameras"][camera]["timestamp_ns"] = {origin + (1LL << 54), origin + (1LL << 54) + 1};
+        const auto imprecise = lfs::training::parse_synchronized_colmap_capture(timestamps, root);
+        ASSERT_FALSE(imprecise);
+        EXPECT_NE(imprecise.error().user_message().find("cannot be distinguished"), std::string_view::npos);
+
+        timestamps = synchronized;
+        timestamps["cameras"]["../camera"] = timestamps["cameras"]["cam0"];
+        EXPECT_FALSE(lfs::training::parse_synchronized_colmap_capture(timestamps, root));
+    }
+
+    TEST(TemporalAutoScheduleTest, CountsDistinctEnabledTimesAndRestoresStaticScaling) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        core::Scene scene;
+        ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        ParameterManager direct_static;
+        ASSERT_TRUE(direct_static.ensureLoaded());
+        for (auto* manager : {&parameters, &direct_static}) {
+            manager->modifyActiveParams([](auto& p) {
+                p.refine_every = 167;
+                p.save_steps = {101, 102, 30000};
+                p.steps_scaler = 0.f;
+            });
+        }
+        const auto group = scene.addGroup("Cameras");
+        for (int i = 0; i < 148; ++i) {
+            const auto name = std::to_string(i);
+            auto camera = make_project_request_test_camera({}, i, name);
+            camera->set_capture_seconds(i / 2);
+            scene.addCamera(name, group, std::move(camera));
+        }
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("147", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("146", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7300u);
+        const size_t active = scene.getActiveCameraCount();
+        const auto generation = scene.cameraTrainingGeneration();
+        scene.setNodeVisibility("143", false);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), generation);
+        scene.setCameraTrainingEnabled("145", false);
+        scene.setCameraTrainingEnabled("146", true);
+        EXPECT_EQ(scene.getActiveCameraCount(), active);
+        EXPECT_GT(scene.cameraTrainingGeneration(), generation);
+        parameters.autoScaleSteps(active, &scene);
+        EXPECT_EQ(parameters.getActiveParams().iterations, 7400u);
+        scene.setCameraTrainingEnabled("145", true);
+        scene.setCameraTrainingEnabled("146", false);
+        parameters.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        const auto expected_auto = parameters.getActiveParams().to_json();
+        parameters.modifyActiveParams([](auto& p) { p.iterations = 8000; }, "mrnf");
+        auto snapshot = parameters.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        ParameterManager reopened;
+        ASSERT_TRUE(reopened.ensureLoaded());
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        ASSERT_TRUE(reopened.temporalAutoManual());
+        core::param::DatasetConfig original_capture;
+        original_capture.data_path = "first/sequence.json";
+        const auto restored_serial = reopened.dirtySerial();
+        reopened.bindTrainingDataset(original_capture, true, true);
+        reopened.bindTrainingDataset(original_capture, true);
+        EXPECT_EQ(reopened.dirtySerial(), restored_serial);
+        EXPECT_TRUE(reopened.temporalAutoManual());
+        reopened.setActiveStrategy("mcmc");
+        ASSERT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(reopened.getCurrentParams("mrnf").iterations, 8000u);
+        reopened.setActiveStrategy("mrnf");
+        reopened.autoScaleSteps(scene.getActiveCameraCount(), &scene, true);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        EXPECT_EQ(reopened.getActiveParams().to_json(), expected_auto);
+        EXPECT_EQ(reopened.getActiveParams().iterations, 7300u);
+        direct_static.autoScaleSteps(600);
+        for (auto* manager : {&parameters, &reopened}) {
+            manager->autoScaleSteps(600);
+            for (const auto strategy : {"mrnf", "igs+", "mcmc"}) {
+                EXPECT_EQ(manager->getCurrentParams(strategy).to_json(),
+                          direct_static.getCurrentParams(strategy).to_json())
+                    << strategy;
+            }
+        }
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        reopened.bindTrainingDataset(original_capture, true, true);
+        const auto before_replacement = reopened.dirtySerial();
+        auto replacement = original_capture;
+        replacement.data_path = "second/sequence.json";
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_EQ(reopened.dirtySerial(), before_replacement + 1);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(600);
+        ASSERT_TRUE(reopened.restorePendingProjectState(*snapshot));
+        reopened.bindTrainingDataset(replacement, true);
+        EXPECT_FALSE(reopened.temporalAutoManual());
+        reopened.autoScaleSteps(600);
+        auto invalid = *snapshot;
+        invalid.temporal_auto[1].source->erase("iterations");
+        EXPECT_FALSE(reopened.restorePendingProjectState(invalid));
+        EXPECT_EQ(reopened.getActiveParams().to_json(), direct_static.getActiveParams().to_json());
+    }
+
+    TEST_F(VisualizerImplResetTest, SynchronizedColmapExpandsFixedPosesAndHonorsActiveObservations) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
+        const auto root = temporary_.path / "colmap-capture";
+        const auto sparse = root / "sparse" / "0";
+        ASSERT_TRUE(std::filesystem::create_directories(sparse));
+        std::ofstream(sparse / "cameras.txt") << "7 PINHOLE 1 1 1 1 0.5 0.5\n";
+        // Both views share intrinsics. The image IDs identify distinct physical cameras.
+        std::ofstream(sparse / "images.txt")
+            << "11 1 0 0 0 0 0 0 7 cam0.jpg\n\n"
+               "23 1 0 0 0 -1 0 0 7 cam1.jpg\n\n";
+        for (const auto* camera : {"cam0", "cam1"}) {
+            const auto directory = root / "images" / camera;
+            ASSERT_TRUE(std::filesystem::create_directories(directory));
+            for (const auto* frame : {"000010.png", "000011.png", "000012.png"})
+                lfs::test::licht::write_file_bytes(directory / frame, lfs::test::licht::one_pixel_png());
+        }
+        const auto timing = root / "frame_timestamps.json";
+        std::ofstream(timing)
+            << R"({"logical_origin_timestamp_ns":100,"cameras":{"cam0":{"timestamp_ns":[100,50000100,150000100]},"cam1":{"timestamp_ns":[100,50000100,150000100]}}})";
+        core::param::TrainingParameters params;
+        params.dataset.data_path = timing;
+        params.temporal_training = true;
+
+        auto preview = lfs::training::loadTemporalDatasetPreview(params);
+        ASSERT_TRUE(preview) << preview.error().format();
+        const auto& cameras = std::get<lfs::io::LoadedScene>(preview->data).cameras;
+        ASSERT_EQ(cameras.size(), 6u);
+        std::vector<std::shared_ptr<core::Camera>> selected;
+        for (const auto& camera : cameras) {
+            const bool first = camera->image_name() == "cam0";
+            EXPECT_EQ(camera->camera_id(), first ? 11 : 23);
+            EXPECT_EQ(camera->image_path().parent_path().filename(), camera->image_name());
+            ASSERT_TRUE(camera->capture_seconds());
+            const auto stem = camera->image_path().stem();
+            const auto expected = stem == "000010" ? 0.0 : (stem == "000011" ? 0.05 : 0.15);
+            EXPECT_DOUBLE_EQ(*camera->capture_seconds(), expected);
+            if (first && expected != 0.05)
+                selected.push_back(camera);
+        }
+        auto active_capture = lfs::training::loadSelectedTemporalTrainingCapture(params, selected, false, {});
+        ASSERT_TRUE(active_capture);
+        ASSERT_EQ(active_capture->size(), 2u);
+        for (const auto& frame : *active_capture) {
+            ASSERT_EQ(frame.capture.cameras.size(), 1u);
+            EXPECT_EQ(frame.capture.cameras.front()->camera_id(), 11);
+        }
+
+        VisualizerImpl viewer(projectOptions());
+        auto* const manager = viewer.getSceneManager();
+        ASSERT_NE(manager, nullptr);
+        auto direct_params = params;
+        direct_params.temporal_training = false;
+        auto loaded = manager->loadDataset(timing, direct_params);
+        ASSERT_TRUE(loaded) << loaded.error();
+        ASSERT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        EXPECT_FALSE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(tasks.requestDatasetImportCancel());
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        EXPECT_EQ(tasks.getImportOutcome(), "cancelled");
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+
+        const auto second_camera = root / "images" / "cam1";
+        std::filesystem::rename(second_camera / "000011.png", second_camera / "000013.png");
+        EXPECT_FALSE(lfs::training::loadTemporalDatasetPreview(params));
+        EXPECT_FALSE(manager->loadDataset(timing, direct_params));
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+        ASSERT_TRUE(tasks.queueSynchronizedColmapImport(timing, direct_params));
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        EXPECT_EQ(tasks.getImportOutcome(), "failed");
+        EXPECT_EQ(manager->getScene().getActiveCameraCount(), 6u);
+    }
+
+    TEST_F(VisualizerImplResetTest, TemporalDatasetPreparesTrainerWithSynchronizedCameras) {
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        const auto manifest = temporary_.path / "sequence.json";
+        write_minimal_transforms_dataset(temporary_.path / "first");
+        write_minimal_transforms_dataset(temporary_.path / "second");
+        std::ofstream(manifest) << R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":1,"dataset":"second"}]})";
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        core::events::cmd::LoadFile{
+            .path = manifest,
+            .is_dataset = true,
+            .discard_changes = true,
+            .temporal_capture = true}
+            .emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        auto* const manager = viewer.getSceneManager();
+        auto& scene = manager->getScene();
+        ASSERT_EQ(scene.getActiveCameraCount(), 2u);
+        for (const auto* node : scene.getNodes()) {
+            if (node->camera && node->camera->capture_seconds()) {
+                EXPECT_FALSE(manager->canRemoveNode(node->id));
+                EXPECT_FALSE(manager->removeNodeWithResult(node->id));
+            }
+        }
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_TRUE(viewer.getTrainer()->getParams().temporal_training);
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, manifest);
+        auto* const parameters = viewer.getParameterManager();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        for (const auto strategy : {"mrnf", "igs+", "mcmc"})
+            EXPECT_EQ(parameters->getCurrentParams(strategy).iterations, 6000u);
+        const auto scaled_serial = parameters->dirtySerial();
+        parameters->autoScaleSteps(scene.getActiveCameraCount(), &scene);
+        EXPECT_EQ(parameters->dirtySerial(), scaled_serial);
+        EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
+        EXPECT_TRUE(viewer.getTrainerManager()->isFixedTemporalProperty("calibration_correction"));
+        const auto config = temporary_.path / "calibration.json";
+        std::ofstream(config) << R"({"optimization":{"calibration_correction":true}})";
+        const auto before = parameters->dirtySerial();
+        EXPECT_FALSE(parameters->importConfigFile(config, true, true));
+        EXPECT_EQ(parameters->dirtySerial(), before);
+        parameters->modifyActiveParams([](auto& opt) { opt.enable_eval = true; });
+        EXPECT_FALSE(viewer.getTrainerManager()->startTraining());
+        const auto rejected = viewer.getTrainerManager()->lastTrainingError();
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->code(), lfs::ErrorCode::InvalidArgument);
+        EXPECT_NE(viewer.getTrainerManager()->getLastError().find("evaluation"), std::string::npos);
+        EXPECT_FALSE(viewer.getTrainer()->isInitialized());
+        EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
+        EXPECT_FALSE(manager->canDetachTrainingMotion());
+        manager->switchToEditMode();
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_FALSE(viewer.getTrainer()->isInitialized());
+        EXPECT_EQ(scene.getTrainingModelGaussianCount(), 0u);
+    }
+
+    TEST_F(VisualizerImplResetTest, RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences) {
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        auto* const parameters = viewer.getParameterManager();
+        ASSERT_TRUE(parameters->ensureLoaded());
+        ASSERT_TRUE(viewer.getWindowManager()->init());
+        parameters->modifyActiveParams([](auto& opt) { opt.calibration_correction = true; });
+        const auto root = temporary_.path / "capture";
+        const auto moved = temporary_.path / "moved";
+        const auto name = "dialogue.json";
+        write_minimal_transforms_dataset(root / "first");
+        write_minimal_transforms_dataset(root / "second");
+        std::ofstream(root / name) << R"({"frames":[{"frame":1,"seconds":0,"dataset":"first"},{"frame":2,"seconds":1,"dataset":"second"}]})";
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        core::events::cmd::LoadFile{.path = root / name, .is_dataset = true, .discard_changes = true, .temporal_capture = true}.emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->getParams().optimization.calibration_correction);
+        EXPECT_TRUE(parameters->copyActiveParams().calibration_correction);
+        const auto project = temporary_.path / "capture.licht";
+        const auto saved = viewer.projectSaveAs(project, false);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        viewer.projectWaitWrite();
+        ASSERT_TRUE(viewer.projectPollWrite()->error.empty());
+        const auto details = lfs::io::project::inspect_project_details(project);
+        ASSERT_TRUE(details) << lfs::format_for_developer(details.error());
+        EXPECT_FALSE(details->parameters.dataset_embedding_supported);
+        const auto size_before_embed = std::filesystem::file_size(project);
+        EXPECT_FALSE(viewer.project_lifecycle_->startDatasetEmbed());
+        EXPECT_EQ(std::filesystem::file_size(project), size_before_embed);
+        const auto copy = temporary_.path / "copy.licht";
+        std::filesystem::copy_file(project, copy);
+        std::filesystem::rename(root, moved);
+        ASSERT_TRUE(viewer.projectOpen(copy, ProjectSwitchDisposition::DiscardChanges));
+        viewer.noteGuiSessionRestoreOwnerReady(1);
+        auto& lifecycle = *viewer.project_lifecycle_;
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            return lifecycle.pendingDatasetRelocationPath().has_value();
+        }));
+        EXPECT_FALSE(lifecycle.relocateProjectDataset(moved / "first"));
+        EXPECT_TRUE(lifecycle.pendingDatasetRelocationPath());
+        std::string relocation_error;
+        ASSERT_TRUE(lifecycle.relocateProjectDataset(moved, &relocation_error)) << relocation_error;
+        ASSERT_TRUE(pumpUntil(viewer.work_queue_mutex_, viewer.work_queue_, [&] {
+            return viewer.getTrainer() != nullptr;
+        }));
+        EXPECT_EQ(viewer.getTrainer()->getParams().dataset.data_path, moved / name);
+        EXPECT_EQ(viewer.getScene().getActiveCameraCount(), 2u);
+        core::events::cmd::LoadFile{.path = moved / "first", .is_dataset = true, .discard_changes = true}.emit();
+        ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_FALSE(viewer.getTrainer()->getParams().temporal_training);
+        EXPECT_TRUE(parameters->copyActiveParams().calibration_correction);
     }
 
     // Catches the viewer sizing its shared training storage before --add-splat is appended: training
@@ -22582,6 +23738,28 @@ namespace lfs::vis::gui {
             if (open)
                 EXPECT_FALSE(viewer_->jobs().peek(open->handle));
         }
+        void DeferredActionsFollowOnlyCurrentReplacement() {
+            std::vector<int> calls;
+            EXPECT_FALSE(tasks().deferUntilSceneReplacement([&] { calls.push_back(3); }));
+
+            for (const bool stale : {false, true}) {
+                SCOPED_TRACE(stale);
+                calls.clear();
+                tasks().launchCollision([this](std::stop_token, const ProgressCallback&) {
+                    release_.acquire();
+                    return true;
+                });
+                ASSERT_TRUE(tasks().deferSceneReplacement([&] { calls.push_back(1); }));
+                ASSERT_TRUE(tasks().deferUntilSceneReplacement([&] { calls.push_back(2); }));
+                EXPECT_TRUE(calls.empty());
+                if (stale)
+                    ++tasks().splat_simplify_scene_epoch_;
+                finish();
+                EXPECT_EQ(calls, (stale ? std::vector<int>{} : std::vector<int>{1, 2}));
+                EXPECT_FALSE(tasks().sceneReplacementPending());
+            }
+        }
+
         void EligibilityAndAllOutcomesSettle() {
             for (int edit = 0; edit < 10; ++edit) {
                 SCOPED_TRACE(edit);
@@ -22826,6 +24004,10 @@ namespace lfs::vis::gui {
             }
         }
     };
+
+    TEST_F(CollisionJobsTest, DeferredActionsFollowOnlyCurrentReplacement) {
+        DeferredActionsFollowOnlyCurrentReplacement();
+    }
 
     TEST_F(CollisionJobsTest, EligibilityAndAllOutcomesSettle) {
         EligibilityAndAllOutcomesSettle();

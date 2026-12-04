@@ -45,6 +45,7 @@
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/panel_registry.hpp"
@@ -492,7 +493,7 @@ namespace lfs::vis {
         });
 
         dataset_load_completed_handler_id_ = state::DatasetLoadCompleted::when([this](const auto& e) {
-            if (e.success) {
+            if (e.success && !e.preserve_view) {
                 resetViewportToHome(viewport_, viewport_);
                 publishCameraMove();
             }
@@ -3430,9 +3431,7 @@ namespace lfs::vis {
                              lfs::core::path_to_utf8(dropped_path.filename()));
                     return;
                 }
-                cmd::ShowVideoExtractor{.video_path = dropped_path}.emit();
-                LOG_INFO("Opening video extractor via drag-and-drop: {}",
-                         lfs::core::path_to_utf8(dropped_path.filename()));
+                cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
         }
@@ -3468,7 +3467,8 @@ namespace lfs::vis {
                     has_unrecognized_files = true;
                 }
             } else if (ext == ".json") {
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
+                    lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;
                 } else {
                     cmd::LoadConfigFile{.path = filepath}.emit();
@@ -3481,7 +3481,7 @@ namespace lfs::vis {
                 } else {
                     LOG_DEBUG("Ignoring additional dropped environment map: {}", lfs::core::path_to_utf8(filepath));
                 }
-            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" ||
+            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
                        ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
                 splat_files.push_back(filepath);
             } else if (ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" ||
@@ -3508,7 +3508,8 @@ namespace lfs::vis {
             } else if (lfs::core::native_fs::is_directory(filepath)) {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::io::Loader::isDatasetPath(filepath) ||
+                    gui::SequencerUIManager::datasetCaptureManifest(filepath)) {
                     if (!dataset_path) {
                         dataset_path = filepath;
                     }
@@ -3528,6 +3529,9 @@ namespace lfs::vis {
                         LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
                                  lfs::core::path_to_utf8(*slam_capture));
                         continue;
+                    } else if (paths.size() == 1) {
+                        // The loading service owns queued sequence discovery and replacement.
+                        splat_files.push_back(filepath);
                     } else {
                         skipped_files.push_back(path_str);
                         has_unrecognized_files = true;

@@ -18,6 +18,7 @@
 #include "io/video/video_export_options.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "scene/scene_manager.hpp"
 #include "sequencer/interpolation.hpp"
 #include "sequencer/reveal_effect_i18n.hpp"
 #include "sequencer/timeline_view_math.hpp"
@@ -227,7 +228,7 @@ namespace lfs::vis {
             panel->selectReveal(true);
             event.StopPropagation();
         } else if (id == "btn-export")
-            panel->export_requested_ = true;
+            panel->export_requested_ = !el->IsClassSet("disabled");
         else if (id == "btn-dock-toggle")
             panel->dock_toggle_requested_ = true;
         else if (id == "btn-close-panel")
@@ -775,7 +776,7 @@ namespace lfs::vis {
                 keyframe_elements_.pop_back();
             }
             if (el_hint_) {
-                if (controller_.hasPlySequence() || controller_.timeline().revealClip()) {
+                if (controller_.hasPlayableContent()) {
                     el_hint_->SetInnerRML("");
                 } else {
                     el_hint_->SetInnerRML(LOC(lichtfeld::Strings::Sequencer::EMPTY_HINT));
@@ -1092,6 +1093,14 @@ namespace lfs::vis {
         if (!rml_context_ || !document_)
             return;
 
+        if (auto* button = document_->GetElementById("btn-export")) {
+            const bool blocked = sm && sm->hasVisibleTemporalSplats();
+            if (button->IsClassSet("disabled") != blocked) {
+                button->SetClass("disabled", blocked);
+                button->SetAttribute("data-tooltip", blocked ? "scene.temporal_operation_unavailable" : "tooltip.seq_export");
+                last_render_signature_.reset();
+            }
+        }
         const std::size_t theme_signature = gui::rml_theme::currentThemeSignature();
         auto language = lfs::event::LocalizationManager::getInstance().getCurrentLanguage();
         const float context_x = panel_x - input.screen_x;
@@ -1346,10 +1355,8 @@ namespace lfs::vis {
 
         if (commit && el_sequence_fps_input_) {
             const auto text = el_sequence_fps_input_->GetAttribute<Rml::String>("value", "");
-            char* end = nullptr;
-            const float parsed = std::strtof(text.c_str(), &end);
-            if (end != text.c_str()) {
-                ui_state_.sequence_fps = std::clamp(parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
+            if (const auto parsed = parsePlySequenceFps(text)) {
+                ui_state_.sequence_fps = std::clamp(*parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
                 controller_.setPlySequenceFps(ui_state_.sequence_fps);
             }
         }

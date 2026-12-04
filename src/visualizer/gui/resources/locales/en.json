@@ -120,6 +120,9 @@
   "vr.status_runtime_lost": "Your OpenXR runtime was lost. Restart LichtFeld Studio to reconnect.",
   "vr.status_unavailable": "VR unavailable: {}",
   "vr.enter_blocked": "Could not enter VR. It needs a Gaussian scene in edit mode, with no training, modal tool or export running.",
+  "project.temporal_capture_external": "Temporal capture datasets must remain external.",
+  "scene.remove_temporal_camera_group": "Remove the camera group to remove its temporal observations.",
+  "scene.temporal_operation_unavailable": "This operation is unavailable for temporal splats.",
   "vr.enter_failed": "Could not enter VR. {}",
   "vr.stopped": "VR stopped. {}",
   "preferences.gamepad_controls": "Device and controls",
@@ -170,6 +173,16 @@
   "io.no_finite_seed_points": "The point cloud contains no finite seed points. Using random initialization.",
   "io.dataset_camera_invalid_focal": "Skipped {} dataset camera(s) with zero, negative or non-finite focal lengths (examples: {}).",
   "io.dataset_camera_no_valid_focal": "No dataset cameras have valid focal lengths. Check the camera calibration values and load the dataset again.",
+  "io.temporal_motion_error": "Gaussian {} has the maximum sampled position error {}, above the {} scene-unit limit",
+  "io.motion_tolerance_invalid": "Motion tolerance must be positive and finite",
+  "io.opacity_tolerance_invalid": "Opacity tolerance requires PLY or ASOG output and a value between zero and one",
+  "io.temporal_fps_required": "Enter output FPS for this asset, which has no recorded frame rate.",
+  "io.temporal_fps_recorded": "Use the recorded frame rate {} FPS. Changing it to {} FPS requires resampling.",
+  "io.temporal_fps_endpoints": "{} FPS does not place both endpoints of the {:.6g}-second capture on the output cadence.",
+  "io.asog_linear_fade": "ASOG cannot preserve the linear fade in clip {}.",
+  "io.trigsbin_clip_bounds": "TRiGS cannot preserve clip boundaries between frames or outside the capture.",
+  "io.temporal_fps_invalid": "Output FPS must be positive and finite",
+  "io.asog_opacity_tolerance": "ASOG opacity cutoff changes from {:.6g} to {:.6g}; allow a per-Gaussian alpha error of at least {}",
   "io.mesh_nonfinite_vertices": "Mesh contains non-finite vertex coordinates.",
   "io.colmap_skipped_invalid_pose": "COLMAP import skipped {} image(s) with an invalid pose ({} sampled: {})",
   "ui.vram_window_1m": "1 min",
@@ -573,6 +586,8 @@
     "status.showing_projects.other": "Showing {count} projects"
   },
   "training": {
+    "frame": "Frame",
+    "parameters_rejected": "Training settings were not applied.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -905,7 +920,7 @@
       "max_screen_share": "Sets the screen-size cap for each Gaussian. Lower it to prevent oversized splats, blurry blobs, or false sheet-like surfaces from covering too much of the view; raise it when broad real surfaces need larger splats. 0 or 1 disables the cap.",
       "screen_share_penalty": "Controls how strongly oversized screen-space splats are pushed to shrink. Increase it when large splats take over; lower it if important broad surfaces collapse.",
       "strategy": "The main training strategy that decides how Gaussians are added, refined, or pruned. Use MRNF as the default; use MCMC or IGS+ when comparing training behavior or solving strategy-specific cases.",
-      "iterations": "The planned number of optimization steps. In Auto mode, the schedule uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. Use more for complex scenes or cleaner convergence; use fewer for quick previews.",
+      "iterations": "The planned number of optimization steps. In Auto mode, the schedule uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. Use more for complex scenes or cleaner convergence; use fewer for quick previews. For temporal datasets, Auto uses 100 iterations per distinct active capture time, with a minimum of 6,000.",
       "max_gaussians": "The upper limit on model size. Raise it for more scene detail if VRAM allows; lower it to reduce memory use, training cost, and output size.",
       "sh_degree": "Controls how much view-dependent color each Gaussian can represent. Use 3 for best quality; use lower values for faster training, lower VRAM use, or mostly diffuse scenes.",
       "mask_mode": "Controls how masks affect training loss and opacity. Use when your dataset has object/background masks and you want to isolate the subject, ignore unwanted areas, or enforce alpha behavior.",
@@ -932,7 +947,7 @@
       "bg_modulation": "Chooses how the training background is supplied behind transparent or empty pixels. Color uses the selected fixed background color. Modulation varies a solid RGB background over training steps using sinusoidal colors. Image uses a selected background image. Random generates a different per-pixel RGB noise background each step.",
       "invert_masks": "Reverses mask meaning. Use when your black-and-white masks use the opposite color for the masked region.",
       "use_alpha_as_mask": "Uses image transparency as the training mask. Use when RGBA images already contain the mask and no separate mask files are needed.",
-      "steps_scaler": "Scales step-based training settings together. Auto mode uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations.",
+      "steps_scaler": "Scales step-based training settings together. Auto mode uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. For temporal datasets, Auto uses 100 iterations per distinct active capture time, with a minimum of 6,000.",
       "densify_vram": "How far densification can still grow before VRAM runs out, measured at each refine. The bar compares the current Gaussians with the most that fit. Some VRAM always stays free for training steps and refines."
     },
     "section.masking": "Mask Settings",
@@ -1088,6 +1103,8 @@
     "format.ssog": "SSOG (PlayCanvas streamed)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.asog": "ASOG (.asog)",
+    "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
     "format.usdz_nurec": "USDZ (NuRec)",
@@ -1529,6 +1546,7 @@
     "stop": "Stop Training",
     "reset": "Reset Training",
     "clear": "Clear",
+    "temporal_edit_unavailable": "Edit Mode cannot preserve the motion of this trained model.",
     "switch_edit_mode": "Edit Mode",
     "save_project": "Save Project",
     "project_saved": "Project saved!",
@@ -1791,6 +1809,9 @@
     "load_without_saving": "Load without saving"
   },
   "new_project": {
+    "browse_sequence": "Sequence…",
+    "temporal_dataset": "Temporal dataset",
+    "temporal_summary": "{frames} time samples · {seconds} s",
     "title": "New Project",
     "name": "Project name",
     "source": "Source",
@@ -1825,6 +1846,7 @@
     "cannot_open": "Cannot Open"
   },
   "file_drop": {
+    "open_video": "Open video",
     "drop_video_project_separately": "Drop videos and projects separately. The listed items were not opened.",
     "supported_formats_detail": "Supported formats: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap, or dataset/capture directories",
     "blocked_during_training": "Stop training before loading a new scene.",
@@ -1832,6 +1854,9 @@
     "cancelled_by_project_switch": "The dropped file was not loaded because a project operation was started. Drop it again to load it."
   },
   "export_dialog": {
+    "motion_tolerance": "Motion error limit (scene units)",
+    "output_fps": "Output FPS",
+    "opacity_tolerance": "Opacity error limit (0–1)",
     "folder_name": "Folder name",
     "lod_levels": "LOD levels",
     "lod_ratio": "LOD ratio",
@@ -1849,6 +1874,8 @@
     "import_splat_action": "Import splat...",
     "new_project_action": "New project...",
     "format_description": {
+      "trigsbin": "Continuous-time animated splats",
+      "asog": "Animated splats with quantized motion",
       "ply": "Editing and interchange",
       "sog": "Compressed SuperSplat format",
       "ssog": "Streamed levels of detail",
@@ -2179,6 +2206,7 @@
     "disabled": "Disabled"
   },
   "image_preview": {
+    "resize_thumbnails": "Drag to resize thumbnails, double-click to reset",
     "sam_title": "Mask · SAM2.1",
     "sam_positive": "Foreground +",
     "sam_negative": "Background −",
@@ -2828,6 +2856,16 @@
     "popularity_unavailable": "Popularity data unavailable."
   },
   "sequencer": {
+    "source_sampling_fps": "Preview sampling rate (FPS)",
+    "source_frame_number": "Go to frame (1-based)",
+    "source_first": "First frame",
+    "source_previous": "Previous frame",
+    "source_reverse": "Reverse playback direction",
+    "source_next": "Next frame",
+    "source_last": "Last frame",
+    "source_once": "Repeat mode: once",
+    "source_loop": "Repeat mode: loop",
+    "source_pingpong": "Repeat mode: ping-pong",
     "reveal_effect_magic": "Magic",
     "reveal_effect_spread": "Spread",
     "reveal_effect_unroll": "Unroll",
@@ -2909,6 +2947,16 @@
     "save_camera_path": "Save camera path…",
     "clear_camera_path": "Clear camera timeline…",
     "clear_camera_path_hint": "Clear camera keyframes and animation clips? The loaded PLY sequence is kept.",
+    "import_as_sequence": "Import as Sequence",
+    "import_single_splat": "Import One Splat",
+    "import_separate_splats": "Import Separately",
+    "import_group": "Sequence Group",
+    "import_group_frames": "{} ({} frames)",
+    "import_duplicate_frames": "Duplicate frame numbers",
+    "import_missing_frames": "Missing frame numbers",
+    "add_ply_sequence": "Add PLY sequence…",
+    "ply_sequence_nonportable_frame": "Name the PLY frame without colons or backslashes: {}",
+    "video_hide_added_ply_sequences": "Hide the added PLY sequences before exporting video.",
     "load_ply_sequence": "Load PLY sequence…"
   },
   "file_association": {
@@ -3207,6 +3255,8 @@
     "scroll_panel_tabs_down": "Scroll panel tabs down"
   },
   "runtime": {
+    "import_scene_busy": "Wait for the current scene operation to finish, then retry the import.",
+    "import_project_reset_failed": "Could not reset the project for dataset import.",
     "apriltag_scan": "AprilTag Scan",
     "apriltag_worker_required": "AprilTag scanning must run in a background editor script or through the MCP runtime job",
     "apriltag_scanning": "Scanning AprilTags",
@@ -4134,6 +4184,7 @@
   "external_training.result_best": "Best evaluated: step {step} · {count} Gaussians · SH{degree}",
   "external_training.result_last": "Last saved: step {step} · {count} Gaussians · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "Starting camera tracking",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

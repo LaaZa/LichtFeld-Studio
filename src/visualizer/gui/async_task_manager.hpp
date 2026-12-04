@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include <condition_variable>
 #include <cstdint>
@@ -96,6 +97,7 @@ namespace lfs::vis {
             [[nodiscard]] bool collisionWorkerActive() const;
             void dropSceneReplacement();
             bool deferSceneReplacement(std::move_only_function<void()> replacement);
+            [[nodiscard]] bool deferUntilSceneReplacement(std::move_only_function<void()> action);
             [[nodiscard]] bool sceneReplacementRequired() const { return collision_worker_.valid() || collision_replacement_; }
             [[nodiscard]] bool sceneReplacementPending() const { return bool(collision_replacement_); }
             [[nodiscard]] std::optional<JobSnapshot> collisionJob() const { return jobs_.peek(collision_job_); }
@@ -126,7 +128,7 @@ namespace lfs::vis {
                                int spz_version = 4,
                                bool include_provenance = true,
                                int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10);
+                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10, const lfs::core::TemporalExportOptions& temporal = {});
             [[nodiscard]] bool isExporting() const {
                 return jobs_.anyRunning(JobType::Export);
             }
@@ -211,6 +213,10 @@ namespace lfs::vis {
             void cancelImport(bool wait_for_worker = true);
             [[nodiscard]] bool canCancelGalleryImport() const;
             bool requestGalleryImportCancel();
+            [[nodiscard]] bool canCancelDatasetImport() const;
+            bool requestDatasetImportCancel();
+            bool queueSynchronizedColmapImport(const std::filesystem::path& path,
+                                               lfs::core::param::TrainingParameters params);
 
             [[nodiscard]] bool startSplatLoad(
                 std::vector<std::filesystem::path> paths,
@@ -339,13 +345,14 @@ namespace lfs::vis {
                                   int spz_version,
                                   lfs::core::ProvenanceStamp provenance,
                                   int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                  std::optional<glm::vec3> background_color = std::nullopt);
+                                  std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
             void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
-            void startAsyncImport(const std::filesystem::path& path,
-                                  const lfs::core::param::TrainingParameters& params);
+            bool startAsyncImport(const std::filesystem::path& path,
+                                  const lfs::core::param::TrainingParameters& params,
+                                  bool replace_on_commit = false, bool preserve_view = false);
             struct SplatLoadRequest {
                 std::filesystem::path path;
                 std::string name_hint;
@@ -445,7 +452,7 @@ namespace lfs::vis {
             JobHandle collision_job_;
             std::future<void> collision_worker_;
             std::stop_source collision_stop_;
-            std::move_only_function<void()> collision_replacement_;
+            std::move_only_function<bool()> collision_replacement_;
             std::shared_ptr<const core::CollisionVolume> collision_result_;
             uint64_t collision_epoch_ = 0;
             std::optional<core::Scene::CollisionSourceIdentity> collision_source_;
@@ -488,7 +495,9 @@ namespace lfs::vis {
                 size_t num_points{0};
                 bool success{false};
                 bool is_mesh{false};
+                bool replace_on_commit{false};
                 std::atomic<bool> apply_auto_crop{false};
+                bool preserve_view = false;
                 std::atomic<std::uint64_t> completion_generation{0};
                 std::chrono::steady_clock::time_point completion_time;
                 std::optional<lfs::io::LoadResult> load_result;

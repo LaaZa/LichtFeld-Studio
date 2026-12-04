@@ -427,8 +427,10 @@ def clear_scene() -> None:
 def switch_to_edit_mode() -> None:
     """Switch from training to edit mode"""
 
-def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False, images_folder: str = '') -> None:
-    """Load a file (PLY, checkpoint) or dataset into the scene."""
+def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False, images_folder: str = '', temporal_capture: bool = False, preserve_view: bool = False) -> None:
+    """
+    Load a file (PLY, checkpoint) or dataset into the scene. preserve_view applies to dataset imports.
+    """
 
 def load_files(paths: Sequence[str], stop_training: bool = False, discard_changes: bool = False, replace: bool = False, _user_batch: bool = False) -> None:
     """Import splat and mesh files as one ordered batch."""
@@ -476,9 +478,9 @@ def prepare_gallery_project(source_path: str, destination: str, payload_format: 
     Prepare a saved .licht project on the managed export worker without opening it in the editor. Destination must be a fresh staging directory. Poll ui.get_export_state() for progress, errors and commit_uuid.
     """
 
-def export_scene(format: int, path: str, node_names: Sequence[str], sh_degree: int, rad_flip_y: bool = False, rad_streamable: bool = True, spz_version: int = 4, include_provenance: bool = True, *, lod_levels: int = 4, lod_ratio: float = 0.5, chunk_count_k: int = 512, chunk_extent: float = 16.0, chunk_min_k: int = 8, kmeans_iterations: int = 10) -> None:
+def export_scene(format: int, path: str, node_names: Sequence[str], sh_degree: int, rad_flip_y: bool = False, rad_streamable: bool = True, spz_version: int = 4, include_provenance: bool = True, *, lod_levels: int = 4, lod_ratio: float = 0.5, chunk_count_k: int = 512, chunk_extent: float = 16.0, chunk_min_k: int = 8, kmeans_iterations: int = 10, output_fps: float | None = None, motion_tolerance: float | None = None, opacity_tolerance: float | None = None) -> None:
     """
-    Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB. For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. Ignored for COLMAP and SPZ v3.
+    Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG. For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. Ignored for COLMAP and SPZ v3. output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. motion_tolerance sets the maximum sampled position error in scene units. opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.
     """
 
 def save_config_file(path: str) -> None:
@@ -2432,8 +2434,18 @@ class OptimizationParams:
     def apply_step_scaling(self, new_scaler: float) -> None:
         """Set steps_scaler and scale all step-related parameters by the ratio"""
 
-    def auto_scale_steps(self, image_count: int) -> None:
-        """Auto-scale steps for all strategies based on image count"""
+    @property
+    def temporal_training(self) -> bool:
+        """Whether the current trainer uses a temporal capture"""
+
+    @property
+    def temporal_auto_manual(self) -> bool:
+        """Whether the temporal iteration schedule was set manually"""
+
+    def auto_scale_steps(self, image_count: int, resume_manual: bool = False) -> None:
+        """
+        Auto-scale schedules using active capture times for temporal training or image count for static training
+        """
 
     @property
     def gut(self) -> bool:
@@ -3002,6 +3014,11 @@ def property_callback(property_path: str) -> object:
     Decorator for property change handlers.
     Usage: @lf.property_callback('optimization.means_lr')
            def on_lr_change(old_val, new_val): ...
+    """
+
+def sample_training_preview_pose() -> tuple[Tensor, Tensor, Tensor]:
+    """
+    Sample positions, rotations and opacity logits for the current temporal training hook.
     """
 
 def get_scene() -> scene.Scene | None:

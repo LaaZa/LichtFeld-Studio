@@ -120,6 +120,9 @@
   "vr.status_runtime_lost": "Je OpenXR-runtime is verloren gegaan. Start LichtFeld Studio opnieuw om opnieuw te verbinden.",
   "vr.status_unavailable": "VR niet beschikbaar: {}",
   "vr.enter_blocked": "Kan VR niet openen. Er is een Gaussiaanse scène in bewerkmodus nodig, zonder lopende training, modaal gereedschap of export.",
+  "project.temporal_capture_external": "Tijdgebonden opnamedatasets moeten extern blijven.",
+  "scene.remove_temporal_camera_group": "Verwijder de cameragroep om de bijbehorende waarnemingen in de tijd te verwijderen.",
+  "scene.temporal_operation_unavailable": "Deze bewerking is niet beschikbaar voor temporele splats.",
   "vr.enter_failed": "Kan VR niet openen. {}",
   "vr.stopped": "VR is gestopt. {}",
   "preferences.gamepad_controls": "Apparaat en bediening",
@@ -157,6 +160,16 @@
   "io.no_finite_seed_points": "De puntenwolk bevat geen beginpunten met eindige coördinaten. Er wordt willekeurige initialisatie gebruikt.",
   "io.dataset_camera_invalid_focal": "{} datasetcamera('s) met een nul, negatieve of niet-eindige brandpuntsafstand overgeslagen (voorbeelden: {}).",
   "io.dataset_camera_no_valid_focal": "Geen enkele datasetcamera heeft een geldige brandpuntsafstand. Controleer de camerakalibratie en laad de dataset opnieuw.",
+  "io.temporal_motion_error": "Gaussiaan {} heeft de grootste gemeten positiefout, {}, boven de grens van {} scène-eenheden",
+  "io.motion_tolerance_invalid": "De bewegingstolerantie moet positief en eindig zijn",
+  "io.opacity_tolerance_invalid": "Dekkingstolerantie vereist PLY- of ASOG-uitvoer en een waarde tussen nul en één",
+  "io.temporal_fps_required": "Voer de uitvoerframesnelheid in. Dit bestand heeft geen vastgelegde framesnelheid.",
+  "io.temporal_fps_recorded": "Gebruik de vastgelegde framesnelheid van {} FPS. Voor {} FPS moeten de beelden opnieuw worden bemonsterd.",
+  "io.temporal_fps_endpoints": "Bij {} FPS vallen de uiteinden van de opname van {:.6g} seconden niet beide op uitvoerframes.",
+  "io.asog_linear_fade": "ASOG kan de lineaire overgang in clip {} niet behouden.",
+  "io.trigsbin_clip_bounds": "TRiGS kan clipgrenzen tussen frames of buiten de opname niet behouden.",
+  "io.temporal_fps_invalid": "De uitvoerframesnelheid moet positief en eindig zijn",
+  "io.asog_opacity_tolerance": "De ASOG-dekkingsdrempel verandert van {:.6g} naar {:.6g}. Sta per gaussiaan een alfafout van minstens {} toe",
   "io.mesh_nonfinite_vertices": "De mesh bevat niet-eindige hoekpuntcoördinaten.",
   "io.colmap_skipped_invalid_pose": "Bij de COLMAP-import zijn afbeeldingen met een ongeldige pose overgeslagen (aantal: {}; voorbeelden: {} [{}])",
   "ui.vram_window_1m": "1 min",
@@ -564,6 +577,8 @@
     "status.showing_projects.other": "{count} projecten weergegeven"
   },
   "training": {
+    "frame": "Beeld",
+    "parameters_rejected": "De trainingsinstellingen zijn niet toegepast.",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -896,7 +911,7 @@
       "max_screen_share": "Stelt de schermgrootte-limiet per Gaussian in. Verlaag om te grote splats, wazige blobs of valse plaatvormige oppervlakken te voorkomen; verhoog wanneer brede echte oppervlakken grotere splats nodig hebben. 0 of 1 schakelt de limiet uit.",
       "screen_share_penalty": "Bepaalt hoe sterk te grote screen-space splats worden geduwd om te krimpen. Verhoog wanneer grote splats overnemen; verlaag als belangrijke brede oppervlakken instorten.",
       "strategy": "De hoofdstrategie voor training die bepaalt hoe Gaussians worden toegevoegd, verfijnd of gesnoeid. Gebruik MRNF als standaard; gebruik MCMC of IGS+ om trainingsgedrag te vergelijken of strategiespecifieke gevallen op te lossen.",
-      "iterations": "Het geplande aantal optimalisatiestappen. In Auto-modus gebruikt het schema ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Gebruik meer voor complexe scenes of schonere convergentie; minder voor snelle previews.",
+      "iterations": "Het geplande aantal optimalisatiestappen. In Auto-modus gebruikt het schema ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Gebruik meer voor complexe scenes of schonere convergentie; minder voor snelle previews. Bij temporele datasets gebruikt de automatische modus 100 iteraties per actief opnametijdstip, met een minimum van 6.000.",
       "max_gaussians": "De bovengrens voor modelgrootte. Verhoog voor meer scènedetail als VRAM dat toelaat; verlaag om geheugen, trainingskosten en uitvoergrootte te beperken.",
       "sh_degree": "Bepaalt hoeveel kijkrichting-afhankelijke kleur elke Gaussian kan weergeven. Gebruik 3 voor beste kwaliteit; lagere waarden voor snellere training, minder VRAM of vooral diffuse scenes.",
       "mask_mode": "Bepaalt hoe maskers trainingsloss en opacity beïnvloeden. Gebruik dit met object-/achtergrondmaskers om het onderwerp te isoleren, ongewenste gebieden te negeren of alpha-gedrag af te dwingen.",
@@ -923,7 +938,7 @@
       "bg_modulation": "Kiest de trainingsachtergrond achter transparante of lege pixels. Color gebruikt de geselecteerde vaste kleur. Modulation varieert een solide RGB-achtergrond met sinusvormige kleuren. Image gebruikt een afbeelding. Random genereert elke stap per-pixel RGB-ruis.",
       "invert_masks": "Draait de betekenis van het masker om. Gebruik dit wanneer je zwart-witmaskers de gemaskeerde regio met de tegenovergestelde kleur markeren.",
       "use_alpha_as_mask": "Gebruikt beeldtransparantie als trainingsmasker. Gebruik dit wanneer RGBA-afbeeldingen het masker al bevatten en aparte bestanden niet nodig zijn.",
-      "steps_scaler": "Schaalt step-gebaseerde trainingsinstellingen samen. Auto-modus gebruikt ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties.",
+      "steps_scaler": "Schaalt step-gebaseerde trainingsinstellingen samen. Auto-modus gebruikt ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Bij temporele datasets gebruikt de automatische modus 100 iteraties per actief opnametijdstip, met een minimum van 6.000.",
       "densify_vram": "Hoe ver de verdichting nog kan groeien voordat het VRAM op is, gemeten bij elke verfijning. De balk vergelijkt de huidige Gaussians met het maximum dat past. Er blijft altijd wat VRAM vrij voor trainingsstappen en verfijningen."
     },
     "section.masking": "Maskerinstellingen",
@@ -1079,6 +1094,8 @@
     "format.ssog": "SSOG (PlayCanvas-streaming)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.asog": "ASOG (.asog)",
+    "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
     "format.usdz_nurec": "USDZ (NuRec)",
@@ -1518,6 +1535,7 @@
     "stop": "Training stoppen",
     "reset": "Training resetten",
     "clear": "Wissen",
+    "temporal_edit_unavailable": "De bewerkingsmodus kan de beweging van dit getrainde model niet behouden.",
     "switch_edit_mode": "Bewerkingsmodus",
     "save_project": "Project opslaan",
     "project_saved": "Project opgeslagen!",
@@ -1780,6 +1798,9 @@
     "load_without_saving": "Laden zonder opslaan"
   },
   "new_project": {
+    "browse_sequence": "Sequentie…",
+    "temporal_dataset": "Temporele dataset",
+    "temporal_summary": "{frames} tijdstippen · {seconds} s",
     "title": "Nieuw project",
     "name": "Projectnaam",
     "source": "Bron",
@@ -1814,6 +1835,7 @@
     "cannot_open": "Kan niet openen"
   },
   "file_drop": {
+    "open_video": "Video openen",
     "drop_video_project_separately": "Zet video's en projecten afzonderlijk neer. De vermelde items zijn niet geopend.",
     "supported_formats_detail": "Ondersteunde formaten: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap of dataset-/opnamemappen",
     "blocked_during_training": "Stop de training voordat je een nieuwe scène laadt.",
@@ -1821,6 +1843,9 @@
     "cancelled_by_project_switch": "Het neergezette bestand is niet geladen omdat een projectbewerking is gestart. Zet het opnieuw neer om het te laden."
   },
   "export_dialog": {
+    "motion_tolerance": "Grens voor bewegingsfout (scène-eenheden)",
+    "output_fps": "Uitvoerframesnelheid (FPS)",
+    "opacity_tolerance": "Grens voor dekkingsfout (0–1)",
     "folder_name": "Mapnaam",
     "lod_levels": "LOD-niveaus",
     "lod_ratio": "LOD-verhouding",
@@ -1838,6 +1863,8 @@
     "import_splat_action": "Splat importeren...",
     "new_project_action": "Nieuw project...",
     "format_description": {
+      "trigsbin": "Geanimeerde splats in continue tijd",
+      "asog": "Geanimeerde splats met gekwantiseerde beweging",
       "ply": "Bewerken en uitwisselen",
       "sog": "Gecomprimeerd SuperSplat-formaat",
       "ssog": "Gestreamde detailniveaus",
@@ -2168,6 +2195,7 @@
     "disabled": "Uitgeschakeld"
   },
   "image_preview": {
+    "resize_thumbnails": "Sleep om de miniaturen te vergroten of verkleinen, dubbelklik om te herstellen",
     "sam_title": "Masker · SAM2.1",
     "sam_positive": "Voorgrond +",
     "sam_negative": "Achtergrond −",
@@ -2817,6 +2845,16 @@
     "popularity_unavailable": "Populariteitsgegevens niet beschikbaar."
   },
   "sequencer": {
+    "source_sampling_fps": "Bemonsteringsfrequentie van het voorbeeld (FPS)",
+    "source_frame_number": "Ga naar frame (vanaf 1)",
+    "source_first": "Eerste frame",
+    "source_previous": "Vorig frame",
+    "source_reverse": "Afspeelrichting omkeren",
+    "source_next": "Volgend frame",
+    "source_last": "Laatste frame",
+    "source_once": "Herhalen: eenmaal",
+    "source_loop": "Herhalen: lus",
+    "source_pingpong": "Herhalen: heen en terug",
     "reveal_effect_magic": "Magie",
     "reveal_effect_spread": "Verspreiden",
     "reveal_effect_unroll": "Uitrollen",
@@ -2898,6 +2936,16 @@
     "save_camera_path": "Camerapad opslaan…",
     "clear_camera_path": "Cameratijdlijn wissen…",
     "clear_camera_path_hint": "Camerakeyframes en animatieclips wissen? De geladen PLY-reeks blijft behouden.",
+    "import_as_sequence": "Importeren als reeks",
+    "import_single_splat": "Eén splat importeren",
+    "import_separate_splats": "Afzonderlijk importeren",
+    "import_group": "Reeksgroep",
+    "import_group_frames": "{} ({} frames)",
+    "import_duplicate_frames": "Dubbele framenummers",
+    "import_missing_frames": "Ontbrekende framenummers",
+    "add_ply_sequence": "PLY-reeks toevoegen…",
+    "ply_sequence_nonportable_frame": "Geef het PLY-frame een naam zonder dubbele punten of backslashes: {}",
+    "video_hide_added_ply_sequences": "Verberg de toegevoegde PLY-reeksen voordat je de video exporteert.",
     "load_ply_sequence": "PLY-reeks laden…"
   },
   "file_association": {
@@ -3195,6 +3243,8 @@
     "scroll_panel_tabs_down": "Paneeltabbladen omlaag scrollen"
   },
   "runtime": {
+    "import_scene_busy": "Wacht tot de huidige scènebewerking klaar is en probeer het importeren opnieuw.",
+    "import_project_reset_failed": "Het project kon niet worden teruggezet voor het importeren van de dataset.",
     "apriltag_scan": "AprilTag-scan",
     "apriltag_worker_required": "Voer de AprilTag-scan uit in een editorscript op de achtergrond of via de MCP-taak",
     "apriltag_scanning": "AprilTags zoeken",
@@ -4134,6 +4184,7 @@
   "external_training.result_best": "Beste beoordeling: stap {step} · {count} Gaussianen · SH{degree}",
   "external_training.result_last": "Laatst opgeslagen: stap {step} · {count} Gaussianen · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "Cameratracking wordt gestart",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

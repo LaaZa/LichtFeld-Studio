@@ -120,6 +120,9 @@
   "vr.status_runtime_lost": "与 OpenXR 运行时的连接已丢失。请重启 LichtFeld Studio 以重新连接。",
   "vr.status_unavailable": "VR 不可用：{}",
   "vr.enter_blocked": "无法进入 VR。需要处于编辑模式的高斯场景，且没有正在进行的训练、模态工具或导出。",
+  "project.temporal_capture_external": "时序采集数据集必须保存在项目外部。",
+  "scene.remove_temporal_camera_group": "请删除相机组以移除其时序观测数据。",
+  "scene.temporal_operation_unavailable": "时序泼溅模型不支持此操作。",
   "vr.enter_failed": "无法进入 VR。{}",
   "vr.stopped": "VR 已停止。{}",
   "preferences.gamepad_controls": "设备与控制",
@@ -157,6 +160,16 @@
   "io.no_finite_seed_points": "点云中没有坐标为有限值的初始点。将使用随机初始化。",
   "io.dataset_camera_invalid_focal": "已跳过 {} 个焦距为零、负数或非有限值的数据集相机（示例：{}）。",
   "io.dataset_camera_no_valid_focal": "数据集中没有焦距有效的相机。请检查相机标定值并重新加载数据集。",
+  "io.temporal_motion_error": "高斯 {} 的最大采样位置误差为 {}，超过 {} 个场景单位的上限",
+  "io.motion_tolerance_invalid": "运动误差容限必须为有限正数",
+  "io.opacity_tolerance_invalid": "不透明度容限要求输出 PLY 或 ASOG，且取值在 0 到 1 之间",
+  "io.temporal_fps_required": "此资源没有记录帧率，请输入导出帧率。",
+  "io.temporal_fps_recorded": "请使用已记录的 {} FPS。改为 {} FPS 需要重新采样。",
+  "io.temporal_fps_endpoints": "使用 {} FPS 时，时长为 {:.6g} 秒的采集区间两端无法同时对齐输出帧。",
+  "io.asog_linear_fade": "ASOG 无法保留片段 {} 的线性淡入淡出。",
+  "io.trigsbin_clip_bounds": "TRiGS 无法保留位于帧之间或采集范围之外的片段边界。",
+  "io.temporal_fps_invalid": "输出帧率必须为有限正数",
+  "io.asog_opacity_tolerance": "ASOG 不透明度阈值从 {:.6g} 变为 {:.6g}。请允许每个高斯至少 {} 的 Alpha 误差",
   "io.mesh_nonfinite_vertices": "网格包含非有限顶点坐标。",
   "io.colmap_skipped_invalid_pose": "COLMAP 导入跳过了 {} 张姿态无效的图像（抽样 {} 张：{}）",
   "ui.vram_window_1m": "1 分钟",
@@ -564,6 +577,8 @@
     "status.showing_projects.other": "正在显示 {count} 个项目"
   },
   "training": {
+    "frame": "帧",
+    "parameters_rejected": "未应用训练设置。",
     "tooltip.popspa_target_count": "Exact final Gaussian count.",
     "tooltip.popspa_first_prune_count": "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.",
     "tooltip.popspa_sparsify_steps": "GaussianSpa and shape optimization steps after the first prune.",
@@ -896,7 +911,7 @@
       "max_screen_share": "设置每个 Gaussian 的屏幕尺寸上限。降低可防止过大的 splat、模糊 blob 或覆盖过多视图的假片状表面；当宽广真实表面需要更大 splat 时提高。0 或 1 禁用该上限。",
       "screen_share_penalty": "控制过大的屏幕空间 splat 被压缩的强度。大 splat 占主导时提高；重要的宽表面塌陷时降低。",
       "strategy": "主要训练策略，决定如何添加、细化或裁剪 Gaussians。默认使用 MRNF；在比较训练行为或处理特定策略问题时使用 MCMC 或 IGS+。",
-      "iterations": "计划的优化步数。Auto 模式会按每张有效训练图像约 100 次迭代来安排，最低为 30,000 次迭代。复杂场景或需要更干净收敛时增加；快速预览时减少。",
+      "iterations": "计划的优化步数。Auto 模式会按每张有效训练图像约 100 次迭代来安排，最低为 30,000 次迭代。复杂场景或需要更干净收敛时增加；快速预览时减少。 对于时序数据集，自动模式为每个不同的有效采集时刻分配 100 次迭代，总数至少为 6,000 次。",
       "max_gaussians": "模型大小上限。VRAM 允许时可提高以保留更多场景细节；降低可减少显存、训练成本和输出大小。",
       "sh_degree": "控制每个 Gaussian 能表示多少视角相关颜色。3 提供最高质量；较低值适合更快训练、更低 VRAM，或以漫反射为主的场景。",
       "mask_mode": "控制 mask 如何影响训练 loss 和 opacity。数据集有物体/背景 mask，并且需要隔离主体、忽略不需要区域或强制 alpha 行为时使用。",
@@ -923,7 +938,7 @@
       "bg_modulation": "选择透明或空像素后面使用的训练背景。Color 使用选定固定颜色。Modulation 用正弦颜色改变纯 RGB 背景。Image 使用选定图像。Random 每个 step 生成逐像素 RGB 噪声。",
       "invert_masks": "反转遮罩含义。适用于黑白遮罩用相反颜色标记被遮罩区域的情况。",
       "use_alpha_as_mask": "使用图像透明度作为训练 mask。当 RGBA 图像已包含 mask，不需要单独 mask 文件时使用。",
-      "steps_scaler": "一起缩放基于 step 的训练设置。Auto 模式按每张有效训练图像约 100 次迭代，最低 30,000 次迭代。",
+      "steps_scaler": "一起缩放基于 step 的训练设置。Auto 模式按每张有效训练图像约 100 次迭代，最低 30,000 次迭代。 对于时序数据集，自动模式为每个不同的有效采集时刻分配 100 次迭代，总数至少为 6,000 次。",
       "densify_vram": "在显存耗尽之前密度化还能增长多少，每次细化时测量。进度条把当前高斯数量与能容纳的最大数量进行比较。始终会为训练步骤和细化保留一部分空闲显存。"
     },
     "section.masking": "掩码设置",
@@ -1079,6 +1094,8 @@
     "format.ssog": "SSOG（PlayCanvas 流式传输）",
     "format.sog_supersplat": "SOG（SuperSplat）",
     "format.spz_niantic": "SPZ（Niantic）",
+    "format.asog": "ASOG (.asog)",
+    "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
     "format.usd_openusd": "USD (OpenUSD)",
     "format.usdz_nurec": "USDZ (NuRec)",
@@ -1518,6 +1535,7 @@
     "stop": "停止训练",
     "reset": "重置训练",
     "clear": "清除",
+    "temporal_edit_unavailable": "编辑模式无法保留此训练模型的运动。",
     "switch_edit_mode": "编辑模式",
     "save_project": "保存项目",
     "project_saved": "项目已保存！",
@@ -1780,6 +1798,9 @@
     "load_without_saving": "不保存并加载"
   },
   "new_project": {
+    "browse_sequence": "序列…",
+    "temporal_dataset": "时序数据集",
+    "temporal_summary": "{frames} 个时间点 · {seconds} 秒",
     "title": "新建项目",
     "name": "项目名称",
     "source": "来源",
@@ -1814,6 +1835,7 @@
     "cannot_open": "无法打开"
   },
   "file_drop": {
+    "open_video": "打开视频",
     "drop_video_project_separately": "请分别拖放视频和项目。列出的项目未被打开。",
     "supported_formats_detail": "支持的格式：.licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap，或数据集/采集目录",
     "blocked_during_training": "请先停止训练，再加载新场景。",
@@ -1821,6 +1843,9 @@
     "cancelled_by_project_switch": "由于启动了项目操作，拖放的文件未加载。请再次拖放该文件以加载。"
   },
   "export_dialog": {
+    "motion_tolerance": "运动误差上限（场景单位）",
+    "output_fps": "导出帧率（FPS）",
+    "opacity_tolerance": "不透明度误差上限（0–1）",
     "folder_name": "文件夹名称",
     "lod_levels": "LOD 层级",
     "lod_ratio": "LOD 比率",
@@ -1838,6 +1863,8 @@
     "import_splat_action": "导入模型...",
     "new_project_action": "新建项目...",
     "format_description": {
+      "trigsbin": "连续时间动画飞溅",
+      "asog": "运动经过量化的动画高斯泼溅",
       "ply": "编辑与数据交换",
       "sog": "压缩的 SuperSplat 格式",
       "ssog": "流式传输的细节层级",
@@ -2168,6 +2195,7 @@
     "disabled": "已禁用"
   },
   "image_preview": {
+    "resize_thumbnails": "拖动以调整缩略图大小，双击重置",
     "sam_title": "蒙版 · SAM2.1",
     "sam_positive": "前景 +",
     "sam_negative": "背景 −",
@@ -2817,6 +2845,16 @@
     "popularity_unavailable": "无法获取人气数据。"
   },
   "sequencer": {
+    "source_sampling_fps": "预览采样率（FPS）",
+    "source_frame_number": "跳转到帧（从 1 开始）",
+    "source_first": "第一帧",
+    "source_previous": "上一帧",
+    "source_reverse": "切换播放方向",
+    "source_next": "下一帧",
+    "source_last": "最后一帧",
+    "source_once": "重复模式：单次",
+    "source_loop": "重复模式：循环",
+    "source_pingpong": "重复模式：往返",
     "reveal_effect_magic": "魔法",
     "reveal_effect_spread": "扩散",
     "reveal_effect_unroll": "展开",
@@ -2898,6 +2936,16 @@
     "save_camera_path": "保存相机路径…",
     "clear_camera_path": "清空相机时间轴…",
     "clear_camera_path_hint": "清空相机关键帧和动画片段？已加载的 PLY 序列将保留。",
+    "import_as_sequence": "导入为序列",
+    "import_single_splat": "导入单个高斯模型",
+    "import_separate_splats": "分别导入",
+    "import_group": "序列分组",
+    "import_group_frames": "{}（{} 帧）",
+    "import_duplicate_frames": "帧编号重复",
+    "import_missing_frames": "帧编号缺失",
+    "add_ply_sequence": "添加 PLY 序列…",
+    "ply_sequence_nonportable_frame": "请重命名 PLY 帧，移除冒号和反斜杠：{}",
+    "video_hide_added_ply_sequences": "导出视频前，请隐藏添加的 PLY 序列。",
     "load_ply_sequence": "加载 PLY 序列…"
   },
   "file_association": {
@@ -3195,6 +3243,8 @@
     "scroll_panel_tabs_down": "向下滚动面板标签"
   },
   "runtime": {
+    "import_scene_busy": "请等待当前场景操作完成，然后重新导入。",
+    "import_project_reset_failed": "无法重置项目以导入数据集。",
     "apriltag_scan": "AprilTag 扫描",
     "apriltag_worker_required": "AprilTag 扫描必须在后台编辑器脚本中或通过 MCP 运行时任务执行",
     "apriltag_scanning": "正在扫描 AprilTag",
@@ -4134,6 +4184,7 @@
   "external_training.result_best": "最佳评估：步数 {step} · {count} 个高斯 · SH{degree}",
   "external_training.result_last": "最后保存：步数 {step} · {count} 个高斯 · SH{degree}",
   "slam": {
+    "starting_camera_tracking": "正在启动相机跟踪",
     "panel_title": "Camera Tracking",
     "choose_video": "Choose video…",
     "choose_video_prompt": "Choose a video to begin",

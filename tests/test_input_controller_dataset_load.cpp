@@ -38,6 +38,15 @@ namespace lfs::vis {
                 file.write(reinterpret_cast<const char*>(pixel), sizeof(pixel));
             }
 
+            void expectNoImmediateVideoAction() {
+                core::events::cmd::ShowVideoExtractor::when([](const auto&) {
+                    ADD_FAILURE() << "Unexpected direct video extraction";
+                });
+                core::events::cmd::OpenSlamCapture::when([](const auto&) {
+                    ADD_FAILURE() << "Unexpected direct camera tracking";
+                });
+            }
+
             void TearDown() override {
                 std::filesystem::remove(environment_path_);
                 gui::guiFocusState().reset();
@@ -86,6 +95,17 @@ namespace lfs::vis {
         viewport.camera.t = glm::vec3(-3.0f, 4.0f, 12.0f);
         viewport.camera.pivot = glm::vec3(1.0f, 1.0f, 1.0f);
         viewport.camera.R = glm::mat3(1.0f);
+
+        core::events::state::DatasetLoadCompleted{
+            .path = {},
+            .success = true,
+            .error = std::nullopt,
+            .num_images = 0,
+            .num_points = 2,
+            .preserve_view = true}
+            .emit();
+        EXPECT_EQ(viewport.camera.t, glm::vec3(-3.0f, 4.0f, 12.0f));
+        EXPECT_EQ(viewport.camera.pivot, glm::vec3(1.0f));
 
         core::events::state::DatasetLoadCompleted{
             .path = {},
@@ -230,13 +250,14 @@ namespace lfs::vis {
         EXPECT_EQ(manager.getSettings().environment_map_path, restored.environment_map_path);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, SingleDroppedVideoShowsVideoExtractor) {
+    TEST_F(InputControllerDatasetLoadTest, SingleDroppedVideoRequestsActionChoice) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 
         std::optional<std::filesystem::path> requested_video_path;
-        core::events::cmd::ShowVideoExtractor::when([&](const auto& e) {
-            requested_video_path = e.video_path;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) {
+            requested_video_path = e.path;
         });
 
         const auto drop_path = std::filesystem::temp_directory_path() / "drag_drop_video.mp4";
@@ -247,12 +268,13 @@ namespace lfs::vis {
     }
 
     TEST_F(InputControllerDatasetLoadTest, SingleDroppedVideoExtensionIsCaseInsensitive) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 
         std::optional<std::filesystem::path> requested_video_path;
-        core::events::cmd::ShowVideoExtractor::when([&](const auto& e) {
-            requested_video_path = e.video_path;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) {
+            requested_video_path = e.path;
         });
 
         const auto drop_path = std::filesystem::temp_directory_path() / "drag_drop_video.MP4";
@@ -262,16 +284,17 @@ namespace lfs::vis {
         EXPECT_EQ(*requested_video_path, drop_path);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, VideoMixedWithOtherDropDoesNotShowVideoExtractor) {
+    TEST_F(InputControllerDatasetLoadTest, VideoMixedWithOtherDropDoesNotRequestActionChoice) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
         RenderingManager rendering_manager;
         services().set(&rendering_manager);
 
-        bool video_extractor_requested = false;
+        bool video_import_requested = false;
         std::optional<core::events::state::FileDropFailed> failure;
-        core::events::cmd::ShowVideoExtractor::when([&](const auto&) {
-            video_extractor_requested = true;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto&) {
+            video_import_requested = true;
         });
         core::events::state::FileDropFailed::when([&](const auto& e) { failure = e; });
 
@@ -282,7 +305,7 @@ namespace lfs::vis {
             lfs::core::path_to_utf8(hdr_path),
         });
 
-        EXPECT_FALSE(video_extractor_requested);
+        EXPECT_FALSE(video_import_requested);
         ASSERT_TRUE(failure.has_value());
         EXPECT_EQ(failure->files, std::vector<std::string>{lfs::core::path_to_utf8(video_path)});
         EXPECT_NE(failure->error.find("separately"), std::string::npos);
@@ -317,16 +340,17 @@ namespace lfs::vis {
     }
 
     TEST_F(InputControllerDatasetLoadTest, TwoVideosAreReportedAsSkipped) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
-        std::vector<core::events::cmd::ShowVideoExtractor> extractors;
+        std::vector<core::events::cmd::ChooseVideoDropAction> video_imports;
         std::optional<core::events::state::FileDropFailed> failure;
-        core::events::cmd::ShowVideoExtractor::when([&](const auto& e) { extractors.push_back(e); });
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { video_imports.push_back(e); });
         core::events::state::FileDropFailed::when([&](const auto& e) { failure = e; });
         const auto first = std::filesystem::temp_directory_path() / "drop_first.mp4";
         const auto second = std::filesystem::temp_directory_path() / "drop_second.MOV";
         controller.handleFileDrop({lfs::core::path_to_utf8(first), lfs::core::path_to_utf8(second)});
-        EXPECT_TRUE(extractors.empty());
+        EXPECT_TRUE(video_imports.empty());
         ASSERT_TRUE(failure.has_value());
         EXPECT_EQ(failure->files,
                   (std::vector<std::string>{lfs::core::path_to_utf8(first), lfs::core::path_to_utf8(second)}));
@@ -385,16 +409,17 @@ namespace lfs::vis {
     }
 
     TEST_F(InputControllerDatasetLoadTest, SingleDroppedPlyStillUsesSplatLoader) {
+        expectNoImmediateVideoAction();
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 
         std::optional<core::events::cmd::LoadFile> load_file;
-        bool video_extractor_requested = false;
+        bool video_import_requested = false;
         core::events::cmd::LoadFile::when([&](const auto& e) {
             load_file = e;
         });
-        core::events::cmd::ShowVideoExtractor::when([&](const auto&) {
-            video_extractor_requested = true;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto&) {
+            video_import_requested = true;
         });
 
         const auto drop_path = std::filesystem::temp_directory_path() / "drag_drop_splat.ply";
@@ -404,7 +429,7 @@ namespace lfs::vis {
         EXPECT_EQ(load_file->path, drop_path);
         EXPECT_FALSE(load_file->is_dataset);
         EXPECT_TRUE(load_file->user_batch);
-        EXPECT_FALSE(video_extractor_requested);
+        EXPECT_FALSE(video_import_requested);
     }
 
     TEST_F(InputControllerDatasetLoadTest, UnrecognizedSingleDropStillReportsFailure) {

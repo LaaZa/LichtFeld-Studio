@@ -27,6 +27,7 @@
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/splat_path.hpp"
+#include "io/temporal_export.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
@@ -41,6 +42,7 @@
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller.hpp"
 #include "training/components/ppisp_file.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "training/noise_infill.hpp"
 #include "training/trainer.hpp"
 #include "training/training_manager.hpp"
@@ -188,7 +190,49 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
             return result;
+        }
+
+        [[nodiscard]] std::unique_ptr<lfs::core::SplatData> cloneSplatDataToCuda(
+            const lfs::core::SplatData& src) {
+            auto result = std::make_unique<lfs::core::SplatData>(
+                src.get_max_sh_degree(),
+                src.means_raw().cuda(),
+                src.sh0_raw().cuda(),
+                src.shN_raw().is_valid() ? src.shN_raw().cuda() : lfs::core::Tensor{},
+                src.scaling_raw().cuda(),
+                src.rotation_raw().cuda(),
+                src.opacity_raw().cuda(),
+                src.get_scene_scale(),
+                lfs::core::SplatData::ShNLayout::Swizzled);
+            result->set_active_sh_degree(
+                src.get_active_sh_degree(),
+                src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
+            return result;
+        }
+
+        void publishSceneOperationToast(const std::string& message, const lfs::core::SourceSite site) {
+            try {
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = message,
+                        .detection = site,
+                    }),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+            } catch (...) {
+                LOG_ERROR("Unable to publish scene operation notification: {}", message);
+            }
         }
 
         [[nodiscard]] bool prepareSplatDataForEditMode(lfs::core::SplatData& model) {
@@ -1695,6 +1739,9 @@ namespace lfs::vis {
         if (!node) {
             return {};
         }
+
+        if (scene_.cameraRemovalError(id))
+            return std::unexpected(std::string(LOC("scene.remove_temporal_camera_group")));
 
         if (const auto* locked = firstLockedNode(scene_, id)) {
             return std::unexpected(
@@ -3242,7 +3289,9 @@ namespace lfs::vis {
                 return std::unexpected(apply_result.error());
             }
 
-            if (scene_.hasTrainingData()) {
+            if (scene_.hasTrainingData(dataset_params.temporal_training)) {
+                if (dataset_params.temporal_training)
+                    dataset_params.apply_temporal_defaults();
                 auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
                 trainer->setParams(dataset_params);
 
@@ -3256,7 +3305,8 @@ namespace lfs::vis {
             const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
             const size_t num_points = visiblePointCloudPointCount(scene_);
 
-            finalizeDatasetSceneLoad(path, path, state::SceneLoaded::Type::Dataset, num_gaussians);
+            finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
+                                     path, state::SceneLoaded::Type::Dataset, num_gaussians);
 
             if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
                 ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
@@ -3283,6 +3333,35 @@ namespace lfs::vis {
             // Setup training parameters
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
+
+            const bool explicit_colmap_capture = !dataset_params.temporal_training &&
+                                                 lfs::training::is_synchronized_colmap_capture_manifest(path);
+            dataset_params.temporal_training |= explicit_colmap_capture;
+            if (dataset_params.temporal_training) {
+                auto loaded = lfs::training::loadTemporalDatasetPreview(dataset_params);
+                if (!loaded) {
+                    const auto error = loaded.error().format();
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    return std::unexpected(error);
+                }
+                auto* const gui = services().guiOrNull();
+                auto* const viewer = gui ? gui->getViewer() : nullptr;
+                // The synchronous caller must validate the capture before replacing the project.
+                if (explicit_colmap_capture && viewer && !viewer->resetUntitledSessionForReplaceLoad()) {
+                    std::string error = "Failed to reset the project for dataset replacement.";
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    return std::unexpected(std::move(error));
+                }
+                auto result = applyLoadedDataset(path, dataset_params, std::move(*loaded));
+                state::DatasetLoadCompleted{
+                    .path = path,
+                    .success = result.has_value(),
+                    .error = result ? std::nullopt : std::optional(result.error()),
+                    .num_images = result ? scene_.getAllCameras().size() : 0,
+                    .num_points = 0}
+                    .emit();
+                return result;
+            }
 
             // Validate dataset BEFORE clearing scene
             auto validation_result = lfs::training::validateDatasetPath(dataset_params);
@@ -3467,7 +3546,7 @@ namespace lfs::vis {
     }
 
     void SceneManager::prepareTrainingFromScene() {
-        if (!scene_.hasTrainingData()) {
+        if (!scene_.hasTrainingData(false)) {
             LOG_ERROR("Cannot prepare training: scene has no cameras");
             return;
         }
@@ -3536,7 +3615,9 @@ namespace lfs::vis {
             return 0;
         }
 
-        const auto cameras = scene_.getAllCameras();
+        auto cameras = scene_.getAllCameras();
+        // Synchronized captures carry explicit mask paths in the manifest.
+        std::erase_if(cameras, [](const auto& camera) { return camera && camera->capture_seconds().has_value(); });
         if (cameras.empty()) {
             return 0;
         }
@@ -3716,7 +3797,24 @@ namespace lfs::vis {
         return resetToEmptyState(false, internal_import);
     }
 
+    bool SceneManager::hasTemporalCapture() const {
+        return std::ranges::any_of(*scene_.getAllCamerasCached(), [](const auto& camera) {
+            return camera && camera->capture_seconds().has_value();
+        });
+    }
+
+    bool SceneManager::canDetachTrainingMotion() const {
+        if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
+            return !manager->getTrainer()->isTemporalTraining() || (manager->getTrainer()->isInitialized() && scene_.getTrainingModel());
+        const auto* model = scene_.getTrainingModel();
+        return !model || ((!model->temporal_time_range || model->has_temporal_motion()) && !hasTemporalCapture());
+    }
+
     void SceneManager::switchToEditMode() {
+        if (!canDetachTrainingMotion()) {
+            LOG_WARN("Cannot detach temporal training motion in Edit Mode");
+            return;
+        }
         if (content_type_ != ContentType::Dataset) {
             LOG_WARN("switchToEditMode: not in dataset mode");
             return;
@@ -3765,6 +3863,18 @@ namespace lfs::vis {
         if (!model_node || !model_node->model) {
             LOG_WARN("switchToEditMode: no training model after stopping trainer");
             return;
+        }
+
+        std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion;
+        std::optional<core::TemporalSplatTimeRange> range;
+        if (trainer && trainer->isTemporalTraining()) {
+            range = trainer->temporal_observation_range();
+            auto rows = training::captureTemporalSplatRows(*trainer);
+            if (!range || !rows || rows->size() != model_node->model->size()) {
+                LOG_ERROR("Cannot detach temporal training without its motion and capture range");
+                return;
+            }
+            motion = std::make_shared<const std::vector<core::TemporalSplatRow>>(std::move(*rows));
         }
 
         if (trainer && !prepareSplatDataForEditMode(*model_node->model)) {
@@ -3823,6 +3933,10 @@ namespace lfs::vis {
             if (auto* node = scene_.getMutableNode(extra.name)) {
                 extra.model = std::move(node->model);
             }
+        }
+        if (motion) {
+            splat_data->temporal_rows = std::move(motion);
+            splat_data->temporal_time_range = range;
         }
         // Edit mode has no training left to guide: the noise infill ends here, as in every export.
         try {
@@ -3920,6 +4034,73 @@ namespace lfs::vis {
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
     }
 
+    const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
+        const auto* manager = getTrainerManager();
+        if (!manager || !manager->getTrainer() || !manager->getTrainer()->isTemporalTraining())
+            return nullptr;
+        return scene_.getNode(scene_.getTrainingModelNodeName());
+    }
+
+    std::string SceneManager::temporalSplatExportError(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        const auto unavailable = [] { return std::string(LOC("scene.temporal_operation_unavailable")); };
+        const bool is_gallery_format = format == core::ExportFormat::GALLERY_SCENE ||
+                                       format == core::ExportFormat::GALLERY_SOG ||
+                                       format == core::ExportFormat::GALLERY_SSOG ||
+                                       format == core::ExportFormat::GALLERY_SPZ;
+        if (is_gallery_format)
+            return hasVisibleTemporalSplats() ? unavailable() : std::string{};
+        if (format == core::ExportFormat::COLMAP)
+            return {};
+        const auto* live = temporalTrainingModelNode();
+        size_t count = 0;
+        bool temporal = false;
+        for (const auto& name : node_names) {
+            const auto* node = scene_.getNode(name);
+            if (node && node->type == core::NodeType::SPLAT && node->model) {
+                if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
+                    return unavailable();
+                const auto& timeline = node->model->playback_timeline;
+                if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
+                    (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
+                    return unavailable();
+                ++count;
+                temporal |= node->model->has_temporal_motion();
+                if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && node->model->has_temporal_motion()) {
+                    if (const auto clock = io::temporal_export_clock(*node->model, options.fps); !clock)
+                        return clock.error().message;
+                    if (format == core::ExportFormat::ASOG) {
+                        if (auto reason = io::asog_clip_rejection(*node->model); !reason.empty())
+                            return reason;
+                        if (auto reason = io::asog_opacity_rejection(*node->model, options.opacity_tolerance.value_or(0.0)); !reason.empty())
+                            return reason;
+                    } else if (timeline) {
+                        if (auto reason = io::trigsbin_clip_rejection(*timeline); !reason.empty())
+                            return reason;
+                    }
+                }
+            }
+        }
+        if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)
+            return !temporal || count != 1 ? unavailable() : std::string{};
+        return temporal && (format != core::ExportFormat::PLY || count != 1) ? unavailable() : std::string{};
+    }
+
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        return !temporalSplatExportError(format, node_names, options).empty();
+    }
+
+    bool SceneManager::hasVisibleTemporalSplats() const {
+        if (const auto* live = temporalTrainingModelNode(); live && live->model && scene_.isNodeEffectivelyVisible(live->id))
+            return true;
+        std::lock_guard lock(state_mutex_);
+        const auto generation = scene_.renderGeneration();
+        if (visible_temporal_generation_ != generation) {
+            visible_temporal_model_ = scene_.hasVisibleTemporalSplats();
+            visible_temporal_generation_ = generation;
+        }
+        return visible_temporal_model_;
+    }
+
     bool SceneManager::shouldUseCombinedModelForDataset() const {
         if (const auto* const trainer = services().trainerOrNull()) {
             const auto state = trainer->getState();
@@ -3931,7 +4112,9 @@ namespace lfs::vis {
         size_t splat_node_count = 0;
         for (const auto* node : scene_.getNodes()) {
             if (node && node->type == core::NodeType::SPLAT && node->model && node->model->size() > 0) {
-                if (++splat_node_count > 1) {
+                if (++splat_node_count > 1 ||
+                    (node->model->has_temporal_motion() && !scene_.getTrainingModel() &&
+                     scene_.isNodeEffectivelyVisible(node->id))) {
                     return true;
                 }
             }
@@ -3966,6 +4149,7 @@ namespace lfs::vis {
         const bool use_combined_model =
             content_type_ == ContentType::SplatFiles ||
             (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+        const auto temporal_camera_frame = scene_.temporalCameraFrame();
         const auto* current_model = options.metadata_only
                                         ? nullptr
                                         : (!use_combined_model
@@ -4311,6 +4495,7 @@ namespace lfs::vis {
             cached_render_selection_generation_ == selection_generation &&
             cached_render_gaussian_selection_generation_ == gaussian_selection_generation &&
             cached_render_scene_generation_local_ == local_scene_generation &&
+            cached_render_temporal_camera_frame_ == temporal_camera_frame &&
             cached_render_model_ == current_model &&
             cached_render_content_type_ == content_type_ &&
             cached_render_metadata_only_ == options.metadata_only &&
@@ -4505,6 +4690,7 @@ namespace lfs::vis {
         cached_render_selection_generation_ = selection_generation;
         cached_render_gaussian_selection_generation_ = gaussian_selection_generation;
         cached_render_scene_generation_local_ = local_scene_generation;
+        cached_render_temporal_camera_frame_ = temporal_camera_frame;
         cached_render_model_ = current_model;
         cached_render_content_type_ = content_type_;
         cached_render_metadata_only_ = options.metadata_only;
@@ -5845,6 +6031,10 @@ namespace lfs::vis {
                 LOG_ERROR("Unable to publish the merge allocation failure notification");
             }
             return {};
+        } catch (const std::exception& error) {
+            LOG_WARN("Failed to merge group '{}': {}", group_name, error.what());
+            publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
+            return {};
         }
         if (!merged_model) {
             LOG_WARN("Failed to merge group '{}'", group_name);
@@ -6402,7 +6592,13 @@ namespace lfs::vis {
             clipboard_source = single_chunk;
         } else {
             LOG_TIMER("SceneManager::copySelectedGaussians.merge");
-            merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            try {
+                merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            } catch (const std::exception& error) {
+                LOG_WARN("Failed to copy selected Gaussians: {}", error.what());
+                publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
+                return false;
+            }
             clipboard_source = merged.get();
         }
         if (!clipboard_source || clipboard_source->size() == 0)
@@ -6440,16 +6636,7 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureState(*this, {}, history_options);
 
         const auto& src = *gaussian_clipboard_;
-        auto data = std::make_unique<lfs::core::SplatData>(
-            src.get_max_sh_degree(),
-            src.means_raw().cuda(), src.sh0_raw().cuda(),
-            src.shN_raw().is_valid() ? src.shN_raw().cuda() : lfs::core::Tensor{},
-            src.scaling_raw().cuda(), src.rotation_raw().cuda(), src.opacity_raw().cuda(),
-            src.get_scene_scale(),
-            lfs::core::SplatData::ShNLayout::Swizzled);
-        data->set_active_sh_degree(
-            src.get_active_sh_degree(),
-            src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+        auto data = cloneSplatDataToCuda(src);
 
         const std::string name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
         if (auto allocator = makeExternalSplatAllocator()) {
@@ -6532,6 +6719,15 @@ namespace lfs::vis {
             return false;
         }
 
+        for (const auto* node : nodes) {
+            if (node->model && (node->model->has_temporal_motion() || node->model->temporal_time_range.has_value())) {
+                const std::string message = LOC("scene.temporal_operation_unavailable");
+                LOG_WARN("Mirror blocked for animated splat '{}': {}", node->name, message);
+                publishSceneOperationToast(message, LFS_SOURCE_SITE_CURRENT());
+                return false;
+            }
+        }
+
         // Cache selection mask count to avoid redundant GPU->CPU syncs
         const auto scene_mask = scene_.getSelectionMask();
         const size_t selection_count =
@@ -6610,17 +6806,7 @@ namespace lfs::vis {
                                 } else if (child.collision) {
                                     child_id = scene_.addCollision(child_name, child.collision, parent_id);
                                 } else if (child.type == core::NodeType::SPLAT && child.data) {
-                                    auto paste_data = std::make_unique<lfs::core::SplatData>(
-                                        child.data->get_max_sh_degree(),
-                                        child.data->means_raw().cuda(), child.data->sh0_raw().cuda(),
-                                        child.data->shN_raw().is_valid() ? child.data->shN_raw().cuda() : lfs::core::Tensor{},
-                                        child.data->scaling_raw().cuda(), child.data->rotation_raw().cuda(),
-                                        child.data->opacity_raw().cuda(), child.data->get_scene_scale(),
-                                        lfs::core::SplatData::ShNLayout::Swizzled);
-                                    paste_data->set_active_sh_degree(
-                                        child.data->get_active_sh_degree(),
-                                        child.data->shN_value_quantized() ? child.data->shN_value_bounds().cuda()
-                                                                          : lfs::core::Tensor{});
+                                    auto paste_data = cloneSplatDataToCuda(*child.data);
                                     child_id = scene_.addSplat(child_name, std::move(paste_data), parent_id);
                                 } else if (child.type == core::NodeType::MESH && child.mesh) {
                                     child_id = scene_.addMesh(child_name, cloneMeshData(*child.mesh), parent_id);
@@ -6663,17 +6849,7 @@ namespace lfs::vis {
                 pasted_id = scene_.addMesh(name, cloneMeshData(*entry.mesh));
             } else if (entry.data && entry.data->size() > 0) {
                 name = makeUniqueCounterNodeName(scene_, "Pasted", clipboard_counter_);
-                auto paste_data = std::make_unique<lfs::core::SplatData>(
-                    entry.data->get_max_sh_degree(),
-                    entry.data->means_raw().cuda(), entry.data->sh0_raw().cuda(),
-                    entry.data->shN_raw().is_valid() ? entry.data->shN_raw().cuda() : lfs::core::Tensor{},
-                    entry.data->scaling_raw().cuda(), entry.data->rotation_raw().cuda(), entry.data->opacity_raw().cuda(),
-                    entry.data->get_scene_scale(),
-                    lfs::core::SplatData::ShNLayout::Swizzled);
-                paste_data->set_active_sh_degree(
-                    entry.data->get_active_sh_degree(),
-                    entry.data->shN_value_quantized() ? entry.data->shN_value_bounds().cuda()
-                                                      : lfs::core::Tensor{});
+                auto paste_data = cloneSplatDataToCuda(*entry.data);
 
                 if (auto allocator = makeExternalSplatAllocator()) {
                     if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*paste_data, allocator);

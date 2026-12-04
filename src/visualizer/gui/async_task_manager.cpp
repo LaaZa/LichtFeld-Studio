@@ -35,6 +35,7 @@
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/colmap.hpp"
+#include "io/temporal_export.hpp"
 #include "io/video/video_export_schedule.hpp"
 #include "io/video_frame_extractor.hpp"
 #include "nanoflann.hpp"
@@ -150,6 +151,8 @@ namespace lfs::vis::gui {
         case ExportFormat::SOG: return "SOG";
         case ExportFormat::SSOG: return "SSOG";
         case ExportFormat::SPZ: return "SPZ";
+        case ExportFormat::TRIGSBIN: return "TRiGS";
+        case ExportFormat::ASOG: return "ASOG";
         case ExportFormat::GLB: return "GLB";
         case ExportFormat::HTML_VIEWER: return "HTML";
         case ExportFormat::USD: return "USD";
@@ -1710,7 +1713,7 @@ namespace lfs::vis::gui {
                 }
             }
             if (error.empty() && viewer_->getWindow()) {
-                if (auto* rendering = viewer_->getRenderingManager()) {
+                if (viewer_->getRenderingManager()) {
                     const auto rendered = viewer_->getGuiManager()->pollImportRenderCheck(splat_load_state_.pending_render_node);
                     if (!rendered)
                         return;
@@ -2091,6 +2094,7 @@ namespace lfs::vis::gui {
             params.init_path = std::nullopt;
             params.resume_checkpoint = std::nullopt;
             params.dataset.output_path = output_path;
+            params.temporal_training = cmd.temporal_capture;
             if (!cmd.images_folder.empty())
                 params.dataset.images = cmd.images_folder;
             if (!cmd.init_path.empty())
@@ -2110,7 +2114,7 @@ namespace lfs::vis::gui {
             }
             data_loader->setParameters(params);
             import_state_.apply_auto_crop.store(cmd.apply_auto_crop);
-            startAsyncImport(cmd.path, params);
+            startAsyncImport(cmd.path, params, false, cmd.preserve_view);
         });
 
         state::DatasetLoadStarted::when([this](const auto& e) {
@@ -2279,7 +2283,7 @@ namespace lfs::vis::gui {
                                          bool rad_streamable,
                                          int spz_version,
                                          bool include_provenance,
-                                         int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                                         int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
         if (isExporting()) {
             if (lfs::vis::gui::isGalleryPublicationFormat(format))
                 throw std::runtime_error("Wait for the current export to finish before uploading.");
@@ -2346,6 +2350,10 @@ namespace lfs::vis::gui {
         }
 
         const auto& scene = scene_manager->getScene();
+        if (const auto reason = scene_manager->temporalSplatExportError(format, node_names, temporal); !reason.empty()) {
+            publishExportFailureState(format, path, reason);
+            return;
+        }
         const auto* const trainer_manager = scene_manager->getTrainerManager();
         const auto export_crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt;
         std::vector<ExportSplatSource> splats;
@@ -2391,7 +2399,7 @@ namespace lfs::vis::gui {
                          rad_streamable,
                          spz_version,
                          std::move(provenance), lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations,
-                         background_color);
+                         background_color, temporal);
     }
 
     void AsyncTaskManager::startColmapExport(const std::filesystem::path& path) {
@@ -2513,6 +2521,10 @@ namespace lfs::vis::gui {
         auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr;
         if (!manager) {
             publishExportFailureState(format, path, "No scene is available to upload.");
+            return;
+        }
+        if (manager->isTemporalSplatExportBlocked(format, {})) {
+            publishExportFailureState(format, path, LOC("scene.temporal_operation_unavailable"));
             return;
         }
         GalleryScenePublishRequest publication;
@@ -2691,7 +2703,7 @@ namespace lfs::vis::gui {
                                             int spz_version,
                                             core::ProvenanceStamp provenance,
                                             int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                            std::optional<glm::vec3> background_color) {
+                                            std::optional<glm::vec3> background_color, const lfs::core::TemporalExportOptions& temporal) {
         if (splats.empty()) {
             LOG_ERROR("No splat data to export");
             publishExportFailureState(format, path, LOC(lichtfeld::Strings::Runtime::NO_SPLAT_DATA));
@@ -2734,7 +2746,7 @@ namespace lfs::vis::gui {
              rad_flip_y,
              rad_streamable,
              spz_version,
-             provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, background_color](
+             provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, background_color, temporal](
                 std::stop_token stop_token) mutable {
                 bool cancellation_logged = false;
                 jobs_.work(job);
@@ -2820,8 +2832,41 @@ namespace lfs::vis::gui {
                         error_msg = LOC(lichtfeld::Strings::Runtime::EXPORT_CANCELLED);
                     }
 
+                    if (!cancelled && splat_data && format != ExportFormat::ASOG) {
+                        const auto precision = lfs::io::prepare_temporal_export(*splat_data, format, temporal, [&] {
+                            return stop_token.stop_requested();
+                        });
+                        if (!precision) {
+                            error_msg = precision.error().message;
+                            cancelled = precision.error().code == lfs::io::ErrorCode::CANCELLED;
+                            splat_data.reset();
+                        } else {
+                            if (precision->motion_rows)
+                                splat_data->temporal_rows = precision->motion_rows;
+                            if (precision->omit_timeline)
+                                splat_data->playback_timeline.reset();
+                            if (precision->motion_error)
+                                LOG_INFO("Maximum sampled position error during temporal export: {}", *precision->motion_error);
+                            if (precision->opacity_error)
+                                LOG_INFO("Per-splat alpha approximation bound during temporal export: {}", *precision->opacity_error);
+                        }
+                    }
+
                     if (!cancelled && splat_data) {
                         switch (format) {
+                        case ExportFormat::ASOG:
+                        case ExportFormat::TRIGSBIN: {
+                            const auto result = format == ExportFormat::ASOG
+                                                    ? lfs::io::save_asog(*splat_data, path, temporal.fps, update_progress, temporal,
+                                                                         [&] { return stop_token.stop_requested(); })
+                                                    : lfs::io::save_trigsbin(*splat_data, path, temporal.fps, update_progress);
+                            success = result.has_value();
+                            if (!result) {
+                                error_msg = result.error().message;
+                                cancelled = result.error().code == lfs::io::ErrorCode::CANCELLED;
+                            }
+                            break;
+                        }
                         case ExportFormat::PLY: {
                             const lfs::io::PlySaveOptions options{
                                 .output_path = path,
@@ -2964,6 +3009,9 @@ namespace lfs::vis::gui {
                         case ExportFormat::GALLERY_SSOG:
                         case ExportFormat::GALLERY_SPZ:
                             error_msg = "Gallery preparation requires an owned scene snapshot.";
+                            break;
+                        case ExportFormat::COUNT:
+                            error_msg = "Unsupported export format.";
                             break;
                         }
                     }
@@ -3290,6 +3338,28 @@ namespace lfs::vis::gui {
         return true;
     }
 
+    bool AsyncTaskManager::canCancelDatasetImport() const {
+        const auto active = jobs_.active(JobType::Import);
+        return import_state_.replace_on_commit && import_state_.thread && active &&
+               active->handle == import_state_.job;
+    }
+
+    bool AsyncTaskManager::requestDatasetImportCancel() {
+        if (!canCancelDatasetImport())
+            return false;
+        jobs_.requestCancel(import_state_.job, LOC(lichtfeld::Strings::Runtime::TASK_CANCELLING));
+        import_state_.thread->request_stop();
+        wakeMainThreadForAsyncWork();
+        return true;
+    }
+
+    bool AsyncTaskManager::queueSynchronizedColmapImport(
+        const std::filesystem::path& path, lfs::core::param::TrainingParameters params) {
+        params.dataset.data_path = path;
+        params.temporal_training = true;
+        return startAsyncImport(path, params, true);
+    }
+
     void AsyncTaskManager::cancelImport(const bool wait_for_worker) {
         if (auto* gui = viewer_->getGuiManager())
             gui->endImportRenderCheck();
@@ -3396,18 +3466,19 @@ namespace lfs::vis::gui {
         publishImportOverlayState();
     }
 
-    void AsyncTaskManager::startAsyncImport(const std::filesystem::path& path,
-                                            const lfs::core::param::TrainingParameters& params) {
+    bool AsyncTaskManager::startAsyncImport(const std::filesystem::path& path,
+                                            const lfs::core::param::TrainingParameters& params,
+                                            const bool replace_on_commit, const bool preserve_view) {
         if (isImporting()) {
             LOG_WARN("Import already in progress");
-            return;
+            return false;
         }
 
         cancelImportCompletionDismiss();
         if (!beginJob(
                 import_state_.job, JobType::Import,
                 LOC(lichtfeld::Strings::Runtime::TASK_INITIALIZING))) {
-            return;
+            return false;
         }
         import_state_.load_complete.store(false);
         import_state_.show_completion.store(false);
@@ -3419,9 +3490,13 @@ namespace lfs::vis::gui {
             import_state_.num_points = 0;
             import_state_.success = false;
             import_state_.is_mesh = false;
+            import_state_.replace_on_commit = replace_on_commit;
+            if (replace_on_commit)
+                import_state_.apply_auto_crop.store(false);
             import_state_.load_result.reset();
             import_state_.params = params;
-            import_state_.dataset_type = getDatasetTypeName(path);
+            import_state_.preserve_view = preserve_view;
+            import_state_.dataset_type = replace_on_commit ? "COLMAP" : getDatasetTypeName(path);
         }
         publishImportOverlayState();
 
@@ -3429,7 +3504,7 @@ namespace lfs::vis::gui {
 
         const auto job = import_state_.job;
         import_state_.thread.emplace(
-            [this, job, path](const std::stop_token stop_token) noexcept {
+            [this, job, path, replace_on_commit](const std::stop_token stop_token) noexcept {
                 jobs_.work(job);
                 const auto record_failure = [this, job](const char* detail) noexcept {
                     try {
@@ -3456,14 +3531,17 @@ namespace lfs::vis::gui {
                     }
                 };
 
-                const ScopeExit publish_terminal([this, job, &stop_token]() noexcept {
+                const ScopeExit publish_terminal([this, job, &stop_token, replace_on_commit]() noexcept {
                     if (!stop_token.stop_requested()) {
                         jobs_.report(
                             job, 1.0F, std::nullopt);
-                        import_state_.load_complete.store(true, std::memory_order_release);
+                        if (!replace_on_commit)
+                            import_state_.load_complete.store(true, std::memory_order_release);
                     }
                     jobs_.finishWork(
                         job, stop_token.stop_requested());
+                    if (replace_on_commit)
+                        import_state_.load_complete.store(true, std::memory_order_release);
 
                     try {
                         publishImportOverlayState();
@@ -3527,7 +3605,9 @@ namespace lfs::vis::gui {
                         .cancel_requested = [&stop_token]() { return stop_token.stop_requested(); }};
 
                     auto loader = lfs::io::Loader::create();
-                    auto result = loader->load(path, load_options);
+                    auto result = local_params.temporal_training
+                                      ? lfs::training::loadTemporalDatasetPreview(local_params, stop_token)
+                                      : loader->load(path, load_options);
                     if (result && std::holds_alternative<lfs::io::LoadedScene>(result->data) &&
                         !stop_token.stop_requested()) {
                         lfs::training::preloadInitMesh(local_params);
@@ -3578,6 +3658,7 @@ namespace lfs::vis::gui {
                     record_failure(nullptr);
                 }
             });
+        return true;
     }
 
     void AsyncTaskManager::checkAsyncImportCompletion() {
@@ -3590,7 +3671,16 @@ namespace lfs::vis::gui {
             success = import_state_.success;
         }
 
-        if (success) {
+        const auto job = jobs_.peek(import_state_.job);
+        if (import_state_.replace_on_commit && job && job->cancel_requested) {
+            {
+                const std::lock_guard lock(import_state_.mutex);
+                import_state_.success = false;
+                import_state_.load_result.reset();
+            }
+            jobs_.canceled(import_state_.job);
+            publishImportOverlayState();
+        } else if (success) {
             applyLoadedDataToScene();
         } else {
             auto error =
@@ -3631,8 +3721,10 @@ namespace lfs::vis::gui {
         std::optional<lfs::io::LoadResult> load_result;
         lfs::core::param::TrainingParameters params;
         std::filesystem::path path;
+        bool preserve_view;
         {
             const std::lock_guard lock(import_state_.mutex);
+            preserve_view = import_state_.preserve_view;
             load_result = std::move(import_state_.load_result);
             params = import_state_.params;
             path = import_state_.path;
@@ -3649,7 +3741,24 @@ namespace lfs::vis::gui {
         }
 
         const auto committing_job = import_state_.job;
-        const auto result = scene_manager->applyLoadedDataset(path, params, std::move(*load_result));
+        auto replacement_error = [&]() -> std::optional<std::string> {
+            if (import_state_.replace_on_commit) {
+                if (sceneReplacementRequired())
+                    return LOC("runtime.import_scene_busy");
+                if (const auto* trainer = viewer_->getTrainerManager();
+                    trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
+                    return LOC("file_drop.blocked_during_training");
+                }
+                if (!viewer_->resetUntitledSessionForReplaceLoad(/*cancel_pending_import=*/false))
+                    return LOC("runtime.import_project_reset_failed");
+                if (auto* manager = viewer_->getParameterManager())
+                    manager->setSessionDefaults(params);
+            }
+            return std::nullopt;
+        }();
+        const auto result = replacement_error
+                                ? std::unexpected(std::move(*replacement_error))
+                                : scene_manager->applyLoadedDataset(path, params, std::move(*load_result));
         // Scene callbacks may explicitly replace or cancel the committing job.
         const auto active = jobs_.active(JobType::Import);
         if (!committing_job || import_state_.job != committing_job || !active || active->handle != committing_job)
@@ -3658,6 +3767,10 @@ namespace lfs::vis::gui {
         if (result) {
             if (auto* data_loader = viewer_->getDataLoader())
                 data_loader->setParameters(params);
+            if (params.temporal_training && !import_state_.replace_on_commit) {
+                if (auto* gui = viewer_->getGuiManager())
+                    gui->panelLayout().setShowSequencer(true);
+            }
         }
 
         bool success_val;
@@ -3697,7 +3810,8 @@ namespace lfs::vis::gui {
             .success = success_val,
             .error = success_val ? std::nullopt : std::optional<std::string>(error_val),
             .num_images = num_images_val,
-            .num_points = num_points_val}
+            .num_points = num_points_val,
+            .preserve_view = preserve_view}
             .emit();
     }
 
@@ -3783,6 +3897,17 @@ namespace lfs::vis::gui {
         const auto& timeline = gui_manager->sequencer().timeline();
         const auto reveal_clip = timeline.revealClip();
         const auto* sequence = gui_manager->sequencer().plySequence();
+        const auto& scene = scene_manager->getScene();
+        const auto numbered_clips = gui_manager->sequencerUI().numberedPlyClips();
+        if (std::ranges::any_of(numbered_clips, [&](const auto* clip) {
+                if (clip == sequence)
+                    return false;
+                const auto* node = scene.getNodeByUuid(clip->node_uuid);
+                return node && scene.isNodeEffectivelyVisible(node->id);
+            })) {
+            fail_start(LOC("sequencer.video_hide_added_ply_sequences"));
+            return;
+        }
         const auto sequence_uuid = sequence ? std::optional(sequence->node_uuid) : std::nullopt;
         std::vector<size_t> sequence_frames;
         if (timeline.empty() && !reveal_clip) {
@@ -4330,11 +4455,26 @@ namespace lfs::vis::gui {
         dropSceneReplacement();
         collision_replacement_ = [this, epoch = viewer_->project_lifecycle_->documentEpoch(),
                                   scene_epoch = splat_simplify_scene_epoch_, replacement = std::move(replacement)]() mutable {
-            if (!viewer_->project_lifecycle_->isApplicationClosePending() &&
-                viewer_->project_lifecycle_->documentEpoch() == epoch && splat_simplify_scene_epoch_ == scene_epoch)
-                replacement();
-            else
+            if (viewer_->project_lifecycle_->isApplicationClosePending())
+                return false;
+            if (viewer_->project_lifecycle_->documentEpoch() != epoch || splat_simplify_scene_epoch_ != scene_epoch) {
                 LOG_WARN("Discarding stale collision scene replacement");
+                return false;
+            }
+            replacement();
+            return true;
+        };
+        return true;
+    }
+
+    bool AsyncTaskManager::deferUntilSceneReplacement(std::move_only_function<void()> action) {
+        if (!collision_replacement_)
+            return false;
+        collision_replacement_ = [replacement = std::move(collision_replacement_), action = std::move(action)]() mutable {
+            if (!replacement())
+                return false;
+            action();
+            return true;
         };
         return true;
     }
@@ -4531,6 +4671,9 @@ namespace lfs::vis::gui {
                 if (!node || node->type != core::NodeType::SPLAT || !node->model) {
                     return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
                 }
+
+                if (node->model->temporal_time_range.has_value())
+                    return std::unexpected(LOC("scene.temporal_operation_unavailable"));
 
                 const auto input_count = static_cast<int64_t>(node->model->size());
                 const auto target_count = std::clamp<int64_t>(
