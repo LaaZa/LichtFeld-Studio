@@ -4,10 +4,10 @@
 
 #include "engine/geometry.hpp"
 #include "engine/imu.hpp"
-#include "mcap_reader.hpp"
 #include "rig_camera.hpp"
 #include "sift_matcher.hpp"
 #include "tersus_mvp_s1.hpp"
+#include <io/mcap_reader.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
@@ -25,6 +25,9 @@
 #include <vector>
 
 namespace lfs::slam::lidar {
+
+    using io::LivoxLidarScan;
+    using io::Ros1ImuSample;
 
     // Centralized LiDAR-Inertial-Visual parameters and explicit host memory budgets.
     struct LioParams {
@@ -258,10 +261,16 @@ namespace lfs::slam::lidar {
 
     struct CapturedCameraFrame {
         size_t pair_index = 0;
+        uint64_t source_frame_index = 0;
         size_t lens_index = 0;
         uint64_t timestamp_ns = 0;
         std::filesystem::path staged_jpg_path;
         PreviewImageBuffer preview;
+
+        // Per-frame unified low-resolution validity mask (fisheye + rim + static paint + per-frame paint/SAM2).
+        std::vector<uint8_t> unified_lowres_mask;
+        int unified_mask_w = 0;
+        int unified_mask_h = 0;
 
         // Visual-LiDAR BA feature storage (cleared immediately after BA completes).
         std::vector<Eigen::Vector2d> kp_xy;
@@ -270,6 +279,7 @@ namespace lfs::slam::lidar {
 
     struct CapturedRigPair {
         size_t pair_index = 0;
+        uint64_t source_pair_index = 0;
         uint64_t timestamp_ns = 0;
         Eigen::Matrix3d R_WI_lidar = Eigen::Matrix3d::Identity();
         Eigen::Vector3d p_WI_lidar = Eigen::Vector3d::Zero();

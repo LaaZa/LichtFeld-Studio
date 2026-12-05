@@ -483,11 +483,11 @@ if(BUILD_UNICODE_TEST_ONLY)
         )
     endif()
 
-    # Register with CTest
-    include(GoogleTest)
-    gtest_discover_tests(unicode_path_test
+    # Keep test startup out of the build, just like the other standalone suites.
+    add_test(NAME unicode_path_test COMMAND unicode_path_test --gtest_color=no)
+    set_tests_properties(unicode_path_test PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        PROPERTIES TIMEOUT 30
+        TIMEOUT 120
     )
 
     message(STATUS "Building standalone Unicode path tests (no CUDA runtime linkage)")
@@ -2033,6 +2033,19 @@ if(UNIX AND NOT APPLE AND TARGET LichtFeld-Studio)
         ENVIRONMENT "LFS_EXECUTABLE=$<TARGET_FILE:LichtFeld-Studio>;LFS_TEST_BUILD_DIR=${CMAKE_BINARY_DIR}"
     )
 
+    add_test(NAME lichtfeld.python.temporal_numeric_apply
+        COMMAND ${Python_EXECUTABLE} -m pytest -q
+            ${CMAKE_CURRENT_SOURCE_DIR}/python/test_numeric_transform_history_runtime.py
+            -k test_apply_numeric_transform_to_temporal_splat
+    )
+    set_tests_properties(lichtfeld.python.temporal_numeric_apply PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "gpu;integration"
+        TIMEOUT 300
+        RESOURCE_LOCK lfs_gui_gpu
+        ENVIRONMENT "LFS_EXECUTABLE=$<TARGET_FILE:LichtFeld-Studio>;LFS_TEST_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    )
+
     add_test(NAME lichtfeld.python.capture_mesh
         COMMAND ${Python_EXECUTABLE} -m pytest -q
             ${CMAKE_CURRENT_SOURCE_DIR}/python/test_render_capture_mesh.py
@@ -2497,6 +2510,33 @@ if(TARGET lfs_slam)
     target_compile_features(slam_lidar_tests PRIVATE cxx_std_23)
     add_test(NAME slam_lidar_tests COMMAND $<TARGET_FILE:slam_lidar_tests> --gtest_color=no)
     set_tests_properties(slam_lidar_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
+
+    add_executable(capture_io_tests
+        test_capture_range.cpp
+        test_mcap_random_access.cpp
+        test_capture_io.cpp
+    )
+    target_link_libraries(capture_io_tests PRIVATE lfs_io lfs_core GTest::gtest_main ${_test_zstd_target})
+    target_compile_features(capture_io_tests PRIVATE cxx_std_23)
+    add_test(NAME capture_io_tests COMMAND $<TARGET_FILE:capture_io_tests> --gtest_color=no)
+    set_tests_properties(capture_io_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;capture;fast;cpu" TIMEOUT 120)
+
+    add_executable(capture_mask_slam_tests test_capture_mask_slam.cpp)
+    target_include_directories(capture_mask_slam_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(capture_mask_slam_tests PRIVATE lfs_slam lfs_io lfs_core GTest::gtest_main)
+    target_compile_features(capture_mask_slam_tests PRIVATE cxx_std_23)
+    add_test(NAME capture_mask_slam_tests COMMAND $<TARGET_FILE:capture_mask_slam_tests> --gtest_color=no)
+    set_tests_properties(capture_mask_slam_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;capture;fast;cpu" TIMEOUT 120)
+
+    if(TARGET lfs_visualizer)
+        add_executable(bottom_dock_focus_tests test_bottom_dock_focus.cpp)
+        target_include_directories(bottom_dock_focus_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/visualizer)
+        target_compile_definitions(bottom_dock_focus_tests PRIVATE PROJECT_ROOT_PATH="${PROJECT_SOURCE_DIR}")
+        target_link_libraries(bottom_dock_focus_tests PRIVATE lfs_visualizer lfs_core GTest::gtest_main)
+        target_compile_features(bottom_dock_focus_tests PRIVATE cxx_std_23)
+        add_test(NAME bottom_dock_focus_tests COMMAND $<TARGET_FILE:bottom_dock_focus_tests> --gtest_color=no)
+        set_tests_properties(bottom_dock_focus_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "gui;capture;fast;cpu" TIMEOUT 120)
+    endif()
 
     if(TARGET lfs_visualizer)
         add_executable(slam_scene_publisher_tests test_slam_scene_publisher.cpp)

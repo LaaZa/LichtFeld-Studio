@@ -6,6 +6,7 @@
 #include "engine/slam_engine.hpp"
 #include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
+#include "moge_orientation.hpp"
 #include "physical_observation.hpp"
 #include "rig_observation_provenance.hpp"
 #include "sift_matcher.hpp"
@@ -117,6 +118,7 @@ namespace lfs::slam {
         std::mutex extractor_mutex;
         CaptureMotion motion;
         GravityEstimator gravity;
+        bool gravity_is_stabilized = false;
 
         std::stop_token stop_token;
         std::filesystem::path camera_image_directory;
@@ -359,6 +361,7 @@ namespace lfs::slam {
                 c.snapshot_ns = snap_ns;
                 c.spanning_root_id = k.spanning_root;
                 c.map_version = state.map_version;
+                c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(state.display_rotation);
 
                 std::vector<float> anchors;
                 auto measured = std::make_shared<DepthAnchorObservations>();
@@ -524,8 +527,9 @@ namespace lfs::slam {
                     ++it;
             }
 
-            const auto imu_est = gravity.estimate(state.trajectory);
-            if (imu_est.available) {
+            auto imu_est = gravity.estimate(state.trajectory);
+            imu_est.stabilized_imu = gravity_is_stabilized;
+            if (imu_est.available && (!imu_est.stabilized_imu || state.gravity_alignment.source != GravitySource::VisualNormals)) {
                 state.gravity_alignment = imu_est;
             } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
                 const auto visual = estimateVisualGravityFromPoses(state.trajectory, nullptr, 0, state.display_rotation);
@@ -695,8 +699,10 @@ namespace lfs::slam {
         state.jpeg_ms = 0.0;
         if (frame.gravity_down_optical) {
             p.gravity.down_camera[frame.timestamp] = *frame.gravity_down_optical;
-            p.gravity.source = frame.attitude_is_gimbal ? "DJI gimbal attitude; reference down +Z"
-                                                        : "DJI frame q9; reference down +Z";
+            p.gravity_is_stabilized = frame.attitude_is_stabilized;
+            p.gravity.source = frame.attitude_is_gimbal       ? "DJI gimbal attitude; reference down +Z"
+                               : frame.attitude_is_stabilized ? "DJI stabilized frame q9; reference down +Z"
+                                                              : "DJI frame q9; reference down +Z";
         }
 
         // Initialize camera intrinsics metadata on first frame.
@@ -769,7 +775,8 @@ namespace lfs::slam {
         fdata.source_pts = frame.source_pts;
         fdata.source_image_path = frame.source_image_path;
         fdata.source_mask_path = frame.source_mask_path;
-        fdata.motion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu, frame.attitude_is_gimbal);
+        fdata.motion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu,
+                                      frame.attitude_is_gimbal, frame.attitude_is_stabilized);
         fdata.observations.reserve(keypoints.size());
         fdata.descriptors.reserve(keypoints.size() * kRootSiftDim);
 
@@ -785,8 +792,10 @@ namespace lfs::slam {
             if (mask_ptr && p.calibration.width > 0 && p.calibration.height > 0) {
                 const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(p.calibration.width) - 0.5));
                 const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(p.calibration.height) - 0.5));
-                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7))
+                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7)) {
+                    ++state.masked_keypoints_rejected;
                     continue;
+                }
             }
             const auto b = p.camera.unprojectSensor(0, px);
             if (!b)
@@ -820,12 +829,21 @@ namespace lfs::slam {
             const Calibration& eng_cal = eng_cam.monoCalibration();
             if (eng_cal.model != p.calibration.model ||
                 std::abs(eng_cal.fx - p.calibration.fx) > 1e-6 ||
+                std::abs(eng_cal.fy - p.calibration.fy) > 1e-6 ||
                 std::abs(eng_cal.cx - p.calibration.cx) > 1e-6 ||
                 std::abs(eng_cal.cy - p.calibration.cy) > 1e-6 ||
                 std::abs(eng_cal.k[0] - p.calibration.k[0]) > 1e-6 ||
                 std::abs(eng_cal.k[1] - p.calibration.k[1]) > 1e-6) {
                 p.camera = eng_cam;
                 p.calibration = eng_cal;
+                p.rectification_jacobians.clear();
+                state.fx = eng_cal.fx;
+                state.fy = eng_cal.fy;
+                state.cx = eng_cal.cx;
+                state.cy = eng_cal.cy;
+                state.fisheye = eng_cal.model == Calibration::Model::Fisheye;
+                state.radial_distortion = eng_cal.k;
+                state.tangential_distortion = {eng_cal.p1, eng_cal.p2};
             }
         }
         const auto tracked_done = std::chrono::steady_clock::now();
