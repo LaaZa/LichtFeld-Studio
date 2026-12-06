@@ -6,6 +6,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 def _install_fake_lf(phases: list[str], fail_first_close: bool = False):
     state = {
@@ -141,3 +143,152 @@ def test_open_and_remember_capture_at_long_logical_path(tmp_path, monkeypatch):
 
     preferences.record_recent_capture(str(missing))
     assert preferences.recent_captures() == [str(capture)]
+
+
+def test_video_sam_stages_the_displayed_lens_without_encoded_bytes(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from lfs_plugins.capture_studio import masks, studio
+
+    submit = Mock(return_value=7)
+    ui = types.SimpleNamespace(sam_preview_submit=submit)
+    monkeypatch.setattr(masks, "lf", types.SimpleNamespace(io=lf.io, ui=ui))
+    bridge = masks.SamBridge(str(tmp_path))
+    left = lf.Tensor.full([48, 64, 3], 40, device="cpu", dtype="uint8")
+    rgb = np.empty((48, 64, 3), dtype=np.uint8)
+    rgb[:] = (160, 80, 20)
+    right = lf.Tensor.from_numpy(rgb)
+    source = types.SimpleNamespace(kind="video", read_encoded=Mock(return_value=b""))
+    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller.source = source
+    controller.displayed = (3, left, right)
+    controller.sam = bridge
+    controller.sam_points = {(1, 3): [(0.5, 0.5, True)]}
+    controller.sam_boxes = {}
+    controller.wells_rev = 0
+    controller.touch = Mock()
+    controller.post = lambda callback: callback()
+
+    controller._submit_sam_preview(1, 4)
+    submit.assert_not_called()
+    controller._submit_sam_preview(1, 3)
+
+    source.read_encoded.assert_not_called()
+    submit.assert_called_once()
+    path = Path(submit.call_args.kwargs["path"])
+    assert submit.call_args.kwargs["size_bytes"] == path.stat().st_size > 0
+    assert path.suffix == ".png"
+    # Capture requires at least two images to open a sequence.
+    path.with_name("lens1_frame00004.png").write_bytes(path.read_bytes())
+    staged = lf.capture.open(str(tmp_path)).read_preview(0, 0, 64)
+    assert tuple(staged.shape) == (48, 64, 3)
+    assert [staged[24, 32, channel].item() for channel in range(3)] == [160, 80, 20]
+    assert bridge.key == (1, 3)
+
+
+def test_queued_video_sam_preview_is_discarded_after_source_change():
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture_studio import studio
+
+    callbacks = []
+    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller.source = types.SimpleNamespace(kind="video")
+    controller.displayed = (3, types.SimpleNamespace(shape=(48, 64, 3)), None)
+    controller.sam = Mock()
+    controller.sam_points = {(0, 3): [(0.5, 0.5, True)]}
+    controller.sam_boxes = {}
+    controller.wells_rev = 0
+    controller.touch = Mock()
+    controller.post = callbacks.append
+
+    controller._submit_sam_preview(0, 3)
+    (callback,) = callbacks
+    controller.source = types.SimpleNamespace(kind="video")
+    callback()
+
+    controller.sam.submit.assert_not_called()
+
+
+def test_image_folder_sam_submits_the_original_png(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture_studio import masks, studio
+
+    folder = tmp_path / "capture_images"
+    folder.mkdir()
+    original = folder / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(original), pixels, include_provenance=False)
+    (folder / "frame_001.png").write_bytes(original.read_bytes())
+    source = lf.capture.open(str(folder))
+    assert source.image_frame_path(0, 2) == ""
+    assert source.image_frame_path(1, 0) == ""
+
+    submit = Mock(return_value=7)
+    monkeypatch.setattr(masks, "lf", types.SimpleNamespace(ui=types.SimpleNamespace(sam_preview_submit=submit)))
+    work_dir = tmp_path / "sam"
+    controller = studio.CaptureStudio.__new__(studio.CaptureStudio)
+    controller.source = source
+    controller.displayed = (0, source.read_preview(0, 0, 64), None)
+    controller.sam = masks.SamBridge(str(work_dir))
+    controller.sam_points = {(0, 0): [(0.5, 0.5, True)]}
+    controller.sam_boxes = {}
+    controller.wells_rev = 0
+    controller.touch = Mock()
+    controller.post = lambda callback: callback()
+
+    controller._submit_sam_preview(0, 0)
+
+    submit.assert_called_once()
+    request = submit.call_args.kwargs
+    assert Path(request["path"]).samefile(original)
+    assert request["size_bytes"] == original.stat().st_size
+    assert not list(work_dir.iterdir())
+
+
+def test_capture_opens_image_folder_with_unicode_name(lf, tmp_path):
+    folder = tmp_path / "cattura_\u00e8"
+    folder.mkdir()
+    frame = folder / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(frame), pixels, include_provenance=False)
+    (folder / "frame_001.png").write_bytes(frame.read_bytes())
+
+    source = lf.capture.open(str(folder))
+
+    assert source.kind == "image_folder"
+    assert source.frame_count(0) == 2
+    metadata = source.metadata()
+    assert Path(metadata["lens_calibration_source"]).samefile(folder)
+    assert Path(metadata["lenses"][0]["source"]).samefile(folder)
+    assert tuple(source.read_preview(0, 0, 64).shape) == (48, 64, 3)
+
+
+@pytest.mark.parametrize("sidecar_location", ["inside", "sibling"])
+def test_capture_reports_unicode_rig_sidecar_path(lf, tmp_path, sidecar_location):
+    folder = tmp_path / "cattura_\u00e8"
+    left = folder / "images" / "cam0"
+    right = folder / "images" / "cam1"
+    left.mkdir(parents=True)
+    right.mkdir(parents=True)
+
+    frame = left / "frame_000.png"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    lf.io.save_image(str(frame), pixels, include_provenance=False)
+    encoded = frame.read_bytes()
+    (left / "frame_001.png").write_bytes(encoded)
+    (right / "frame_000.png").write_bytes(encoded)
+    (right / "frame_001.png").write_bytes(encoded)
+
+    sidecar = folder / "rig.json" if sidecar_location == "inside" else folder.with_suffix(".rig.json")
+    sidecar.write_text("{}", encoding="utf-8")
+
+    source = lf.capture.open(str(folder))
+
+    assert source.frame_count(0) == source.frame_count(1) == 2
+    metadata = source.metadata()
+    assert metadata["input_kind"] == "dual_image_sequence"
+    assert Path(metadata["rig_calibration_path"]).samefile(sidecar)

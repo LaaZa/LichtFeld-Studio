@@ -19,6 +19,10 @@ MATCH_ASPECT = 964.0 / 360.0
 LANE_IDS = ("film", "motion", "sharp", "mask", "range", "slam")
 
 
+def _show_well_footer(studio):
+    return studio.timeline_mode in ("range", "mask") and studio.displayed[1] is not None
+
+
 @panel_class("capture_timeline")
 class CaptureTimelinePanel(Panel):
     """Shared bottom-dock timeline morphing across Source, Range, Mask, and SLAM."""
@@ -43,6 +47,7 @@ class CaptureTimelinePanel(Panel):
         self._film_job = None
         self._renderer = None
         self._axis_key = None
+        self._playhead_left = None
         self._inset_key = None
 
     def on_bind_model(self, ctx):
@@ -57,7 +62,7 @@ class CaptureTimelinePanel(Panel):
         b("empty_text", lambda: "Indexing capture frames…" if st().capture_path else "Open a capture in the Capture tab")
         b("lens0_label", lambda: self._lens_label(0))
         b("lens1_label", lambda: self._lens_label(1))
-        b("show_foot", lambda: st().timeline_mode in ("range", "mask") and st().displayed[1] is not None)
+        b("show_foot", lambda: _show_well_footer(st()))
         b("lens0_foot", lambda: self._lens_foot(0))
         b("lens1_foot", lambda: self._lens_foot(1))
         b("legend_left", self._legend_left)
@@ -103,6 +108,9 @@ class CaptureTimelinePanel(Panel):
         self._layout_key = None
         self._lane_keys = {}
         self._well_key = [None, None]
+        media = doc.get_element_by_id("cs-media")
+        if media is not None:
+            media.add_event_listener("animationend", lambda _e: self._request_update())
         hit = doc.get_element_by_id("cs-hit")
         if hit is not None:
             hit.add_event_listener("mousedown", self._on_lane_down)
@@ -119,6 +127,7 @@ class CaptureTimelinePanel(Panel):
                 img.add_event_listener("mousemove", lambda e, lens=lens: self._on_well_hover(lens, e))
                 img.add_event_listener("mouseout", lambda _e: studio_mod.get().set_brush_cursor(None, 0.0, 0.0))
         self._axis_key = None
+        self._playhead_left = None
 
     def on_unmount(self, doc):
         s = studio_mod.get()
@@ -137,6 +146,10 @@ class CaptureTimelinePanel(Panel):
         self._handle = None
         self._doc = None
 
+    def _request_update(self):
+        if self._handle is not None:
+            self._handle.request_update()
+
     def on_update(self, doc):
         s = studio_mod.get()
         if self._playing and s.frame_count > 0:
@@ -147,6 +160,8 @@ class CaptureTimelinePanel(Panel):
             if nxt >= s.range_out:
                 self._playing = False
             s.seek(min(nxt, s.range_out))
+            if self._playing:
+                self._request_update()
         self._cancel_stale_mask_drag(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
@@ -154,9 +169,7 @@ class CaptureTimelinePanel(Panel):
         self._update_inset(doc, s)
         self._update_axis(doc, s)
         self._update_playhead(doc, s)
-        if s.dirty and self._handle is not None:
-            self._handle.dirty_all()
-        return True
+        return False
 
     def _layout(self, doc, s):
         dock = doc.get_element_by_id("cs-dock")
@@ -166,35 +179,47 @@ class CaptureTimelinePanel(Panel):
         W, H = dock.absolute_width, dock.absolute_height
         if W < 50 or H < 50:
             return
-        key = (int(W), int(H), s.timeline_mode, s.lens_count)
+        wells_n = 2 if (s.lens_count > 1 or s.timeline_mode == "match") else 1
+        aspects = tuple(
+            float(frame.shape[1]) / max(1, int(frame.shape[0])) if frame is not None else 1.0
+            for frame in s.displayed[1:1 + wells_n]
+        )
+        scale = max(0.1, float(lf.ui.get_ui_scale() or 1.0))
+        has_footer = _show_well_footer(s)
+        key = (int(W), int(H), s.timeline_mode, wells_n, aspects, scale, has_footer)
         if key == self._layout_key:
             return
         first = self._layout_key is None
         self._layout_key = key
-        well_h = max(40.0, H - 19.0)
-        wells_n = 2 if (s.lens_count > 1 or s.timeline_mode == "match") else 1
-        if s.timeline_mode == "range":
-            width = min(W * 0.56, wells_n * well_h + (6 if wells_n == 2 else 0))
+        well_h = max(40.0, H - 19.0 * scale)
+        chrome_h = (18.0 + (16.0 if has_footer else 0.0)) * scale
+        gap = 6.0 * scale if wells_n == 2 else 0.0
+        if s.timeline_mode != "match":
+            width = min(W * 0.56, wells_n * max(aspects) * max(1.0, well_h - chrome_h) + gap)
             wells_h = well_h
         else:
-            lanes_w = 340
-            width = max(360, W - lanes_w - 10)
-            well_w = (width - (6 if wells_n == 2 else 0)) / wells_n
-            aspect = MATCH_ASPECT if s.timeline_mode == "match" else 2.0
-            wells_h = min(well_h, well_w / aspect)
+            lanes_w = 340 * scale
+            media_min = 360 * scale
+            available = W - 10 * scale
+            # Share a narrow dock in the same proportion as the preferred widths.
+            width = max(available - lanes_w, available * media_min / (media_min + lanes_w))
+            well_w = max(0.0, width - gap) / wells_n
+            wells_h = min(well_h, well_w / MATCH_ASPECT + chrome_h)
+        width_px = f"{width:.0f}px"
         if first:
-            media.set_property("width", f"{width:.0f}px")
+            media.set_property("width", width_px)
+        elif s.timeline_mode == "match":
+            # Replace any in-flight width animation from range or mask mode.
+            media.animate("width", width_px, 0.0, start_value=width_px)
+            media.set_property("width", width_px)
         else:
-            media.animate("width", f"{width:.0f}px", 0.24, "cubic-out")
+            media.animate("width", width_px, 0.24, "cubic-out")
         for lens in range(2):
             well = doc.get_element_by_id(f"cs-well-{lens}")
             if well is not None:
                 well.set_property("height", f"{wells_h:.0f}px")
-            img = doc.get_element_by_id(f"cs-img-{lens}")
-            if img is not None:
-                img_h = max(24.0, wells_h - 20.0) if s.timeline_mode == "mask" else wells_h
-                img.set_property("height", f"{img_h:.0f}px")
         self._lane_keys = {}
+        self._request_update()
 
     def _well_image(self, s, lens: int):
         mode = s.timeline_mode
@@ -208,30 +233,34 @@ class CaptureTimelinePanel(Panel):
         fh, fw = int(frame.shape[0]), int(frame.shape[1])
         aspect = float(fw) / max(1.0, float(fh))
         if mode == "mask":
-            circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
-            occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
-            op = s.sam_mask_for(lens, idx)
-            pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             box = None
             if self._drag and self._drag[0] == "box" and self._drag[1] == lens:
                 box = (self._drag[2], self._drag[3], self._drag[4], self._drag[5])
             elif (lens, idx) in s.sam_boxes:
                 box = s.sam_boxes[(lens, idx)]
+            pal = s.palette()
+            error_rgb = studio_mod._rgb255(pal["error"])
+            warning_rgb = studio_mod._rgb255(pal["warning"])
+            key = ("mask", s.source, idx, lens, s.wells_rev, box, error_rgb, warning_rgb)
+            if key == self._well_key[lens]:
+                return key, None, aspect
+            circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
+            occ = s.occluders[lens] if s.mask_presets.get("rim", False) else None
+            op = s.sam_mask_for(lens, idx)
+            pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx)
             static = s.static_paint[lens]
             cur = None
             if s.brush_cursor is not None and s.brush_cursor[0] == lens and s.mask_tool in ("paint", "erase"):
-                cur = (s.brush_cursor[1], s.brush_cursor[2], s.brush_px, s.mask_tool)
-            pal = s.palette()
-            key = ("mask", idx, lens, s.wells_rev, box)
+                cur = (s.brush_cursor[1], s.brush_cursor[2], s.brush_preview_radius(lens), s.mask_tool)
             comp = mk.compose_mask_well(
                 frame,
                 circ,
                 occ,
                 op,
                 s.mask_alpha,
-                studio_mod._rgb255(pal["error"]),
-                studio_mod._rgb255(pal["warning"]),
+                error_rgb,
+                warning_rgb,
                 s.mask_show,
                 pts,
                 box=box,
@@ -239,8 +268,8 @@ class CaptureTimelinePanel(Panel):
                 static_masked=static if s.mask_show else None,
                 cursor=cur,
             )
-            return key, comp, aspect * 2.0
-        return ("raw", idx, lens), frame, aspect
+            return key, comp, aspect
+        return ("raw", s.source, idx, lens), frame, aspect
 
     def _update_wells(self, doc, s):
         for lens in range(2):
@@ -293,7 +322,7 @@ class CaptureTimelinePanel(Panel):
             return [(i, src.read_preview(0, i, 160)) for i in idxs]
 
         self._film_job = s.pool.submit(_work)
-        self._film_job.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
 
     def _set_tex(self, doc, key_name: str, el_id: str, tensor: lf.Tensor) -> None:
@@ -359,10 +388,13 @@ class CaptureTimelinePanel(Panel):
         if el is None or tex_el is None:
             return
         show = bool(s.suggestion_accepted and s.suggestion is not None and s.timeline_mode == "range" and s.stage == 2)
+        display = "block" if show else "none"
+        if el.get_property("display") != display:
+            el.set_property("display", display)
+            if show:
+                self._request_update()
         if not show:
-            el.set_property("display", "none")
             return
-        el.set_property("display", "block")
         w, h = int(tex_el.absolute_width), int(tex_el.absolute_height)
         if w < 16 or h < 8:
             return
@@ -411,7 +443,10 @@ class CaptureTimelinePanel(Panel):
             else s.playhead
         )
         frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
-        ph.set_property("left", f"{frac * w:.1f}px")
+        left = f"{frac * w:.1f}px"
+        if left != self._playhead_left:
+            ph.set_property("left", left)
+            self._playhead_left = left
 
     # ------------------------------------------------------------------ Mouse interactions
     def _lane_time(self, event) -> tuple[float, float, float]:
@@ -473,7 +508,6 @@ class CaptureTimelinePanel(Panel):
         if s.timeline_mode == "mask":
             if s.displayed[0] != s.frame:
                 return None
-            u = (u * 2.0) if u <= 0.5 else ((u - 0.5) * 2.0)
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
     def _on_well_down(self, lens: int, event):
@@ -532,7 +566,7 @@ class CaptureTimelinePanel(Panel):
             if uv is not None:
                 self._drag = ("box", lens, u0, v0, uv[0], uv[1], self._drag[-1])
                 s.wells_rev += 1
-                lf.ui.request_redraw()
+                self._request_update()
 
     def _on_up(self, _event):
         s = studio_mod.get()
@@ -560,7 +594,7 @@ class CaptureTimelinePanel(Panel):
             s.wells_rev += 1
             if commit:
                 s.mask_box(*drag[1:6])
-            lf.ui.request_redraw()
+            self._request_update()
 
     def _toggle_play(self):
         self._playing = not self._playing
@@ -575,8 +609,6 @@ class CaptureTimelinePanel(Panel):
             if s.lens_count > 1:
                 return f"Lens {lens + 1} · Reference KF | Live Frame (Feature Matching)"
             return "Reference KF | Live Frame (Feature Matching)" if lens == 0 else "Secondary lens"
-        if s.timeline_mode == "mask":
-            return f"Lens {lens + 1} · Frame + mask  |  Training view"
         return f"Lens {lens + 1}"
 
     @staticmethod

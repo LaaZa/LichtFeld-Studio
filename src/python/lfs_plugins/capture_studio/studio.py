@@ -42,6 +42,7 @@ from .handoff import (
 )
 
 STAGES = ("Source", "Range", "Mask", "SLAM", "Train")
+MONO_FRAME_PREVIEW_MAX_DIM = 640
 
 
 class CaptureStudio(SlamHandoffMixin):
@@ -225,10 +226,8 @@ class CaptureStudio(SlamHandoffMixin):
         self.handoff_t = 0.0
         self.settle: dict[str, Any] | None = None
         self.final_bounds = None
-        self.dirty = True
 
     def touch(self, rail: bool = True, timeline: bool = True) -> None:
-        self.dirty = True
         if rail and self.rail_handle is not None:
             self.rail_handle.dirty_all()
         if timeline and self.timeline_handle is not None:
@@ -545,6 +544,7 @@ class CaptureStudio(SlamHandoffMixin):
         if sam.busy:
             self.sam = sam
         self.rail_handle, self.timeline_handle, self.timeline_doc, self.rail_doc = handles
+        self.touch()
 
     # ------------------------------------------------------------------ Stage Navigation
     def open_stage(self, n: int) -> None:
@@ -610,8 +610,10 @@ class CaptureStudio(SlamHandoffMixin):
     @staticmethod
     def _decode_frame_preview(source, index):
         try:
-            left = source.read_preview(0, index, mk.PREVIEW_PX)
-            right = source.read_preview(1, index, mk.PREVIEW_PX) if source.lens_count > 1 else None
+            dual_lens = source.lens_count > 1
+            max_dim = mk.PREVIEW_PX if dual_lens else MONO_FRAME_PREVIEW_MAX_DIM
+            left = source.read_preview(0, index, max_dim)
+            right = source.read_preview(1, index, max_dim) if dual_lens else None
             return left, right
         except Exception:
             return None, None
@@ -798,6 +800,14 @@ class CaptureStudio(SlamHandoffMixin):
             return int(c.shape[0]), int(c.shape[1])
         return (mk.PREVIEW_PX, mk.PREVIEW_PX)
 
+    def brush_preview_radius(self, lens: int) -> float:
+        # Brush size is expressed in pixels at the original preview resolution.
+        extent = max(self._lens_shape(lens))
+        return self._brush_radius_fraction(extent) * extent
+
+    def _brush_radius_fraction(self, extent: int) -> float:
+        return self.brush_px / max(1, min(extent, mk.PREVIEW_PX))
+
     def sam_mask_for(self, lens: int, frame_idx: int) -> lf.Tensor | None:
         if not self.mask_presets.get("operator", True):
             return None
@@ -879,7 +889,7 @@ class CaptureStudio(SlamHandoffMixin):
     def set_brush_px(self, px: float) -> None:
         self.brush_px = float(max(4.0, min(48.0, px)))
         self.wells_rev += 1
-        self.touch(timeline=False)
+        self.touch()
 
     def clear_paint(self) -> None:
         if self.paint_scope == "static":
@@ -912,35 +922,31 @@ class CaptureStudio(SlamHandoffMixin):
     def _stamp(self, lens: int, p0: tuple[float, float], p1: tuple[float, float]) -> None:
         h, w = self._lens_shape(lens)
         clip = self.circles[lens] if self.mask_presets.get("circle", True) else None
+        radius = self._brush_radius_fraction(max(h, w))
         erase = self.mask_tool == "erase"
         if self.paint_scope == "static":
-            buf = self.static_paint[lens]
-            if buf is None or int(buf.shape[0]) != h or int(buf.shape[1]) != w:
-                buf = mk.zero_mask(h, w)
-                self.static_paint[lens] = buf
-            mk.stamp_segment(buf, p0, p1, self.brush_px, not erase, clip)
+            buf = mk.paint_buffer_for_frame(self.static_paint[lens], h, w)
+            self.static_paint[lens] = buf
+            mk.stamp_segment(buf, p0, p1, radius, not erase, clip)
         else:
             key = (lens, self.frame)
             if erase:
                 if key in self.frame_add:
-                    mk.stamp_segment(self.frame_add[key], p0, p1, self.brush_px, False, clip)
-                ebuf = self.frame_erase.get(key)
-                if ebuf is None or int(ebuf.shape[0]) != h or int(ebuf.shape[1]) != w:
-                    ebuf = mk.zero_mask(h, w)
-                    self.frame_erase[key] = ebuf
-                mk.stamp_segment(ebuf, p0, p1, self.brush_px, True, clip)
+                    self.frame_add[key] = mk.paint_buffer_for_frame(self.frame_add[key], h, w)
+                    mk.stamp_segment(self.frame_add[key], p0, p1, radius, False, clip)
+                ebuf = mk.paint_buffer_for_frame(self.frame_erase.get(key), h, w)
+                self.frame_erase[key] = ebuf
+                mk.stamp_segment(ebuf, p0, p1, radius, True, clip)
             else:
-                abuf = self.frame_add.get(key)
-                if abuf is None or int(abuf.shape[0]) != h or int(abuf.shape[1]) != w:
-                    abuf = mk.zero_mask(h, w)
-                    self.frame_add[key] = abuf
-                mk.stamp_segment(abuf, p0, p1, self.brush_px, True, clip)
+                abuf = mk.paint_buffer_for_frame(self.frame_add.get(key), h, w)
+                self.frame_add[key] = abuf
+                mk.stamp_segment(abuf, p0, p1, radius, True, clip)
                 if key in self.frame_erase:
-                    mk.stamp_segment(self.frame_erase[key], p0, p1, self.brush_px, False, clip)
+                    self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
+                    mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
     def brush_start(self, lens: int, u: float, v: float) -> None:
-        h, w = self._lens_shape(lens)
-        p = (u * w, v * h)
+        p = (u, v)
         self._stroke = (lens, p)
         self._stamp(lens, p, p)
         self.brush_cursor = (lens, u, v)
@@ -950,8 +956,7 @@ class CaptureStudio(SlamHandoffMixin):
         if self._stroke is None:
             return
         slens, last = self._stroke
-        h, w = self._lens_shape(slens)
-        p = (u * w, v * h)
+        p = (u, v)
         self._stamp(slens, last, p)
         self._stroke = (slens, p)
         self.brush_cursor = (slens, u, v)
@@ -983,7 +988,8 @@ class CaptureStudio(SlamHandoffMixin):
         self._last_cursor = now
         self.brush_cursor = None if lens is None else (lens, u, v)
         self.wells_rev += 1
-        lf.ui.request_redraw()
+        if self.timeline_handle is not None:
+            self.timeline_handle.request_update()
 
     def toggle_preset(self, name: str) -> None:
         if name not in self.mask_presets:
@@ -1002,7 +1008,7 @@ class CaptureStudio(SlamHandoffMixin):
     def set_mask_alpha(self, value: float) -> None:
         self.mask_alpha = float(max(0.0, min(1.0, value)))
         self.wells_rev += 1
-        self.touch(rail=False)
+        self.touch()
 
     def mask_click(self, lens: int, x: float, y: float, positive: bool = True) -> None:
         if self.source is None or self.slam_phase != "ready":
@@ -1033,14 +1039,25 @@ class CaptureStudio(SlamHandoffMixin):
         key = (lens, frame_idx)
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
-        encoded = bytes(self.source.read_encoded(lens, frame_idx))
+        source = self.source
+        if source.kind == "video":
+            displayed_idx, *frames = self.displayed
+            image = frames[lens]
+            if displayed_idx != frame_idx or image is None:
+                return
+        elif source.kind == "image_folder":
+            image = source.image_frame_path(lens, frame_idx)
+        else:
+            image = bytes(source.read_encoded(lens, frame_idx))
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
 
         def _submit():
+            if self.source is not source:
+                return
             try:
-                self.sam.submit(lens, frame_idx, encoded, pts, box, out_shape)
+                self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
             except Exception as error:
                 self.sam.phase = "error"
                 self.sam.error = str(error)
@@ -1067,12 +1084,12 @@ class CaptureStudio(SlamHandoffMixin):
                 st = job.status()
                 prev_completed = self.mask_range_status.get("completed", -1)
                 prev_done = self.mask_range_status.get("done", False)
+                changed |= st != self.mask_range_status
                 self.mask_range_status = st
                 if st.get("completed", 0) != prev_completed or st.get("done", False) != prev_done:
                     self._update_coverage()
                     self.wells_rev += 1
                     self.lanes_rev += 1
-                    changed = True
                 if st.get("done", False):
                     self._active_range_job_lens = None
                     if st.get("error"):

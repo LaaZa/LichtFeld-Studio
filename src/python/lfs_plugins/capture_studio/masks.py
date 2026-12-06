@@ -8,6 +8,8 @@ import os
 import time
 from typing import Any
 
+from _lfs_path_io import Path
+
 import lichtfeld as lf
 
 PREVIEW_PX = 364
@@ -44,11 +46,25 @@ def valid_to_masked(valid_mask: Any, out_h: int, out_w: int) -> lf.Tensor | None
     return lf.capture.valid_to_masked_u8(valid_mask, int(out_h), int(out_w))
 
 
+def paint_buffer_for_frame(mask: lf.Tensor | None, h: int, w: int) -> lf.Tensor:
+    if mask is not None:
+        mh, mw = mask.shape
+        # Ignore a one-pixel difference from rounding the preview aspect.
+        same_aspect = abs(mw * h - w * mh) <= max(mw, w, mh, h)
+        if h <= mh and w <= mw and same_aspect:
+            return mask
+        resized = lf.capture.combine_paint_masked_u8(h, w, mask)
+        if resized is not None:
+            return resized
+    return zero_mask(h, w)
+
+
 def stamp_segment(mask: lf.Tensor, p0: tuple[float, float], p1: tuple[float, float],
-                  radius_px: float, value: bool, clip_valid: lf.Tensor | None = None) -> None:
+                  radius_fraction: float, value: bool, clip_valid: lf.Tensor | None = None) -> None:
+    h, w = mask.shape
     lf.capture.stamp_brush_segment(
-        mask, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1]),
-        float(radius_px), bool(value), clip_valid,
+        mask, float(p0[0] * w), float(p0[1] * h), float(p1[0] * w), float(p1[1] * h),
+        float(radius_fraction * max(h, w)), bool(value), clip_valid,
     )
 
 
@@ -85,6 +101,7 @@ def compose_mask_well(
         error_rgb=[float(error_rgb[0]), float(error_rgb[1]), float(error_rgb[2])],
         warning_rgb=[float(warning_rgb[0]), float(warning_rgb[1]), float(warning_rgb[2])],
         show_overlay=bool(show_overlay),
+        show_training_view=False,
         points=[(float(x), float(y), bool(p)) for (x, y, p) in points],
         box=[float(box[0]), float(box[1]), float(box[2]), float(box[3])] if box is not None else None,
         cursor=(float(cursor[0]), float(cursor[1]), float(cursor[2]), str(cursor[3])) if cursor is not None else None,
@@ -207,16 +224,26 @@ class SamBridge:
         self,
         lens: int,
         frame_idx: int,
-        encoded_bytes: bytes,
+        image: str | bytes | lf.Tensor,
         points: list[tuple[float, float, bool]],
         box: tuple[float, float, float, float] | None,
         out_shape: tuple[int, int],
     ) -> int:
-        os.makedirs(self.work_dir, exist_ok=True)
-        img_path = os.path.join(self.work_dir, f"lens{lens}_frame{frame_idx:05d}.jpg")
-        with open(img_path, "wb") as fh:
-            fh.write(encoded_bytes)
-        st = os.stat(img_path)
+        if isinstance(image, (str, bytes)) and not image:
+            raise ValueError(lf.ui.tr("image_preview.load_failed"))
+        if isinstance(image, str):
+            img_path = image
+        else:
+            os.makedirs(self.work_dir, exist_ok=True)
+            stem = os.path.join(self.work_dir, f"lens{lens}_frame{frame_idx:05d}")
+            if isinstance(image, bytes):
+                img_path = stem + ".jpg"
+                with open(img_path, "wb") as fh:
+                    fh.write(image)
+            else:
+                img_path = stem + ".png"
+                lf.io.save_image(img_path, image.to("float32") / 255.0, include_provenance=False)
+        st = Path(img_path).stat()
         self._closing = False
         self._close_pending = False
         self.key = (lens, frame_idx)
