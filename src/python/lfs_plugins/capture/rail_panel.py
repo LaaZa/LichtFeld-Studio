@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Capture Studio right-rail panel (lfs.capture_rail)."""
+"""Capture right-rail panel (lfs.capture_rail)."""
 
 from __future__ import annotations
 
+import html as html_lib
 import os
 import re
 from pathlib import PurePath
@@ -13,11 +14,21 @@ import lichtfeld as lf
 
 from ..panels import panel_class
 from ..types import Panel
-from . import studio as studio_mod
+from . import controller as controller_mod
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
 _BA_RE = re.compile(r"(?P<a>[\d.]+)\s*->\s*(?P<b>[\d.]+)\s*px\s*med.*?(?P<n>\d+)\s*tracks", re.S)
+
+
+def _tr(key: str, default: str) -> str:
+    try:
+        val = lf.ui.tr(key)
+        if val and val != key:
+            return val
+    except Exception:
+        pass
+    return default
 
 
 def _preview_src(path: str, thumb: int = 128) -> str:
@@ -41,23 +52,27 @@ def _fmt_ba(text: str) -> str:
 
 @panel_class("capture_rail")
 class CaptureRailPanel(Panel):
-    """Five-stage Capture Studio rail hosted as a right-panel tab."""
+    """Five-stage Capture rail hosted as a right-panel tab."""
 
     def __init__(self):
         self._handle = None
         self._doc = None
         self._shelf_sig = None
+        self._clips_sig = None
         self._thumb_path = ""
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
-        st = studio_mod.get
+        st = controller_mod.get
         b = model.bind_func
 
         b("flow_text", self._flow_text)
         b("has_capture", lambda: bool(st().capture_path))
+        b("has_video_capture", lambda: st().source_kind == "video" and st().slam_phase == "ready")
+        b("has_multi_video", lambda: len(st().clips) > 1)
+        b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
         b("has_recent", lambda: bool(st().recent_shelf()))
         b("ready", lambda: st().status[1] == "done")
         for n in range(1, 6):
@@ -90,15 +105,15 @@ class CaptureRailPanel(Panel):
         b("pill_calib", self._pill_calib)
         b("pill_mount", self._pill_mount)
         b("pill_rtk", self._pill_rtk)
-        b("fact_dur", lambda: studio_mod.fmt_clock(st().duration) if st().frame_count else "…")
+        b("fact_dur", lambda: controller_mod.fmt_clock(st().duration) if st().frame_count else "…")
         b("fact_path", lambda: f"{st().odometry['path_length_m']:.0f} m" if st().odometry else "—")
         b("fact_size", self._fact_size)
         b("facts", self._facts)
         b("source_note", self._source_note)
 
         # Stage 2: Range
-        b("in_text", lambda: studio_mod.fmt_clock(st().range_in))
-        b("out_text", lambda: studio_mod.fmt_clock(st().range_out))
+        b("in_text", lambda: controller_mod.fmt_clock(st().range_in))
+        b("out_text", lambda: controller_mod.fmt_clock(st().range_out))
         b("kept_text", self._kept_text)
         b("suggestion_accepted", lambda: st().suggestion_accepted)
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
@@ -155,12 +170,21 @@ class CaptureRailPanel(Panel):
         b("mask_audit_text", self._mask_audit_text)
         b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
         b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
-        b("visuals_btn", lambda: "Hide overlays" if st().show_visuals else "3D Overlays")
+        b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
+          if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
+        b("color_live_rgb", lambda: st().color_mode == "live_rgb")
+        b("color_rgb", lambda: st().color_mode == "rgb")
+        b("color_lidar", lambda: st().color_mode == "lidar")
+        b("vis_overlays", lambda: bool(st().visual_opts.get("show_overlays", True)))
         b("vis_traj", lambda: bool(st().visual_opts.get("show_trajectory_ribbon", True)))
         b("vis_frustum", lambda: bool(st().visual_opts.get("show_camera_frustum", True)))
         b("vis_loops", lambda: bool(st().visual_opts.get("show_loop_rings", True)))
         b("vis_beam", lambda: bool(st().visual_opts.get("show_scan_beam", True)))
+        b("vis_wavefront", lambda: bool(st().visual_opts.get("scan_wavefront", True)))
+        b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
+        b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
+        b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
         b("vis_cutaway", lambda: st().cutaway_mode == "auto")
 
         # Stage 5: Train handoff (no duplicate training controls!)
@@ -189,6 +213,7 @@ class CaptureRailPanel(Panel):
             "stage5": lambda: st().open_stage(5),
             "pick_folder": lambda: st().pick_folder(),
             "pick_file": lambda: st().pick_file(),
+            "add_videos": lambda: st().add_videos(),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
@@ -198,19 +223,19 @@ class CaptureRailPanel(Panel):
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
-            "dens_all": lambda: st().set_density("all"),
-            "dens_every2": lambda: st().set_density("every2"),
-            "dens_distance": lambda: st().set_density("distance"),
+            "set_dens_all": lambda: st().set_density("all"),
+            "set_dens_every2": lambda: st().set_density("every2"),
+            "set_dens_distance": lambda: st().set_density("distance"),
             "export_frames": lambda: st().export_frames(),
             "preset_circle": lambda: st().toggle_preset("circle"),
             "preset_rim": lambda: st().toggle_preset("rim"),
             "preset_operator": lambda: st().toggle_preset("operator"),
-            "tool_sam": lambda: st().set_mask_tool("sam"),
-            "tool_box": lambda: st().set_mask_tool("box"),
-            "tool_paint": lambda: st().set_mask_tool("paint"),
-            "tool_erase": lambda: st().set_mask_tool("erase"),
-            "scope_static": lambda: st().set_paint_scope("static"),
-            "scope_frame": lambda: st().set_paint_scope("frame"),
+            "set_tool_sam": lambda: st().set_mask_tool("sam"),
+            "set_tool_box": lambda: st().set_mask_tool("box"),
+            "set_tool_paint": lambda: st().set_mask_tool("paint"),
+            "set_tool_erase": lambda: st().set_mask_tool("erase"),
+            "set_scope_static": lambda: st().set_paint_scope("static"),
+            "set_scope_frame": lambda: st().set_paint_scope("frame"),
             "clear_paint": lambda: st().clear_paint(),
             "clear_sam": lambda: st().clear_sam(),
             "apply_mask_range": lambda: st().apply_mask_range(),
@@ -221,11 +246,19 @@ class CaptureRailPanel(Panel):
             "stop_slam": lambda: st().stop_slam(),
             "show_timeline": lambda: st().toggle_timeline(),
             "toggle_visuals": self._toggle_visuals_drawer,
-            "vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
-            "vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
-            "vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
-            "vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
-            "vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "set_color_live_rgb": lambda: st().set_color_mode("live_rgb"),
+            "set_color_rgb": lambda: st().set_color_mode("rgb"),
+            "set_color_lidar": lambda: st().set_color_mode("lidar"),
+            "toggle_vis_overlays": lambda: st().toggle_visual_option("show_overlays"),
+            "toggle_vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
+            "toggle_vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
+            "toggle_vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
+            "toggle_vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
+            "toggle_vis_wavefront": lambda: st().toggle_visual_option("scan_wavefront"),
+            "toggle_vis_landmarks": lambda: st().toggle_visual_option("show_active_landmarks"),
+            "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
+            "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
+            "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
             "train": lambda: st().train(),
             "open_training_tab": lambda: st().open_training_tab(),
         }
@@ -238,15 +271,16 @@ class CaptureRailPanel(Panel):
     def on_mount(self, doc):
         self._doc = doc
         self._shelf_sig = None
+        self._clips_sig = None
         self._thumb_path = ""
-        s = studio_mod.get()
+        s = controller_mod.get()
         s.ensure_hooks()
         s.rail_handle = self._handle
         s.rail_doc = doc
-        doc.add_event_listener("keydown", lambda ev: studio_mod.get().on_rml_key(ev))
+        doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
 
     def on_unmount(self, doc):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.rail_handle is self._handle:
             s.rail_handle = None
         if s.rail_doc is doc:
@@ -256,13 +290,22 @@ class CaptureRailPanel(Panel):
         self._doc = None
 
     def on_update(self, doc):
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.capture_path:
+            self._clips_sig = None
             rows = s.recent_shelf()
             sig = tuple(r["path"] for r in rows)
             if sig != self._shelf_sig:
                 self._build_shelf(doc, rows)
                 self._shelf_sig = sig
+        else:
+            self._shelf_sig = None
+            clips = list(getattr(s, "clips", ()) or ())
+            can_edit = s.slam_phase == "ready" and len(clips) > 1
+            csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips), can_edit)
+            if csig != self._clips_sig:
+                self._build_clips(doc, clips, can_edit)
+                self._clips_sig = csig
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
             el = doc.get_element_by_id("cs-device-thumb")
@@ -275,6 +318,42 @@ class CaptureRailPanel(Panel):
                     el.remove_property("decorator")
         return False
 
+    def _build_clips(self, doc, clips, can_edit: bool):
+        el = doc.get_element_by_id("cs-clips")
+        if el is None:
+            return
+        if len(clips) <= 1:
+            el.set_inner_rml("")
+            return
+        html = []
+        for i, c in enumerate(clips):
+            name = html_lib.escape(str(c.get("display_name") or PurePath(str(c.get("path", ""))).name))
+            w = int(c.get("width", 0) or 0)
+            h = int(c.get("height", 0) or 0)
+            dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
+            meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
+            rm_btn = f'<button class="btn btn--secondary cs-clip-rm" id="cs-clip-rm-{i}">×</button>' if can_edit else ""
+            html.append(
+                f'<div class="cs-clip-row" id="cs-clip-{i}">'
+                f'<span class="cs-clip-idx">{i + 1}</span>'
+                f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
+                f'<span class="cs-clip-meta">{meta}</span></div>'
+                f'{rm_btn}</div>'
+            )
+        el.set_inner_rml("".join(html))
+        for i, c in enumerate(clips):
+            row = doc.get_element_by_id(f"cs-clip-{i}")
+            if row is not None:
+                start_t = float(c.get("start_time", 0.0) or 0.0)
+                row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
+            if can_edit:
+                rm = doc.get_element_by_id(f"cs-clip-rm-{i}")
+                if rm is not None:
+                    def _on_rm(ev, idx=i):
+                        ev.stop_propagation()
+                        controller_mod.get().remove_video(idx)
+                    rm.add_event_listener("click", _on_rm)
+
     def _build_shelf(self, doc, rows):
         el = doc.get_element_by_id("cs-shelf")
         if el is None:
@@ -283,46 +362,53 @@ class CaptureRailPanel(Panel):
         for i, r in enumerate(rows):
             src = _preview_src(r["thumb"], 128)
             thumb_style = f' style="decorator: image({src} cover center);"' if src else ""
+            name_esc = html_lib.escape(str(r["name"]))
+            meta_esc = html_lib.escape(str(r["meta"]))
             html.append(
                 f'<div class="cs-shelf-row" id="cs-shelf-{i}">'
                 f'<div class="cs-shelf-thumb"{thumb_style}></div>'
-                f'<div class="cs-shelf-text"><span class="cs-shelf-name">{r["name"]}</span>'
-                f'<span class="cs-shelf-meta">{r["meta"]}</span></div></div>'
+                f'<div class="cs-shelf-text"><span class="cs-shelf-name">{name_esc}</span>'
+                f'<span class="cs-shelf-meta">{meta_esc}</span></div></div>'
             )
         el.set_inner_rml("".join(html))
         for i, r in enumerate(rows):
             row = doc.get_element_by_id(f"cs-shelf-{i}")
             if row is not None:
-                row.add_event_listener("click", lambda _e, p=r["path"]: studio_mod.get().open(p))
+                row.add_event_listener("click", lambda _e, p=r["path"]: controller_mod.get().open(p))
 
     @staticmethod
     def _toggle_visuals_drawer():
-        s = studio_mod.get()
+        s = controller_mod.get()
         s.show_visuals = not s.show_visuals
         s.touch(timeline=False)
 
     # ------------------------------------------------------------------ Text helpers
     @staticmethod
     def _flow_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.capture_path:
             return "No capture"
-        return f"{s.stage}/5 · {studio_mod.STAGES[s.stage - 1]}"
+        return f"{s.stage}/5 · {controller_mod.STAGES[s.stage - 1]}"
 
     @staticmethod
     def _dev_name() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.capture_path:
             return ""
+        if len(s.clips) > 1 and not os.path.isdir(s.capture_path):
+            return lf.ui.tr("capture.videos_count").format(count=len(s.clips))
         return PurePath(s.capture_path).name or s.capture_path
 
     @staticmethod
     def _dev_product() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             model = str((s.metadata or {}).get("device_model") or "MVP-S1")
             return f"Tersus {model} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
+            if len(s.clips) > 1:
+                kind = "Dual-fisheye rig" if s.lens_count > 1 else "Multi-video SLAM"
+                return f"{kind} · {len(s.clips)} videos"
             return "Dual-fisheye video" if s.lens_count > 1 else "Video recording"
         if s.source_kind == "image_folder":
             return f"Image folder · {s.frame_count:,} frames"
@@ -330,7 +416,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _dev_serial() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         m = s.metadata or {}
         sn = str(m.get("serial_number") or "")
         fw = str(m.get("firmware") or "")
@@ -342,7 +428,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _pill_cam() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.lenses:
             return "…"
         l0 = s.lenses[0]
@@ -351,7 +437,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _pill_calib() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         cal = str((s.metadata or {}).get("calibration_time") or "")
         if cal:
             return f"Factory · {cal[:10]}"
@@ -359,12 +445,12 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _pill_mount() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         return "Calibrated" if (s.metadata or {}).get("imu_calibrated") else "Nominal"
 
     @staticmethod
     def _pill_rtk() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         rtk = str((s.metadata or {}).get("rtk_fixed_ratio") or "")
         if not rtk or rtk.startswith("0.00"):
             return "No fix"
@@ -372,22 +458,32 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _fact_size() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         n = int((s.metadata or {}).get("folder_bytes") or 0)
+        if n <= 0 and s.video_paths:
+            total = 0
+            for vp in s.video_paths:
+                try:
+                    total += os.path.getsize(vp)
+                except OSError:
+                    pass
+            n = total
         if n <= 0 and s.capture_path and os.path.isfile(s.capture_path):
             try:
                 n = os.path.getsize(s.capture_path)
             except OSError:
                 n = 0
-        return studio_mod.fmt_bytes(n) if n > 0 else "—"
+        return controller_mod.fmt_bytes(n) if n > 0 else "—"
 
     @staticmethod
     def _facts() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         parts = []
-        dt = studio_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
+        dt = controller_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
         if dt:
             parts.append(dt)
+        if len(s.clips) > 1:
+            parts.append(f"{len(s.clips)} videos")
         if s.frame_count > 0:
             unit = "pairs" if s.lens_count > 1 else "frames"
             parts.append(f"{s.frame_count:,} {unit}")
@@ -395,7 +491,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _source_note() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.loading:
             return "Indexing frames and device preview…"
         if s.preview_cloud:
@@ -404,17 +500,19 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _sum1() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if not s.capture_path:
             return ""
         name = PurePath(s.capture_path).name
+        if len(s.clips) > 1:
+            return f"{name} · {len(s.clips)} videos" if os.path.isdir(s.capture_path) else f"{len(s.clips)} videos"
         if s.odometry:
             return f"{name} · {s.odometry['path_length_m']:.0f} m"
         return name
 
     @staticmethod
     def _sum2() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.frame_count <= 0:
             return ""
         kept = s.kept_count()
@@ -424,37 +522,37 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _kept_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.frame_count <= 0:
             return "—"
         return f"{s.kept_count()} / {s.frame_count}"
 
     @staticmethod
     def _suggestion_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
-        return f"Excluded {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+        return f"Excluded {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
 
     @staticmethod
     def _suggestion_hint() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
-        return f"At rest {studio_mod.fmt_clock(a, False)}–{studio_mod.fmt_clock(b, False)}"
+        return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
 
     @staticmethod
     def _range_truth() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             return "LiDAR tracks the full walk · range applies to camera tracking, colorization, and 3DGS export"
         return "Range and density apply to masking, SLAM tracking, and frame export"
 
     @staticmethod
     def _cov(lens: int) -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if lens >= len(s.coverage):
             return ""
         c = s.coverage[lens]
@@ -469,7 +567,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _sam_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s._active_range_job_lens is not None:
             st = s.mask_range_status
             comp = int(st.get("completed", 0))
@@ -491,19 +589,26 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _engine_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             return "Tersus LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
+        if len(s.clips) > 1:
+            return f"Multi-video Visual SLAM ({len(s.clips)} videos) · cross-clip relocalization · global BA"
         return "Visual SLAM · unified mask filtering · bundle adjustment"
 
     @staticmethod
     def _step_value(i: int) -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         snap = s.snap
         if not snap:
             return ""
         if i == 0:
-            return f"{int(snap.get('keyframes', 0) or 0)} KF"
+            kf = int(snap.get("keyframes", 0) or 0)
+            vc = max(int(snap.get("video_count", 0) or 0), len(s.video_paths))
+            if vc > 1:
+                vi = int(snap.get("active_video_index", 0) or 0)
+                return f"Vid {min(vi + 1, vc)}/{vc} · {kf} KF"
+            return f"{kf} KF"
         if i == 1:
             loops = int(snap.get("loop_closures", 0) or 0)
             return f"{loops} loop{'s' if loops != 1 else ''}" if loops else "—"
@@ -517,7 +622,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _track_progress() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         snap = s.snap
         if not snap:
             return "0"
@@ -529,21 +634,21 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _slam_msg() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.slam_phase == "done":
             return _fmt_ba(str(s.snap.get("final_ba_status") or "Finished"))
         return str(s.snap.get("message") or "Starting SLAM…")
 
     @staticmethod
     def _mask_audit_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
         inside = int(s.snap.get("masked_keypoints_in_mask", 0) or 0)
         return f"Masks: {rej:,} rejected · {inside} inside"
 
     @staticmethod
     def _sum4() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.slam_phase == "done":
             label, val = s.fit_chip()
             return f"{label} {val}"
@@ -553,7 +658,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _sum5() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.handoff_phase == "handed_off":
             return "Training tab active"
         if s.handoff_phase in ("exporting", "loading", "settling"):
@@ -562,7 +667,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _result_line() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         snap = s.snap
         pts = int(snap.get("map_points", 0) or 0)
         cloud = f"{pts / 1e6:.2f} M points" if pts >= 1e6 else f"{pts:,} points"
@@ -572,7 +677,7 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _result_line2() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         label, val = s.fit_chip()
         rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
         if rej > 0:
@@ -581,24 +686,24 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _result_masks() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         return f"Unified masks: {s.mask_summary()}"
 
     @staticmethod
     def _result_range() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         kept = s.kept_count() if s.frame_count else 0
         unit = "pairs" if s.lens_count > 1 else "frames"
         return f"Training range: {kept} / {s.frame_count} {unit}"
 
     @staticmethod
     def _handoff_progress() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         return {"exporting": "0.35", "loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
 
     @staticmethod
     def _handoff_text() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.handoff_phase == "exporting":
             return "Writing COLMAP dataset & unified masks…"
         if s.handoff_phase == "loading":
@@ -613,14 +718,14 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _train_label() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return "Preparing scene…"
         return "Train 3DGS"
 
     @staticmethod
     def _export_note() -> str:
-        s = studio_mod.get()
+        s = controller_mod.get()
         if s.dataset_dir:
             return f"Dataset: {s.dataset_dir}"
         return ""

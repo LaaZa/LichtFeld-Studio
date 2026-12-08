@@ -28,18 +28,25 @@ def _tr(key, fallback):
 _instance = None
 _panel_ref = None
 _pending_video = ""
+_pending_videos = []
 _pending_auto_start = False
 _pending_output_path = ""
 _SCENE_PUBLISH_INTERVAL_S = 0.25
 _UI_POLL_INTERVAL_S = 0.033
 
 
-def open_video(path: str, auto_start: bool = False, output_path: str = ""):
-    """Open the tracking panel with a local capture selected."""
-    global _pending_video, _pending_auto_start, _pending_output_path
-    video = str(path)
+def open_video(path, auto_start: bool = False, output_path: str = ""):
+    """Open the tracking panel with a local capture or list of videos selected."""
+    global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
+    if isinstance(path, (list, tuple)):
+        videos = [str(p) for p in path if str(p).strip()]
+        video = videos[0] if videos else ""
+    else:
+        video = str(path)
+        videos = []
     out_dir = str(output_path) if output_path else ""
     _pending_video = video
+    _pending_videos = list(videos)
     _pending_auto_start = bool(auto_start)
     _pending_output_path = out_dir
     lf.ui.set_panel_enabled("lfs.slam", True)
@@ -48,9 +55,11 @@ def open_video(path: str, auto_start: bool = False, output_path: str = ""):
         activate("lfs.slam")
     if _instance is not None and not _instance._state.get("running", False):
         _pending_video = ""
+        _pending_videos = []
         _pending_auto_start = False
         _pending_output_path = ""
         _instance._video = video
+        _instance._videos = list(videos)
         _instance._calibration = ""
         _instance._error = ""
         _instance._auto_start_pending = bool(auto_start)
@@ -249,6 +258,11 @@ def _world_point(point, transform):
     return data[0], -data[1], -data[2]
 
 
+def auto_slam_voxel_size(scene_scale_unit: float) -> float:
+    unit = max(0.08, float(scene_scale_unit))
+    return max(0.0004, min(0.0045, 0.0022 * unit))
+
+
 @panel_class("slam")
 class SlamPanel(Panel):
     def __init__(self):
@@ -260,7 +274,7 @@ class SlamPanel(Panel):
         self._initialize_capture()
 
     def _initialize_capture(self):
-        global _pending_video, _pending_auto_start, _pending_output_path
+        global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
         self._texture = None
@@ -270,9 +284,11 @@ class SlamPanel(Panel):
         self._playback_sources = ["", ""]
         self._preview_mode = False
         self._video = _pending_video
+        self._videos = list(_pending_videos)
         self._auto_start_pending = _pending_auto_start
         self._cli_output_path = _pending_output_path
         _pending_video = ""
+        _pending_videos = []
         _pending_auto_start = False
         _pending_output_path = ""
         self._calibration = ""
@@ -323,6 +339,7 @@ class SlamPanel(Panel):
         self._viewport_last_time = None
         self._commanded_camera = None
         self._applied_voxel_unit = None
+        self._last_auto_voxel_size = None
         self._orbit_started = monotonic()
         self._bounds_executor = None
         self._bounds_future = None
@@ -782,9 +799,14 @@ class SlamPanel(Panel):
         if settings is None:
             return False
         if scene_scale_unit is not None and hasattr(settings, "voxel_size"):
-            unit = max(0.25, float(scene_scale_unit))
+            unit = max(0.08, float(scene_scale_unit))
             if self._applied_voxel_unit is None or abs(unit - self._applied_voxel_unit) > 0.15 * self._applied_voxel_unit:
-                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit))
+                cur_voxel = float(getattr(settings, "voxel_size", 0.0))
+                last_auto = getattr(self, "_last_auto_voxel_size", None)
+                if last_auto is None or abs(cur_voxel - last_auto) <= 1e-5:
+                    auto_voxel = auto_slam_voxel_size(unit)
+                    settings.voxel_size = auto_voxel
+                    self._last_auto_voxel_size = auto_voxel
                 self._applied_voxel_unit = unit
         if self._render_settings_mode == mode:
             return False
@@ -800,7 +822,8 @@ class SlamPanel(Panel):
         if hasattr(settings, "grid_opacity"):
             settings.grid_opacity = 0.20
         if hasattr(settings, "voxel_size") and self._applied_voxel_unit is None:
-            settings.voxel_size = 0.0048
+            settings.voxel_size = 0.0015
+            self._last_auto_voxel_size = 0.0015
         if mode != "free":
             if hasattr(settings, "orthographic"):
                 settings.orthographic = False
@@ -957,6 +980,7 @@ class SlamPanel(Panel):
             self._last_terminal_publish_revision = -1
             self._render_settings_mode = None
             self._applied_voxel_unit = None
+            self._last_auto_voxel_size = None
             self._viewport_eye = None
             self._viewport_target = None
             self._chase_smooth_center = None
@@ -988,6 +1012,7 @@ class SlamPanel(Panel):
                 maximum_frames=self._maximum_frames,
                 save_camera_images=self._save_camera_images,
                 feature_extract_width=int(self._feature_extract_width),
+                videos=list(self._videos),
                 sift_octaves=int(self._sift_octaves),
                 sift_filter_max_extrema=int(self._sift_filter_max_extrema),
                 sift_pipeline_overlap=self._sift_pipeline_overlap,
@@ -1322,22 +1347,33 @@ class SlamPanel(Panel):
         self._dirty()
 
     def _choose_video(self):
-        picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
-        path = picker()
-        if path:
+        multi = getattr(lf.ui, "open_slam_capture_files_dialog", None)
+        if callable(multi):
+            picked = [str(p) for p in (multi() or []) if str(p).strip()]
+            if not picked:
+                return
+            self._video = picked[0]
+            self._videos = picked if len(picked) > 1 else []
+        else:
+            picker = getattr(lf.ui, "open_slam_capture_file_dialog", lf.ui.open_video_file_dialog)
+            path = picker()
+            if not path:
+                return
             self._video = path
-            self._calibration = ""
-            self._error = ""
-            self._auto_start_pending = False
-            self._cli_output_path = ""
-            self._request_metadata()
-            self._start_preview(autoplay=False)
-            self._dirty()
+            self._videos = []
+        self._calibration = ""
+        self._error = ""
+        self._auto_start_pending = False
+        self._cli_output_path = ""
+        self._request_metadata()
+        self._start_preview(autoplay=False)
+        self._dirty()
 
     def _choose_folder(self):
         path = lf.ui.open_folder_dialog()
         if path:
             self._video = path
+            self._videos = []
             self._calibration = ""
             self._error = ""
             self._auto_start_pending = False
@@ -1365,23 +1401,28 @@ class SlamPanel(Panel):
             self._vendor = value
             self._request_metadata()
 
+    def _metadata_key(self):
+        target = tuple(self._videos) if len(self._videos) > 1 else self._video
+        return (target, self._vendor) if self._video else None
+
     def _request_metadata(self):
         self._metadata = None
         self._metadata_error = ""
-        self._metadata_pending = (self._video, self._vendor) if self._video else None
+        self._metadata_pending = self._metadata_key()
         self._dirty()
 
     def _poll_metadata(self):
         changed = False
         auto_start_ready = False
+        current_key = self._metadata_key()
         if self._metadata_future is not None and self._metadata_future.done():
             try:
                 report = self._metadata_future.result()
-                if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
+                if self._metadata_future_key == current_key and self._metadata_pending is None:
                     self._metadata = report
                     auto_start_ready = self._auto_start_pending
             except Exception as error:
-                if self._metadata_future_key == (self._video, self._vendor) and self._metadata_pending is None:
+                if self._metadata_future_key == current_key and self._metadata_pending is None:
                     self._metadata_error = str(error)
                     self._auto_start_pending = False
             self._metadata_future = None
@@ -1391,7 +1432,9 @@ class SlamPanel(Panel):
                 self._metadata_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-metadata")
             self._metadata_future_key = self._metadata_pending
             self._metadata_pending = None
-            self._metadata_future = self._metadata_executor.submit(lf.slam.inspect_recording, *self._metadata_future_key)
+            target, vendor = self._metadata_future_key
+            arg = list(target) if isinstance(target, tuple) else target
+            self._metadata_future = self._metadata_executor.submit(lf.slam.inspect_recording, arg, vendor)
             self._metadata_future.add_done_callback(lambda _: lf.ui.request_redraw())
             changed = True
         if auto_start_ready and self._auto_start_pending and not self._state.get("running", False):

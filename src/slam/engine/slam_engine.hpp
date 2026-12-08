@@ -103,6 +103,12 @@ namespace lfs::slam::engine {
         // Track a prepared frame (with observations + quantized RootSIFT + spatial grids).
         TrackingMetrics processFrame(FrameData& frame);
 
+        // Transition to a new independent video clip inside the same unified map.
+        // Drains pending mapping/loop work from the previous clip, resets frame-to-frame
+        // continuity without clearing the map, and optionally registers a monocular
+        // calibration for the new clip (returning its camera index in CameraModel).
+        uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr);
+
         // Drain async local mapping & loop closing threads, enrich spatial covisibility,
         // optionally refine rig calibration on the full map, and run bounded Global BA.
         BaStats finish(const std::function<void()>& on_progress = {},
@@ -211,6 +217,11 @@ namespace lfs::slam::engine {
         bool has_velocity_ = false;
         uint64_t velocity_epoch_ = 0;
         uint32_t last_kf_id_ = 0;
+        uint32_t last_kf_clip_id_ = 0;
+        uint32_t current_clip_id_ = 0;
+        bool clip_started_empty_map_ = true;
+        bool clip_reloc_active_ = false;
+        bool probation_from_clip_reloc_ = false;
         double last_kf_time_ = -1.0;
         size_t frames_since_kf_ = 0;
         uint32_t last_tracked_ref_kf_ = 0;
@@ -234,6 +245,7 @@ namespace lfs::slam::engine {
             std::vector<uint32_t> cand_group;
             int streak = 1;
             double log_scale = 0.0;
+            Sim3 world_warp; // T_cand_wc * S_cur_from_cand^{-1} * T_cur_cw
         };
         mutable std::mutex receipt_mutex_;
         std::vector<LoopReceipt> loop_receipts_;
@@ -297,6 +309,7 @@ namespace lfs::slam::engine {
         CachedGpsAnchor live_gps_anchor_;
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
+        int early_mono_calib_passes_ = 0;
     };
 
 } // namespace lfs::slam::engine

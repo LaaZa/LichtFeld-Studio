@@ -74,10 +74,16 @@ namespace lfs::slam::engine {
 
     struct FrameData {
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
+        double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        int display_rotation = 0;
+        int source_image_width = 0, source_image_height = 0;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors; // observations.size() * 128 quantized RootSIFT
         std::array<SpatialGrid, 2> grids;
@@ -113,10 +119,16 @@ namespace lfs::slam::engine {
     struct Keyframe {
         uint32_t id = 0;
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
+        double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        int display_rotation = 0;
+        int source_image_width = 0, source_image_height = 0;
         SE3 pose_cw;
         std::vector<Observation> observations;
         std::vector<uint8_t> descriptors;
@@ -149,6 +161,7 @@ namespace lfs::slam::engine {
         std::array<float, 3> color{0.65f, 0.65f, 0.65f};
         double min_dist = 0.0;
         double max_dist = 1e6;
+        float max_parallax_deg = 0.0f;
         uint32_t visible_count = 1;
         uint32_t found_count = 1;
         uint32_t created_kf_id = 0;
@@ -158,6 +171,8 @@ namespace lfs::slam::engine {
 
     struct TrackedPoseRecord {
         uint64_t frame_id = 0;
+        uint32_t clip_id = 0;
+        uint8_t mono_camera_index = 0;
         double timestamp = 0.0;
         uint32_t ref_kf_id = 0;
         SE3 rel_pose_from_ref; // T_cw = rel_pose_from_ref * T_ref_cw
@@ -184,11 +199,16 @@ namespace lfs::slam::engine {
         std::unordered_map<uint32_t, uint8_t> landmark_erasures;
         PlaceDatabase place_db;
 
-        // Incremental publication dirty sets (for fast rigMap incremental snapshots).
+        // Incremental publication dirty sets (for fast incremental snapshots).
         std::unordered_set<uint32_t> dirty_landmarks;
         std::unordered_set<uint32_t> removed_landmarks;
         std::unordered_set<uint32_t> dirty_keyframes;
         std::unordered_set<uint32_t> removed_keyframes;
+        std::unordered_set<uint32_t> dirty_pose_keyframes;
+        std::unordered_set<uint32_t> dirty_covisibility_keyframes;
+        std::unordered_set<uint64_t> removed_keyframe_pairs;
+        std::unordered_set<size_t> dirty_trajectory_indices;
+        std::unordered_map<uint32_t, std::vector<size_t>> trajectory_by_ref_kf;
         bool publication_reset = false;
 
         void clear();
@@ -211,7 +231,11 @@ namespace lfs::slam::engine {
                               LinkOrigin origin, float sigma_a, float sigma_b);
 
         void recordTrackedPose(uint64_t frame_id, double timestamp, uint32_t ref_kf_id,
-                               const SE3& pose_cw, bool starts_segment);
+                               const SE3& pose_cw, bool starts_segment, uint32_t clip_id = 0,
+                               uint8_t mono_camera_index = 0);
+        void markKeyframePoseDirty(uint32_t kf_id);
+        void rebindLastTrajectoryKeyframe(uint64_t frame_id, uint32_t new_kf_id);
+        void truncateTrajectory(size_t new_size);
         [[nodiscard]] SE3 resolvePose(const TrackedPoseRecord& rec) const;
 
         void bumpGeometryVersion() { ++geometry_version; }

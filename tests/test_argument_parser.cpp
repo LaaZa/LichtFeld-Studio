@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "app/slam_cli_progress.hpp"
 #include "core/argument_parser.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/parameter_manager.hpp"
@@ -2005,7 +2006,8 @@ TEST(ArgumentParserTest, TrainingRejectsLegacyDepthLossAlias) {
 
     auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_FALSE(parsed.has_value());
-    EXPECT_NE(parsed.error().find("depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'"), std::string::npos);
+    EXPECT_NE(parsed.error().find("depth_loss_mode must be 'ssi', 'ssi-disparity', 'ssi-depth', or 'metric'"),
+              std::string::npos);
 }
 
 TEST(ArgumentParserTest, TrainingParsesExplicitNormalLossOptions) {
@@ -3732,4 +3734,219 @@ TEST(ArgumentParserTest, SlamCapturesUseDataPathAndStartFlagWithoutStealingDatas
     ASSERT_TRUE(blender_parsed) << blender_parsed.error();
     EXPECT_FALSE((*blender_parsed)->slam_capture_path.has_value());
     EXPECT_EQ((*blender_parsed)->dataset.data_path, std::filesystem::absolute(blender_dir));
+}
+
+TEST(ArgumentParserTest, MultiVideoFoldersWorkWithDataPathHeadlessAndGui) {
+    namespace fs = std::filesystem;
+
+    // 1. Flat 5-video directory (GUI without -o AND headless with -o).
+    const auto flat_dir = fs::path(make_test_path("slam_multi_flat_dir"));
+    fs::remove_all(flat_dir);
+    fs::create_directories(flat_dir);
+    for (int i = 0; i < 5; ++i)
+        std::ofstream(flat_dir / ("clip_" + std::to_string(i) + ".mp4")).put('\0');
+    const auto flat_str = flat_dir.string();
+    const auto flat_out = make_test_path("slam_multi_flat_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", flat_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    }
+    {
+        const char* argv[]{"LichtFeld-Studio", "--headless", "-d", flat_str.c_str(), "-o", flat_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(flat_dir));
+        EXPECT_EQ((*parsed)->dataset.output_path, fs::path(flat_out));
+    }
+
+    // 2. Wrapper folder (cave/videos/video_0..4/*.MP4) resolves to the wrapper folder.
+    const auto cave_dir = fs::path(make_test_path("slam_multi_cave_dir"));
+    fs::remove_all(cave_dir);
+    for (int i = 0; i < 5; ++i) {
+        const auto sub = cave_dir / "videos" / ("video_" + std::to_string(i));
+        fs::create_directories(sub);
+        std::ofstream(sub / ("DJI_" + std::to_string(i) + ".MP4")).put('\0');
+    }
+    const auto cave_str = cave_dir.string();
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", cave_str.c_str(), "--start"};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(cave_dir));
+        EXPECT_TRUE((*parsed)->optimization.auto_train);
+    }
+
+    // 3. COLMAP dataset containing video files is NOT hijacked as a multi-video SLAM capture.
+    const auto colmap_vid = fs::path(make_test_path("slam_multi_not_colmap"));
+    fs::remove_all(colmap_vid);
+    fs::create_directories(colmap_vid / "sparse" / "0");
+    std::ofstream(colmap_vid / "sparse" / "0" / "cameras.bin").put('\0');
+    std::ofstream(colmap_vid / "a.mp4").put('\0');
+    std::ofstream(colmap_vid / "b.mp4").put('\0');
+    const auto colmap_vid_str = colmap_vid.string();
+    const auto colmap_vid_out = make_test_path("slam_multi_not_colmap_out");
+    {
+        const char* argv[]{"LichtFeld-Studio", "-d", colmap_vid_str.c_str(), "-o", colmap_vid_out.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_FALSE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ((*parsed)->dataset.data_path, fs::absolute(colmap_vid));
+    }
+
+    fs::remove_all(flat_dir);
+    fs::remove_all(cave_dir);
+    fs::remove_all(colmap_vid);
+}
+
+TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidCombinations) {
+    namespace fs = std::filesystem;
+
+    const auto capture_dir = fs::path(make_test_path("slam_only_capture"));
+    fs::remove_all(capture_dir);
+    fs::create_directories(capture_dir / "data");
+    std::ofstream(capture_dir / "data" / "capture.mcap").put('\0');
+    const auto out_dir = fs::path(make_test_path("slam_only_out"));
+    const auto cap_str = capture_dir.string();
+    const auto out_str = out_dir.string();
+
+    // 1. --slam without --headless sets slam_only + headless + slam_capture_path + output_path.
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_TRUE((*parsed)->optimization.headless);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ(*(*parsed)->slam_capture_path, fs::absolute(capture_dir));
+        EXPECT_EQ((*parsed)->dataset.output_path, out_dir);
+        EXPECT_TRUE((*parsed)->dataset.output_path_explicit);
+        EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    }
+
+    // 2. --slam combined with --headless works identically.
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "--headless", "-d", cap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        EXPECT_TRUE((*parsed)->optimization.headless);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+    }
+
+    // 3. --slam works with direct video files (.mp4 / .insv) and image sequences.
+    {
+        const auto clip = (fs::path(make_test_path("slam_only_clip")) / "walk.insv").string();
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->slam_only);
+        ASSERT_TRUE((*parsed)->slam_capture_path.has_value());
+        EXPECT_EQ((*parsed)->slam_capture_path->filename(), "walk.insv");
+    }
+
+    // 4. --slam rejects missing --data-path or missing --output-path.
+    {
+        const char* missing_out[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(missing_out)), missing_out);
+        EXPECT_FALSE(parsed);
+    }
+    {
+        const char* missing_in[]{"LichtFeld-Studio", "--slam", "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(missing_in)), missing_in);
+        EXPECT_FALSE(parsed);
+    }
+
+    // 5. --slam rejects non-SLAM datasets (e.g. existing COLMAP dataset) instead of silently training 3DGS.
+    const auto colmap_dir = fs::path(make_test_path("slam_only_not_colmap"));
+    fs::remove_all(colmap_dir);
+    fs::create_directories(colmap_dir / "sparse" / "0");
+    std::ofstream(colmap_dir / "sparse" / "0" / "cameras.bin").put('\0');
+    const auto colmap_str = colmap_dir.string();
+    {
+        const char* argv[]{"LichtFeld-Studio", "--slam", "-d", colmap_str.c_str(), "-o", out_str.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+
+    // 6. --slam rejects incompatible flags (--mcp-port, --tcp-connection, --temporal).
+    {
+        const char* mcp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--mcp-port", "45678"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(mcp_argv)), mcp_argv));
+
+        const char* tcp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--tcp-connection"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(tcp_argv)), tcp_argv));
+
+        const char* temp_argv[]{"LichtFeld-Studio", "--slam", "-d", cap_str.c_str(), "-o", out_str.c_str(), "--temporal"};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(temp_argv)), temp_argv));
+    }
+
+    fs::remove_all(capture_dir);
+    fs::remove_all(out_dir);
+    fs::remove_all(colmap_dir);
+}
+
+TEST(SlamCliProgressTest, ComputesMonotonicPhaseProgressAndFormatsStages) {
+    lfs::app::SlamCliProgressSample snap;
+
+    snap.phase = lfs::app::SlamCliPhase::Opening;
+    snap.startup_progress = 0.5;
+    float p = lfs::app::computeSlamCliProgress(snap, 0.0f, true);
+    EXPECT_NEAR(p, 0.025f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Opening capture...");
+
+    snap.state = "Self-calibrating";
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Calibrating...");
+
+    snap.phase = lfs::app::SlamCliPhase::Tracking;
+    snap.state = "Tracking";
+    snap.duration = 100.0;
+    snap.timestamp = 50.0;
+    snap.tracked_frames = 1500;
+    snap.keyframes = 210;
+    snap.map_points = 85200;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.475f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Tracking | 1.5kf 210kf 85.2k pts");
+
+    // Monotonicity: timestamp jitter backwards never decreases progress.
+    snap.timestamp = 30.0;
+    const float p_jitter = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_FLOAT_EQ(p_jitter, p);
+
+    // Captures without duration still advance smoothly with frame count.
+    lfs::app::SlamCliProgressSample no_dur;
+    no_dur.phase = lfs::app::SlamCliPhase::Tracking;
+    no_dur.frames = 250;
+    const float p_nodur = lfs::app::computeSlamCliProgress(no_dur, 0.05f, false);
+    EXPECT_GT(p_nodur, 0.40f);
+    EXPECT_LT(p_nodur, 0.85f);
+
+    snap.phase = lfs::app::SlamCliPhase::LoopClosure;
+    snap.loop_closures = 7;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.91f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Loop closure | 210kf 7 loops");
+
+    snap.phase = lfs::app::SlamCliPhase::Refining;
+    snap.depth_views = 20;
+    snap.depth_total = 40;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.945f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Refining | 20/40 depth");
+
+    snap.phase = lfs::app::SlamCliPhase::Colorizing;
+    snap.depth_point_count = 1'470'000;
+    p = lfs::app::computeSlamCliProgress(snap, p, true);
+    EXPECT_NEAR(p, 0.97f, 1e-4f);
+    EXPECT_EQ(lfs::app::formatSlamCliStage(snap), "Colorizing | 1.47M pts");
+
+    snap.phase = lfs::app::SlamCliPhase::Finished;
+    EXPECT_NEAR(lfs::app::computeSlamCliProgress(snap, p, true), 0.98f, 1e-4f);
+    EXPECT_FLOAT_EQ(lfs::app::computeSlamCliProgress(snap, p, false), 1.0f);
 }

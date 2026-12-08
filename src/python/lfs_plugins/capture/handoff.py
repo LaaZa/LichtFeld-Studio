@@ -21,6 +21,7 @@ SLAM_STEPS = (
     ("Colouring cloud", ("colorizing",)),
 )
 SCENE_PUBLISH_INTERVAL_S = 0.25
+SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
@@ -31,7 +32,7 @@ DOCK_HEIGHT_MATCH = 290.0
 
 
 class SlamHandoffMixin:
-    """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureStudio."""
+    """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureController."""
 
     # ------------------------------------------------------------------ Stage 4: SLAM
     def start_slam(self) -> None:
@@ -45,19 +46,24 @@ class SlamHandoffMixin:
         self.session = lf.slam.Session()
         self.publisher = lf.slam.ScenePublisher()
         try:
-            self.publisher.set_color_mode("live_rgb")
+            self.publisher.set_color_mode(self.color_mode)
             self.publisher.set_cutaway_mode(self.cutaway_mode)
             self.publisher.set_visual_options(dict(self.visual_opts))
         except Exception:
             pass
 
+        vpaths = list(getattr(self, "video_paths", []) or [])
         slam_target = self.resolved_slam_path or self.capture_path
-        self.session.start(
-            slam_target,
-            save_camera_images=True,
-            capture_range=self.capture_range,
-            capture_masks=mask_spec,
-        )
+        start_kwargs: dict[str, Any] = {
+            "save_camera_images": True,
+            "capture_range": self.capture_range,
+            "capture_masks": mask_spec,
+            "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
+        }
+        if len(vpaths) > 1:
+            start_kwargs["videos"] = vpaths
+            slam_target = vpaths[0]
+        self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
         self.slam_t0 = time.monotonic()
         self.slam_revision = -1
@@ -66,6 +72,7 @@ class SlamHandoffMixin:
         self.match_images = [None, None]
         self.render_mode_set = False
         self.voxel_unit = None
+        self._last_auto_voxel_size = None
         self.chase = None
         self.camera.mode = "chase"
         self.stage = 4
@@ -87,6 +94,17 @@ class SlamHandoffMixin:
         if self.session is not None and self.snap.get("running"):
             self.pool.submit(self.session.stop)
 
+    def set_color_mode(self, mode: str) -> None:
+        if mode not in ("live_rgb", "rgb", "lidar"):
+            return
+        self.color_mode = mode
+        if self.publisher is not None:
+            try:
+                self.publisher.set_color_mode(mode)
+            except Exception:
+                pass
+        self.touch()
+
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
             self.cutaway_mode = "off" if self.cutaway_mode == "auto" else "auto"
@@ -97,6 +115,13 @@ class SlamHandoffMixin:
                     pass
         elif key in self.visual_opts:
             self.visual_opts[key] = not self.visual_opts[key]
+            if key in ("show_camera_frustum", "show_overlays"):
+                settings = lf.get_render_settings()
+                if settings is not None:
+                    settings.show_camera_frustums = bool(
+                        self.visual_opts.get("show_overlays", True)
+                        and self.visual_opts.get("show_camera_frustum", True)
+                    )
             if self.publisher is not None:
                 try:
                     self.publisher.set_visual_options(dict(self.visual_opts))
@@ -118,19 +143,33 @@ class SlamHandoffMixin:
         if settings is None:
             return
         if not self.render_mode_set:
-            settings.show_camera_frustums = True
+            settings.show_camera_frustums = bool(
+                self.visual_opts.get("show_overlays", True)
+                and self.visual_opts.get("show_camera_frustum", True)
+            )
             settings.point_cloud_mode = True
             settings.camera_frustum_scale = 0.045
             settings.focal_length_mm = 24.0
             settings.background_color = (0.038, 0.056, 0.088)
             settings.show_grid = True
             settings.grid_opacity = 0.20
-            settings.voxel_size = 0.0048
+            settings.voxel_size = 0.0015
+            self._last_auto_voxel_size = float(settings.voxel_size)
             self.render_mode_set = True
         if unit is not None:
-            unit_f = max(0.25, float(unit))
+            from .. import slam_panel as sp
+            unit_f = max(0.08, float(unit))
             if self.voxel_unit is None or abs(unit_f - self.voxel_unit) > 0.15 * self.voxel_unit:
-                settings.voxel_size = max(0.0038, min(0.016, 0.0135 * unit_f))
+                # Respect manual user adjustments to the Point Size slider during capture.
+                cur_voxel = float(getattr(settings, "voxel_size", 0.0))
+                user_overrode = (
+                    self._last_auto_voxel_size is not None
+                    and abs(cur_voxel - self._last_auto_voxel_size) > 1e-5
+                )
+                if not user_overrode:
+                    auto_voxel = sp.auto_slam_voxel_size(unit_f)
+                    settings.voxel_size = auto_voxel
+                    self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
 
     def _poll_slam(self) -> bool:
@@ -223,16 +262,18 @@ class SlamHandoffMixin:
         self.touch()
 
     def _update_slam_camera(self) -> None:
-        if self.camera.mode != "chase" or self.publisher is None or not self.publisher.name:
-            return
-        if self.camera.commanded is not None and self.camera.user_moved():
-            self.camera.mode = "idle"
+        if self.publisher is None or not self.publisher.name:
             return
         pose = self.publisher.viewport_state()
         if not pose:
             return
         if "scene_scale_unit" in pose:
             self._apply_slam_render_settings(pose["scene_scale_unit"])
+        if self.camera.mode != "chase":
+            return
+        if self.camera.commanded is not None and self.camera.user_moved():
+            self.camera.mode = "idle"
+            return
         from .. import slam_panel as sp
         now = time.monotonic()
         if self.chase is None:
@@ -393,6 +434,17 @@ class SlamHandoffMixin:
             masks_dir = os.path.join(self.dataset_dir, "masks")
             has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
             if params and params.has_params():
+                is_lidar = bool(
+                    self.source_kind in ("lidar_rig_mcap", "tersus_mcap")
+                    or float((self.snap or {}).get("lidar_rmse_m", 0.0) or 0.0) > 0.0
+                    or int((self.report or {}).get("lidar_scans", 0) or 0) > 0
+                    or (getattr(self, "info", None) or {}).get("has_lidar", False)
+                )
+                if hasattr(params, "apply_training_profile"):
+                    if is_lidar:
+                        params.apply_training_profile("lidar")
+                    elif getattr(params, "training_profile", "sfm") == "lidar":
+                        params.apply_training_profile("sfm")
                 params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
                 params.gut = False
                 params.undistort = True
@@ -441,6 +493,11 @@ class SlamHandoffMixin:
             if base.startswith("rig_"):
                 try:
                     pair = int(base.split("_")[1])
+                except (IndexError, ValueError):
+                    pair = None
+            elif base.startswith("clip") and "_rig_" in base:
+                try:
+                    pair = int(base.split("_rig_", 1)[1].split("_")[0])
                 except (IndexError, ValueError):
                     pair = None
             if pair is not None and 0 <= pair < self.frame_count and pair not in kept:
@@ -519,11 +576,26 @@ class SlamHandoffMixin:
         params = lf.optimization_params()
         if not params or not params.has_params():
             return
+        is_lidar_profile = (
+            getattr(params, "training_profile", "sfm") == "lidar"
+            or bool(getattr(params, "use_lidar_priors", False))
+        )
+        active_cams = max(
+            0,
+            int(self.handoff_counts.get("cameras", 0)) - int(self.handoff_counts.get("disabled", 0)),
+        )
+        # Wide-FOV LiDAR fisheye rigs split into ~5 pinhole views per photo; scale iterations for large
+        # LiDAR captures so every view receives enough draws (~9-10 draws/view, capped at 90k).
+        if is_lidar_profile and active_cams > 0:
+            scaled_iters = ((active_cams * 45 + 4999) // 5000) * 5000
+            target_iters = min(90000, max(TRAIN_ITERATIONS, scaled_iters))
+        else:
+            target_iters = TRAIN_ITERATIONS
         try:
             if hasattr(params, "set_scaled_iterations"):
-                params.set_scaled_iterations(TRAIN_ITERATIONS)
+                params.set_scaled_iterations(target_iters)
             else:
-                params.iterations = TRAIN_ITERATIONS
+                params.iterations = target_iters
             self.handoff_counts["iterations"] = int(params.iterations)
-        except Exception:
-            pass
+        except Exception as exc:
+            lf.log.warn(f"Capture: failed to set iteration budget ({target_iters}): {exc}")

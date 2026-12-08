@@ -42,6 +42,7 @@ namespace lfs::slam::lidar {
         double keyframe_dense_voxel_m = 0.04;
         double keyframe_icp_voxel_m = 0.20;
         double final_cloud_voxel_m = 0.035;
+        double far_cloud_voxel_m = 0.08;
         double keyframe_dist_m = 1.5;
         double keyframe_rot_rad = 0.35;
         double imu_init_max_gyro_std_rad_s = 0.12;
@@ -55,10 +56,12 @@ namespace lfs::slam::lidar {
         int preview_max_dim = 364;
         size_t max_surfel_voxels = 400'000;
         size_t max_live_dense_voxels = 1'500'000;
-        size_t max_final_dense_voxels = 2'000'000;
+        size_t max_final_dense_voxels = 3'500'000;
         size_t max_pending_cam_frames = 128;
         size_t max_pending_cam_bytes = 128ULL * 1024ULL * 1024ULL;
-        size_t max_keyframe_dense_pts = 12'000;
+        size_t max_keyframe_dense_pts = 48'000;
+        size_t max_active_kf_voxels = 120'000;
+        double far_preserve_range_m = 8.0;
         size_t max_sync_queued_scans = 64;
     };
 
@@ -147,7 +150,8 @@ namespace lfs::slam::lidar {
         const Eigen::Vector3d& p_cam,
         double& u,
         double& v,
-        Eigen::Matrix<double, 2, 3>* J_out = nullptr) {
+        Eigen::Matrix<double, 2, 3>* J_out = nullptr,
+        Eigen::Matrix<double, 2, 8>* J_intr_out = nullptr) {
         const double x = p_cam.x();
         const double y = p_cam.y();
         const double z = p_cam.z();
@@ -204,6 +208,31 @@ namespace lfs::slam::lidar {
                 J(1, 0) = 0.0;
                 J(1, 1) = cam.fy * iz;
                 J(1, 2) = -cam.fy * y * iz2;
+            }
+        }
+        if (J_intr_out) {
+            Eigen::Matrix<double, 2, 8>& Ji = *J_intr_out;
+            Ji.setZero();
+            Ji(0, 0) = xd;
+            Ji(1, 1) = yd;
+            Ji(0, 2) = 1.0;
+            Ji(1, 3) = 1.0;
+            if (r > 1e-8) {
+                const double inv_r = 1.0 / r;
+                const double ax = cam.fx * x * inv_r;
+                const double ay = cam.fy * y * inv_r;
+                const double t3 = theta * t2;
+                const double t5 = t3 * t2;
+                const double t7 = t5 * t2;
+                const double t9 = t7 * t2;
+                Ji(0, 4) = ax * t3;
+                Ji(0, 5) = ax * t5;
+                Ji(0, 6) = ax * t7;
+                Ji(0, 7) = ax * t9;
+                Ji(1, 4) = ay * t3;
+                Ji(1, 5) = ay * t5;
+                Ji(1, 6) = ay * t7;
+                Ji(1, 7) = ay * t9;
             }
         }
         return true;
@@ -274,6 +303,7 @@ namespace lfs::slam::lidar {
 
         // Visual-LiDAR BA feature storage (cleared immediately after BA completes).
         std::vector<Eigen::Vector2d> kp_xy;
+        std::vector<std::array<uint8_t, 3>> kp_rgb;
         DescriptorMatrix descriptors;
     };
 

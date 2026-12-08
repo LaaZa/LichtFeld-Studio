@@ -391,6 +391,7 @@
     "file.export_menu": "Export",
     "file.export_scene": "Scene…",
     "file.export_collision": "Collision…",
+    "file.export_video": "Video…",
     "file.open_gallery": "Open Gallery",
     "file.project_maintenance": "Project Maintenance",
     "view.split_view": "Split View",
@@ -948,7 +949,15 @@
       "invert_masks": "Reverses mask meaning. Use when your black-and-white masks use the opposite color for the masked region.",
       "use_alpha_as_mask": "Uses image transparency as the training mask. Use when RGBA images already contain the mask and no separate mask files are needed.",
       "steps_scaler": "Scales step-based training settings together. Auto mode uses roughly 100 iterations per active training image, with a minimum of 30,000 iterations. For temporal datasets, Auto uses 100 iterations per distinct active capture time, with a minimum of 6,000.",
-      "densify_vram": "How far densification can still grow before VRAM runs out, measured at each refine. The bar compares the current Gaussians with the most that fit. Some VRAM always stays free for training steps and refines."
+      "densify_vram": "How far densification can still grow before VRAM runs out, measured at each refine. The bar compares the current Gaussians with the most that fit. Some VRAM always stays free for training steps and refines.",
+      "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
+      "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
+      "lidar_solid_opacity": "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables).",
+      "max_flatness_ratio": "Hard upper bound on s_min / s_mid enforced after optimization and refinement steps to keep Gaussians flat along surfaces (0 disables).",
+      "flat_init": "Initializes Gaussians as flat surfels aligned to point-cloud surface normals (or GPU kNN PCA normals if unoriented).",
+      "flat_init_ratio": "Initial normal-to-tangent thickness ratio when Flat Surfel Init is enabled.",
+      "flat_init_tangent_scale": "Tangent disk radius multiplier relative to local kNN point spacing when Flat Surfel Init is enabled."
     },
     "section.masking": "Mask Settings",
     "section.thresholds": "Thresholds",
@@ -982,7 +991,13 @@
     "distorted_warning.title": "Distorted Images Detected",
     "distorted_warning.message": "Distorted images detected. Enable Undistort or GUT to train on cameras with distortion.",
     "distorted_warning.btn_undistort": "Undistort",
-    "distorted_warning.btn_gut": "GUT"
+    "distorted_warning.btn_gut": "GUT",
+    "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
+    "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
+    "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "options.depth_loss.metric": "Metric (meters)",
+    "options.training_profile.sfm": "SfM",
+    "options.training_profile.lidar": "LiDAR"
   },
   "rendering": "Rendering",
   "scene": {
@@ -1418,7 +1433,8 @@
     "gut_mode": "GUT (3DGUT)",
     "ppisp_mode_manual": "Manual",
     "ppisp_mode_auto": "Auto (Controller)",
-    "selection_colors": "Selection Colors"
+    "selection_colors": "Selection Colors",
+    "point_size": "Point Size"
   },
   "tool_defs": {
     "select": "Select",
@@ -1764,7 +1780,7 @@
     "ppisp_color_rgb": "Shift chromaticity for this color channel",
     "locked": "Locked: other groups cannot overwrite",
     "unlocked": "Unlocked: can be overwritten",
-    "point_size": "Point Size",
+    "point_size": "Point size in point cloud mode",
     "scale_camera": "Scale",
     "fov": "Camera field of view in degrees",
     "selection_colors": "Colors for selection visualization",
@@ -2217,7 +2233,15 @@
     "prune_opacity": "Prune Opacity:",
     "ppisp_settings": "PPISP Settings",
     "ppisp_enable_controller": "Enable Controller:",
-    "disabled": "Disabled"
+    "disabled": "Disabled",
+    "training_profile": "Profile:",
+    "use_lidar_priors": "  LiDAR GPU Priors:",
+    "lidar_solid_field": "  LiDAR Solid Field:",
+    "lidar_solid_opacity": "  LiDAR Solid Opacity:",
+    "max_flatness_ratio": "  Max Flatness Ratio:",
+    "flat_init": "Flat Surfel Init:",
+    "flat_init_ratio": "  Flat Init Ratio:",
+    "flat_init_tangent_scale": "  Tangent Scale:"
   },
   "image_preview": {
     "resize_thumbnails": "Drag to resize thumbnails, double-click to reset",
@@ -2779,7 +2803,20 @@
     "ui_fps_tooltip": "Interface frames presented per second.",
     "view_fps_tooltip": "3D viewport frames rendered per second. A static view can show 0 while the interface remains responsive.",
     "ui": "UI",
-    "view": "View"
+    "view": "View",
+    "slam": "SLAM",
+    "slam_opening": "Opening",
+    "slam_calibrating": "Calibrating",
+    "slam_initializing": "Initializing",
+    "slam_tracking": "Tracking",
+    "slam_loop_closure": "Loop Closure",
+    "slam_refining": "Refining",
+    "slam_colorizing": "Colorizing",
+    "slam_frames": "Frames",
+    "slam_keyframes": "Keyframes",
+    "slam_points": "Points",
+    "slam_loops": "Loops",
+    "slam_lidar_fit": "LiDAR"
   },
   "plugin_manager": {
     "github_url_or_shorthand": "GitHub URL or shorthand:",
@@ -4277,7 +4314,7 @@
     "tab_label": "Capture",
     "timeline_label": "Capture Timeline",
     "legacy_windows_label": "Use legacy Camera Tracking & Video Extractor windows",
-    "legacy_windows_desc": "Show the legacy Camera Tracking and Video Extractor panels instead of Capture Studio.",
+    "legacy_windows_desc": "Show the legacy Camera Tracking and Video Extractor panels instead of the Capture tab.",
     "stage_source": "Source",
     "stage_range": "Range",
     "stage_mask": "Mask",
@@ -4285,6 +4322,9 @@
     "stage_train": "Train",
     "pick_folder": "Open folder…",
     "pick_file": "Open file…",
+    "pick_files": "Open files…",
+    "add_videos": "+ Add videos…",
+    "videos_count": "{count} videos",
     "recent_captures": "Recent captures",
     "no_recent": "Open a capture folder, video, or MCAP file to begin.",
     "inspecting": "Inspecting capture…",
@@ -4344,10 +4384,10 @@
     "train_ready_title": "Ready for 3DGS Training",
     "train_masks_enabled": "Unified masks written to masks/ and Mask Mode enabled.",
     "train_handoff_note": "Exports poses, colorized LiDAR/SLAM cloud, and unified masks, then opens the Training tab.",
-    "studio_title": "Capture Studio",
+    "panel_title": "Capture",
     "hud_label": "Capture HUD",
-    "drop_title": "Open a capture folder, video, or MCAP",
-    "drop_hint": "Tersus MVP-S1 · dual-fisheye video · photo folder",
+    "drop_title": "Open a folder, video(s), or MCAP",
+    "drop_hint": "Folder of videos · multi-camera rig · dual-fisheye · Tersus MVP-S1",
     "pill_lidar": "LiDAR",
     "pill_cameras": "Cameras",
     "pill_calibration": "Calibration",
@@ -4398,6 +4438,7 @@
     "err_need_sam_seed": "Click or draw a box on an object before running Apply to range.",
     "err_mask_tracking_failed": "Mask tracking failed: {error}",
     "err_timeline_dock": "Timeline dock: {error}",
-    "err_export_failed": "Export failed: {error}"
+    "err_export_failed": "Export failed: {error}",
+    "slam_hide_options": "Hide options"
   }
 }

@@ -8,6 +8,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <slam/recording.hpp>
+#include <vector>
 
 namespace lfs::slam {
     struct RecordingMetadata {
@@ -19,6 +20,28 @@ namespace lfs::slam {
         nlohmann::json report;
     };
 
+    struct ClipTimelineEntry {
+        std::filesystem::path path;
+        double start_time = 0.0;
+        double duration = 0.0;
+        size_t start_frame = 0;
+        size_t frame_count = 1;
+        int width = 0;
+        int height = 0;
+        double fps = 30.0;
+        std::vector<int> stream_indices;
+    };
+
+    // Single authoritative clip timeline & frame-index layout shared by CaptureSource,
+    // monocular Session, and dual-fisheye RigSession so external masks stay frame-accurate
+    // across clip boundaries.
+    [[nodiscard]] std::vector<ClipTimelineEntry> resolveClipTimeline(
+        const nlohmann::json& report,
+        const std::vector<std::filesystem::path>& clip_paths,
+        double fallback_fps = 30.0);
+
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video,
                                             CameraVendor vendor, std::stop_token stop = {});
+    RecordingMetadata readMultiVideoMetadata(const std::vector<std::filesystem::path>& videos,
+                                             CameraVendor vendor, std::stop_token stop = {});
 } // namespace lfs::slam

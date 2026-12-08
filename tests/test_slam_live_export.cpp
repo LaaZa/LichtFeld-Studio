@@ -2,11 +2,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../src/slam/colmap_export.hpp"
 #include "../src/slam/depth.hpp"
+#include "../src/slam/engine/map.hpp"
 #include "../src/slam/moge_depth.hpp"
 #include "../src/slam/moge_orientation.hpp"
 #include "../src/slam/preview.hpp"
+#include "../src/slam/recording_metadata.hpp"
 #include "../src/slam/rig_depth_schedule.hpp"
 #include "../src/slam/sparse_point_buffer.hpp"
+#include "../src/slam/tracker.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -1102,4 +1105,785 @@ TEST(SlamColmapExport, DisplayRotationExportsUprightImagesPosesAndExactReproject
     }
 
     fs::remove_all(root);
+}
+
+TEST(SlamCapturePath, DiscoversFlatAndSubdirAndWrapperMultiVideoFolders) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_slam_multi_video_discover_test";
+    fs::remove_all(root);
+
+    // 1. Flat folder of 5 videos: natural sort order (1, 2, 3, 4, 10) & resolve returns folder.
+    const auto flat = root / "flat";
+    fs::create_directories(flat);
+    for (const char* name : {"clip_10.mp4", "clip_2.mp4", "clip_1.mp4", "clip_3.mp4", "clip_4.mp4", ".hidden.mp4"})
+        std::ofstream(flat / name, std::ios::binary) << "ftypmp42";
+    const auto flat_found = lfs::core::discover_slam_video_files(flat);
+    ASSERT_EQ(flat_found.size(), 5u);
+    EXPECT_EQ(flat_found[0].filename(), "clip_1.mp4");
+    EXPECT_EQ(flat_found[1].filename(), "clip_2.mp4");
+    EXPECT_EQ(flat_found[2].filename(), "clip_3.mp4");
+    EXPECT_EQ(flat_found[3].filename(), "clip_4.mp4");
+    EXPECT_EQ(flat_found[4].filename(), "clip_10.mp4");
+    const auto flat_resolved = lfs::core::resolve_slam_capture_path(flat);
+    ASSERT_TRUE(flat_resolved.has_value());
+    EXPECT_EQ(*flat_resolved, flat);
+
+    // 2. Immediate camera/clip subdirectories (video_0..4/*.MP4) + ignored auxiliary output dir.
+    const auto sub = root / "cave_videos";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = sub / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(sub / "output");
+    std::ofstream(sub / "output" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    const auto sub_found = lfs::core::discover_slam_video_files(sub);
+    ASSERT_EQ(sub_found.size(), 5u);
+    for (int i = 0; i < 5; ++i)
+        EXPECT_EQ(sub_found[i].filename(), std::format("DJI_{:04d}.MP4", i + 1));
+    const auto sub_resolved = lfs::core::resolve_slam_capture_path(sub);
+    ASSERT_TRUE(sub_resolved.has_value());
+    EXPECT_EQ(*sub_resolved, sub);
+
+    // 3. Wrapper folder (wrapper/videos/video_0..4/*.MP4) with sibling images/ and splat_out/flythrough.mp4.
+    const auto wrapper = root / "cave_wrapper";
+    for (int i = 0; i < 5; ++i) {
+        const auto d = wrapper / "videos" / std::format("video_{}", i);
+        fs::create_directories(d);
+        std::ofstream(d / std::format("DJI_{:04d}.MP4", i + 1), std::ios::binary) << "ftypmp42";
+    }
+    fs::create_directories(wrapper / "splat_out");
+    std::ofstream(wrapper / "splat_out" / "flythrough.mp4", std::ios::binary) << "ftypmp42";
+    fs::create_directories(wrapper / "images");
+    std::ofstream(wrapper / "images" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(wrapper / "images" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    const auto wrap_found = lfs::core::discover_slam_video_files(wrapper);
+    ASSERT_EQ(wrap_found.size(), 5u);
+    const auto wrap_resolved = lfs::core::resolve_slam_capture_path(wrapper);
+    ASSERT_TRUE(wrap_resolved.has_value());
+    EXPECT_EQ(*wrap_resolved, wrapper);
+
+    // 4. Rig .insv files take priority over .mp4 proxy files in the same folder.
+    const auto rig = root / "rig_mixed";
+    fs::create_directories(rig);
+    std::ofstream(rig / "VID_2.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "VID_1.insv", std::ios::binary) << "ftypmp42";
+    std::ofstream(rig / "proxy_1.mp4", std::ios::binary) << "ftypmp42";
+    const auto rig_found = lfs::core::discover_slam_video_files(rig);
+    ASSERT_EQ(rig_found.size(), 2u);
+    EXPECT_EQ(rig_found[0].filename(), "VID_1.insv");
+    EXPECT_EQ(rig_found[1].filename(), "VID_2.insv");
+
+    // 5. Training datasets (COLMAP / transforms) and MCAP folders are never claimed.
+    const auto colmap = root / "colmap_with_videos";
+    fs::create_directories(colmap / "sparse" / "0");
+    std::ofstream(colmap / "sparse" / "0" / "cameras.bin", std::ios::binary) << "x";
+    std::ofstream(colmap / "a.mp4", std::ios::binary) << "x";
+    std::ofstream(colmap / "b.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(colmap).empty());
+    EXPECT_FALSE(lfs::core::resolve_slam_capture_path(colmap).has_value());
+
+    const auto mcap = root / "mcap_with_videos";
+    fs::create_directories(mcap / "data");
+    std::ofstream(mcap / "data" / "scan.mcap", std::ios::binary) << "x";
+    std::ofstream(mcap / "a.mp4", std::ios::binary) << "x";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(mcap).empty());
+
+    // 6. Dual image-sequence directory with a stray video in a subfolder is NOT hijacked as a video capture.
+    const auto img_seq = root / "dual_img_seq";
+    fs::create_directories(img_seq / "left");
+    fs::create_directories(img_seq / "right");
+    fs::create_directories(img_seq / "misc");
+    std::ofstream(img_seq / "left" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "left" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0001.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "right" / "0002.jpg", std::ios::binary) << "\xFF\xD8";
+    std::ofstream(img_seq / "misc" / "preview.mp4", std::ios::binary) << "ftypmp42";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(img_seq).empty());
+    const auto seq_resolved = lfs::core::resolve_slam_capture_path(img_seq);
+    ASSERT_TRUE(seq_resolved.has_value());
+    EXPECT_EQ(*seq_resolved, img_seq);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
+    namespace fs = std::filesystem;
+    using namespace lfs::slam;
+    const auto root = fs::temp_directory_path() / "lfs_slam_colmap_multi_video_test";
+    fs::remove_all(root);
+    const auto src_dir = root / "src";
+    const auto out_dir = root / "out";
+    fs::create_directories(src_dir);
+
+    auto img0 = lfs::core::Tensor::zeros({60, 80, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img0.ptr<uint8_t>()[0] = 200;
+    auto img1 = lfs::core::Tensor::zeros({60, 100, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    img1.ptr<uint8_t>()[1] = 220;
+    fs::create_directories(src_dir / "c0");
+    fs::create_directories(src_dir / "c1");
+    // Deliberately use identical basenames across clips to verify clipXX_ disambiguation.
+    const auto img0_path = src_dir / "c0" / "frame_000001.png";
+    const auto img1_path = src_dir / "c1" / "frame_000001.png";
+    lfs::core::save_image_u8(img0_path, img0);
+    lfs::core::save_image_u8(img1_path, img1);
+
+    Snapshot state;
+    state.video_count = 2;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4"};
+    state.image_width = 80;
+    state.image_height = 60;
+    state.fx = 70.0;
+    state.fy = 70.0;
+    state.cx = 40.0;
+    state.cy = 30.0;
+    state.display_rotation = 0;
+
+    CameraSample c0;
+    c0.id = 1;
+    c0.source_video_index = 0;
+    c0.source_video_path = src_dir / "clip0.mp4";
+    c0.source_display_rotation = 0;
+    c0.image_width = 80;
+    c0.image_height = 60;
+    c0.image_path = img0_path;
+    c0.source_image_path = img0_path;
+    c0.colmap_width = 80;
+    c0.colmap_height = 60;
+    c0.colmap_model_id = 4; // OPENCV
+    c0.colmap_params = {70.0, 72.0, 41.0, 29.0, 0.02, -0.01, 0.001, -0.002};
+    c0.center = glm::dvec3(0.0, 0.0, 0.0);
+    c0.rotation = glm::dmat3(1.0);
+
+    CameraSample c1;
+    c1.id = 2;
+    c1.source_video_index = 1;
+    c1.source_video_path = src_dir / "clip1.mp4";
+    c1.source_display_rotation = 90; // 100x60 sensor rotated 90 CW -> 60x100 upright!
+    c1.image_width = 100;
+    c1.image_height = 60;
+    c1.image_path = img1_path;
+    c1.source_image_path = img1_path;
+    c1.colmap_width = 100;
+    c1.colmap_height = 60;
+    c1.colmap_model_id = 5; // OPENCV_FISHEYE
+    c1.colmap_params = {58.0, 60.0, 51.0, 28.0, -0.04, 0.015, -0.002, 0.0005};
+    c1.center = glm::dvec3(0.6, -0.1, 0.2);
+    c1.rotation = glm::mat3_cast(glm::normalize(glm::dquat(0.95, 0.08, -0.18, 0.22)));
+
+    // Clip 2: single-focal SIMPLE_RADIAL (model_id=2, [f, cx, cy, k]) rotated 90 CW must preserve f and k!
+    CameraSample c2 = c1;
+    c2.id = 3;
+    c2.source_video_index = 2;
+    c2.source_video_path = src_dir / "clip2.mp4";
+    c2.colmap_model_id = 2; // SIMPLE_RADIAL: [f, cx, cy, k]
+    c2.colmap_params = {64.0, 51.0, 28.0, -0.025};
+    c2.center = glm::dvec3(1.1, 0.05, -0.15);
+
+    state.video_count = 3;
+    state.source_video_paths = {src_dir / "clip0.mp4", src_dir / "clip1.mp4", src_dir / "clip2.mp4"};
+    state.cameras = {c0, c1, c2};
+    exportColmapDataset(state, out_dir, 100);
+
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip00_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip01_frame_000001.png"));
+    ASSERT_TRUE(fs::is_regular_file(out_dir / "images" / "clip02_frame_000001.png"));
+
+    auto [d0, w0, h0, ch0] = lfs::core::load_image(out_dir / "images" / "clip00_frame_000001.png");
+    ASSERT_NE(d0, nullptr);
+    EXPECT_EQ(w0, 80);
+    EXPECT_EQ(h0, 60);
+    lfs::core::free_image(d0);
+
+    auto [d1, w1, h1, ch1] = lfs::core::load_image(out_dir / "images" / "clip01_frame_000001.png");
+    ASSERT_NE(d1, nullptr);
+    EXPECT_EQ(w1, 60); // rotated 90 CW from 100x60
+    EXPECT_EQ(h1, 100);
+    lfs::core::free_image(d1);
+
+    auto read_pod = []<typename T>(std::istream& in) {
+        T v{};
+        in.read(reinterpret_cast<char*>(&v), sizeof(T));
+        return v;
+    };
+
+    std::ifstream cams_in(out_dir / "sparse" / "0" / "cameras.bin", std::ios::binary);
+    ASSERT_TRUE(cams_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 3u);
+    // Camera 1: OPENCV 80x60
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 1u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 4);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 80u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    double p0[8]{};
+    cams_in.read(reinterpret_cast<char*>(p0), sizeof(p0));
+    EXPECT_NEAR(p0[0], 70.0, 1e-9);
+    // Camera 2: OPENCV_FISHEYE 60x100 (rotated 90 CW -> fx/fy swapped, cx'=H-cy, cy'=cx)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 2u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 5);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p1[8]{};
+    cams_in.read(reinterpret_cast<char*>(p1), sizeof(p1));
+    EXPECT_NEAR(p1[0], 60.0, 1e-9);
+    EXPECT_NEAR(p1[1], 58.0, 1e-9);
+    EXPECT_NEAR(p1[2], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p1[3], 51.0, 1e-9);
+    // Camera 3: SIMPLE_RADIAL 60x100 (rotated 90 CW -> f untouched, cx'=H-cy, cy'=cx, k untouched)
+    EXPECT_EQ(read_pod.operator()<uint32_t>(cams_in), 3u);
+    EXPECT_EQ(read_pod.operator()<int32_t>(cams_in), 2);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 60u);
+    EXPECT_EQ(read_pod.operator()<uint64_t>(cams_in), 100u);
+    double p2[4]{};
+    cams_in.read(reinterpret_cast<char*>(p2), sizeof(p2));
+    EXPECT_NEAR(p2[0], 64.0, 1e-9);
+    EXPECT_NEAR(p2[1], 60.0 - 28.0, 1e-9);
+    EXPECT_NEAR(p2[2], 51.0, 1e-9);
+    EXPECT_NEAR(p2[3], -0.025, 1e-9);
+    EXPECT_EQ(cams_in.peek(), std::char_traits<char>::eof());
+
+    std::ifstream imgs_in(out_dir / "sparse" / "0" / "images.bin", std::ios::binary);
+    ASSERT_TRUE(imgs_in.is_open());
+    EXPECT_EQ(read_pod.operator()<uint64_t>(imgs_in), 3u);
+    std::vector<std::pair<uint32_t, std::string>> exported_images;
+    for (int i = 0; i < 3; ++i) {
+        (void)read_pod.operator()<uint32_t>(imgs_in); // image_id
+        double q[4]{}, t[3]{};
+        imgs_in.read(reinterpret_cast<char*>(q), sizeof(q));
+        imgs_in.read(reinterpret_cast<char*>(t), sizeof(t));
+        const uint32_t cam_id = read_pod.operator()<uint32_t>(imgs_in);
+        std::string name;
+        char ch = 0;
+        while (imgs_in.get(ch) && ch != '\0')
+            name.push_back(ch);
+        const uint64_t n2d = read_pod.operator()<uint64_t>(imgs_in);
+        imgs_in.seekg(static_cast<std::streamoff>(n2d * (2 * sizeof(double) + sizeof(uint64_t))), std::ios::cur);
+        exported_images.emplace_back(cam_id, name);
+    }
+    EXPECT_EQ(exported_images[0], std::make_pair(1u, std::string("clip00_frame_000001.png")));
+    EXPECT_EQ(exported_images[1], std::make_pair(2u, std::string("clip01_frame_000001.png")));
+    EXPECT_EQ(exported_images[2], std::make_pair(3u, std::string("clip02_frame_000001.png")));
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotatedNormals) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_bg_supplement";
+    fs::remove_all(root);
+    fs::create_directories(root / "src");
+    const auto img0 = root / "src" / "f0.png";
+    const auto img1 = root / "src" / "f1.png";
+    {
+        auto rgb = lfs::core::Tensor::full({32, 32, 3}, 100.f, lfs::core::Device::CPU, lfs::core::DataType::Float32)
+                       .to(lfs::core::DataType::UInt8);
+        lfs::core::save_image(img0, rgb);
+        lfs::core::save_image(img1, rgb);
+    }
+
+    lfs::slam::Snapshot state;
+    state.image_width = 32;
+    state.image_height = 32;
+    state.fx = 25.0;
+    state.fy = 25.0;
+    state.cx = 16.0;
+    state.cy = 16.0;
+    state.gravity_leveling = true;
+    state.gravity_alignment.available = true;
+    // 90 deg rotation around Z so normal rotation by R_align is non-trivial.
+    state.gravity_alignment.rotation = glm::dmat3(0.0, 1.0, 0.0,
+                                                  -1.0, 0.0, 0.0,
+                                                  0.0, 0.0, 1.0);
+    // Cameras span 2.0 along X in world space -> cam_span = 2.0, min_interior_dist = 1.1.
+    for (int i = 0; i < 2; ++i) {
+        lfs::slam::CameraSample c;
+        c.id = uint32_t(i + 1);
+        c.image_path = i == 0 ? img0 : img1;
+        c.image_width = 32;
+        c.image_height = 32;
+        c.center = glm::dvec3(i == 0 ? -1.0 : 1.0, 0.0, 0.0);
+        state.cameras.push_back(c);
+    }
+
+    // Dense foreground cluster near (0, 0, 2.0) (>= 1000 points so COLMAP export selects dense depth cloud).
+    constexpr size_t kDense = 1024;
+    std::vector<float> d_pts, d_nrm, d_col;
+    d_pts.reserve(kDense * 3);
+    d_nrm.reserve(kDense * 3);
+    d_col.reserve(kDense * 3);
+    for (size_t i = 0; i < kDense; ++i) {
+        d_pts.insert(d_pts.end(), {float(i % 32) * 0.01f, float(i / 32) * 0.01f, 2.0f});
+        d_nrm.insert(d_nrm.end(), {0.0f, 0.0f, -1.0f});
+        d_col.insert(d_col.end(), {0.3f, 0.5f, 0.2f});
+    }
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_normals = lfs::core::Tensor::from_vector(d_nrm, {kDense, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::from_vector(d_col, {kDense, 3}, lfs::core::Device::CPU);
+
+    // Sparse landmarks (positions in raw world space before R_align):
+    // Remember R_align maps (x, y, z) -> (-y, x, z) (col-major glm::dmat3), so in output coords:
+    //   out_y = raw_x. Therefore negative out_y (high elevation up) corresponds to negative raw_x!
+    std::vector<float> s_pts, s_nrm, s_col, s_par;
+    std::vector<int32_t> s_trk;
+    auto push_sparse = [&](float x, float y, float z, float nx, float ny, float nz,
+                           float r, float g, float b, int32_t trk, float par) {
+        s_pts.insert(s_pts.end(), {x, y, z});
+        s_nrm.insert(s_nrm.end(), {nx, ny, nz});
+        s_col.insert(s_col.end(), {r, g, b});
+        s_trk.push_back(trk);
+        s_par.push_back(par);
+    };
+    // 1) Good clustered far background tree (4 points in one cluster cell, track >= 4, parallax >= 1.5, green):
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 4.0f + float(i) * 0.02f, 1.0f, 0.0f, 0.0f, 0.20f, 0.45f, 0.15f, 6, 4.0f);
+    // 2) Low-track cluster (track = 2 < 4) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 2, 4.0f);
+    // 3) Low-parallax cluster (parallax = 0.5 < 1.5) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, -2.5f, 4.0f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.25f, 0.45f, 0.20f, 8, 0.5f);
+    // 4) Interior cluster inside 0.55 * cam_span (dist = 0.3 < 1.1) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(0.0f, 0.0f, 0.3f + float(i) * 0.01f, 0.0f, 0.0f, -1.0f, 0.35f, 0.35f, 0.35f, 8, 5.0f);
+    // 5) High-elevation bright overcast sky cluster (out_y = raw_x = -3.0 -> sin_elev = 0.75 > 0.22) -> must be rejected:
+    for (int i = 0; i < 4; ++i)
+        push_sparse(-3.0f, 0.0f, 2.5f + float(i) * 0.02f, 0.0f, 0.0f, -1.0f, 0.90f, 0.92f, 0.94f, 12, 6.0f);
+
+    const size_t sn = s_trk.size();
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    state.point_normals = lfs::core::Tensor::from_vector(s_nrm, {sn, 3}, lfs::core::Device::CPU);
+    state.colors = lfs::core::Tensor::from_vector(s_col, {sn, 3}, lfs::core::Device::CPU);
+    state.point_track_lengths = lfs::core::Tensor::from_vector(s_trk, {sn}, lfs::core::Device::CPU);
+    state.point_parallax_deg = lfs::core::Tensor::from_vector(s_par, {sn}, lfs::core::Device::CPU);
+
+    const auto out_dir = root / "out";
+    lfs::slam::exportColmapDataset(state, out_dir, 10000);
+
+    // Read exported PLY and verify ONLY the kDense dense points + 4 good far green points were exported,
+    // and that every point has a valid non-zero unit normal rotated by R_align.
+    std::ifstream ply(out_dir / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    ASSERT_TRUE(ply.is_open());
+    std::string line;
+    size_t vertex_count = 0;
+    size_t stride = 0;
+    std::map<std::string, size_t> prop_offset;
+    while (std::getline(ply, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.rfind("element vertex ", 0) == 0) {
+            vertex_count = std::stoull(line.substr(15));
+        } else if (line.rfind("property ", 0) == 0) {
+            std::istringstream iss(line);
+            std::string kw, type, name;
+            iss >> kw >> type >> name;
+            prop_offset[name] = stride;
+            stride += (type == "uchar" || type == "uint8") ? 1u : (type == "double" ? 8u : 4u);
+        } else if (line == "end_header") {
+            break;
+        }
+    }
+    ASSERT_TRUE(prop_offset.contains("nx") && prop_offset.contains("ny") && prop_offset.contains("nz"));
+    ASSERT_TRUE(prop_offset.contains("red") && prop_offset.contains("green"));
+    EXPECT_EQ(vertex_count, kDense + 4u);
+
+    // Verify rotated normals of the 4 appended sparse points: R_align * (1, 0, 0) = (0, 1, 0).
+    std::vector<uint8_t> raw(vertex_count * stride);
+    ply.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(ply.good());
+    for (size_t i = kDense; i < vertex_count; ++i) {
+        const uint8_t* vptr = raw.data() + i * stride;
+        float nx = 0.f, ny = 0.f, nz = 0.f;
+        std::memcpy(&nx, vptr + prop_offset["nx"], sizeof(float));
+        std::memcpy(&ny, vptr + prop_offset["ny"], sizeof(float));
+        std::memcpy(&nz, vptr + prop_offset["nz"], sizeof(float));
+        const uint8_t r = vptr[prop_offset["red"]];
+        const uint8_t g = vptr[prop_offset["green"]];
+        EXPECT_NEAR(nx, 0.0f, 1e-4f);
+        EXPECT_NEAR(ny, 1.0f, 1e-4f);
+        EXPECT_NEAR(nz, 0.0f, 1e-4f);
+        EXPECT_GT(g, r);
+    }
+
+    // LiDAR mode (state.visual_points valid) must skip the sparse supplement completely.
+    state.visual_points = state.points;
+    const auto out_lidar = root / "out_lidar";
+    lfs::slam::exportColmapDataset(state, out_lidar, 10000);
+    std::ifstream ply_l(out_lidar / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t lidar_count = 0;
+    while (std::getline(ply_l, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            lidar_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(lidar_count, kDense);
+
+    // Large world-coordinate offset (e.g. georeferenced coordinates where raw x / occ_cell >> 2^20):
+    // centroid-relative voxel hashing must preserve the exact same 4 far sparse points.
+    state.visual_points = {};
+    constexpr double kOffsetX = 500000.0;
+    for (auto& c : state.cameras)
+        c.center.x += kOffsetX;
+    for (size_t i = 0; i < kDense; ++i)
+        d_pts[3 * i + 0] += float(kOffsetX);
+    for (size_t i = 0; i < sn; ++i)
+        s_pts[3 * i + 0] += float(kOffsetX);
+    state.depth_points = lfs::core::Tensor::from_vector(d_pts, {kDense, 3}, lfs::core::Device::CPU);
+    state.points = lfs::core::Tensor::from_vector(s_pts, {sn, 3}, lfs::core::Device::CPU);
+    const auto out_shifted = root / "out_shifted";
+    lfs::slam::exportColmapDataset(state, out_shifted, 10000);
+    std::ifstream ply_s(out_shifted / "sparse" / "0" / "points3D.ply", std::ios::binary);
+    size_t shifted_count = 0;
+    while (std::getline(ply_s, line)) {
+        if (line.rfind("element vertex ", 0) == 0)
+            shifted_count = std::stoull(line.substr(15));
+        if (line == "end_header")
+            break;
+    }
+    EXPECT_EQ(shifted_count, kDense + 4u);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamRigDepthSchedule, MonoAdmissionFillsEarlierUncoveredHoles) {
+    using namespace lfs::slam;
+    std::vector<RigDepthAdmissionCamera> cameras;
+    for (uint32_t i = 0; i < 6; ++i) {
+        RigDepthAdmissionCamera c;
+        c.id = i + 1;
+        c.timestamp = double(i) * 2.0; // 0, 2, 4, 6, 8, 10
+        c.depth_rectified = false;
+        c.has_anchors = true;
+        c.has_image = true;
+        c.periodic_depth_sample = true;
+        c.gate_supply = true;
+        cameras.push_back(c);
+    }
+    // Simulate tracker racing ahead so t=0 and t=10 are already admitted (last_admitted_time = 10.0).
+    // Earlier uncovered keyframes at t=2, 4, 6, 8 must NOT be orphaned.
+    const std::set<uint32_t> admitted = {1u, 6u};
+    const auto pick = rigSelectDepthAdmission(cameras, admitted, {}, UINT32_MAX, UINT32_MAX,
+                                              /*gap=*/0.4, /*last_admitted_time=*/10.0, {}, false);
+    EXPECT_EQ(pick.kind, RigDepthAdmissionKind::TemporalSpacing);
+    EXPECT_EQ(pick.id, 2u);
+}
+
+namespace {
+    lfs::slam::rig::RigFrontendOptions makeSyntheticRigOptions() {
+        lfs::slam::rig::RigFrontendOptions opts;
+        opts.processing_width_per_camera = 640;
+        opts.processing_height_per_camera = 640;
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            auto& cam = opts.cameras[lens];
+            cam.calibration.width = 640;
+            cam.calibration.height = 640;
+            cam.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+            cam.calibration.camera_matrix(0, 0) = 220.0;
+            cam.calibration.camera_matrix(1, 1) = 220.0;
+            cam.calibration.camera_matrix(0, 2) = 320.0;
+            cam.calibration.camera_matrix(1, 2) = 320.0;
+            cam.calibration.model = lfs::slam::rig::LensModel::ThetaPolynomial4;
+            cam.calibration.theta_max = 1.65;
+            cam.image.output_width = 640;
+            cam.image.output_height = 640;
+            cam.inverse_branch = lfs::slam::rig::InverseBranch::PlusRoot;
+            cam.provenance = "synthetic_test";
+            cam.R_sr = lens == 0 ? Eigen::Matrix3d::Identity()
+                                 : Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+            cam.t_sr = Eigen::Vector3d::Zero();
+        }
+        return opts;
+    }
+
+    lfs::slam::Calibration makeSyntheticMonoCalib() {
+        lfs::slam::Calibration cal;
+        cal.model = lfs::slam::Calibration::Model::Pinhole;
+        cal.width = 640;
+        cal.height = 480;
+        cal.fx = 500.0;
+        cal.fy = 500.0;
+        cal.cx = 320.0;
+        cal.cy = 240.0;
+        return cal;
+    }
+
+    void populateSyntheticMap(lfs::slam::engine::SlamMap& map,
+                              const size_t target_kfs,
+                              const size_t landmarks_per_kf,
+                              const size_t poses_per_kf,
+                              const size_t prov_per_kf) {
+        using namespace lfs::slam::engine;
+        std::lock_guard lock(map.mutex);
+        const size_t start_kf = map.keyframe_order.size();
+        uint64_t next_frame_id = map.trajectory.empty() ? 0 : (map.trajectory.back().frame_id + 1);
+        for (size_t k = start_kf; k < target_kfs; ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = next_frame_id;
+            kf->timestamp = double(next_frame_id) / 30.0;
+            kf->pose_cw.R = Eigen::Matrix3d::Identity();
+            kf->pose_cw.t = Eigen::Vector3d(-0.25 * double(k), 0.0, 0.0);
+            const size_t obs_count = landmarks_per_kf + 20;
+            kf->observations.resize(obs_count);
+            kf->descriptors.assign(obs_count * lfs::slam::kRootSiftDim, 1);
+            kf->landmark_ids.assign(obs_count, 0);
+            for (size_t o = 0; o < obs_count; ++o) {
+                kf->observations[o].pixel = Eigen::Vector2d(320.0 + double(o % 40) - 20.0,
+                                                            240.0 + double((o / 40) % 20) - 10.0);
+                kf->observations[o].bearing_sensor = Eigen::Vector3d(0.0, 0.0, 1.0);
+                kf->observations[o].sensor = 0;
+                kf->observations[o].physical_group = uint32_t(o);
+            }
+            auto added = map.addKeyframe(kf);
+            const uint32_t kf_id = added->id;
+
+            // Share 20 landmarks with previous keyframe so covisibility edges are dense & realistic.
+            if (k > 0) {
+                const uint32_t prev_id = map.keyframe_order[k - 1];
+                if (const auto prev_kf = map.getKeyframe(prev_id)) {
+                    size_t shared = 0;
+                    for (size_t i = 0; i < prev_kf->landmark_ids.size() && shared < 20; ++i) {
+                        const uint32_t lm_id = prev_kf->landmark_ids[i];
+                        if (lm_id == 0)
+                            continue;
+                        map.addObservation(kf_id, uint32_t(shared), lm_id);
+                        ++shared;
+                    }
+                    for (size_t p = 0; p < std::min(prov_per_kf, shared); ++p) {
+                        map.recordProvenance(prev_id, uint32_t(p), kf_id, uint32_t(p),
+                                             LinkOrigin::Sequential, 1.0f, 1.0f);
+                    }
+                }
+            }
+            for (size_t j = 0; j < landmarks_per_kf; ++j) {
+                const uint32_t obs_idx = uint32_t(20 + j);
+                auto lm = map.createLandmark(
+                    Eigen::Vector3d(0.25 * double(k) + 0.01 * double(j % 20), 0.01 * double(j / 20), 4.0),
+                    kf_id, {0.4f, 0.5f, 0.6f});
+                map.addObservation(kf_id, obs_idx, lm->id);
+            }
+            map.updateCovisibility(kf_id);
+            for (size_t f = 0; f < poses_per_kf; ++f) {
+                SE3 pose = added->pose_cw;
+                pose.t.x() -= 0.01 * double(f);
+                map.recordTrackedPose(next_frame_id, double(next_frame_id) / 30.0, kf_id, pose, f == 0 && k == 0);
+                ++next_frame_id;
+            }
+        }
+        map.bumpGeometryVersion();
+    }
+} // namespace
+
+TEST(SlamPublication, RigMapIncrementalExportsOnlyDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    RecordingMetadata meta;
+    Tracker tracker(makeSyntheticRigOptions(), opts, stop_src.get_token(), meta);
+    auto& map = tracker.map();
+
+    // 1. Small map baseline (50 KFs, 4k landmarks, 1000 poses, 1k provenance).
+    populateSyntheticMap(map, 50, 80, 20, 20);
+    const auto initial = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(initial.poses_complete);
+    EXPECT_TRUE(initial.points_complete);
+    EXPECT_TRUE(initial.graph_complete);
+    EXPECT_TRUE(initial.covisibility_changed);
+    EXPECT_EQ(initial.poses.size(), 1000u);
+    EXPECT_EQ(initial.points.size(), 4000u);
+    EXPECT_TRUE(initial.observation_links.empty());
+    EXPECT_TRUE(initial.keyframe_depth_observations.empty());
+    EXPECT_TRUE(initial.depth_covisibility_neighbour_pairs.empty());
+
+    Snapshot covis_state;
+    patchCovisibilityEdges(covis_state, initial.graph_changes, initial.removed_graph_pairs);
+
+    // Measure live incremental tick on small map: 6 new trajectory frames, 1 dirty KF pose, 40 dirty landmarks.
+    auto measure_live_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto delta = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+
+            EXPECT_FALSE(delta.poses_complete);
+            EXPECT_FALSE(delta.points_complete);
+            EXPECT_FALSE(delta.graph_complete);
+            EXPECT_FALSE(delta.covisibility_changed);
+            EXPECT_TRUE(delta.graph_changes.empty());
+            EXPECT_TRUE(delta.observation_links.empty());
+            EXPECT_TRUE(delta.depth_covisibility_neighbour_pairs.empty());
+            EXPECT_LE(delta.poses.size(), 100u);
+            EXPECT_EQ(delta.points.size(), 40u);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_live_tick_ms(5);
+
+    // 2. Grow map 10x (500 KFs, 40k landmarks, >10k poses, 10k provenance links).
+    populateSyntheticMap(map, 500, 80, 20, 20);
+    // Drain growth batch incrementally, verify incremental covisibility syncs cleanly.
+    const auto growth = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_FALSE(growth.poses_complete);
+    EXPECT_FALSE(growth.points_complete);
+    EXPECT_FALSE(growth.graph_complete);
+    EXPECT_TRUE(growth.covisibility_changed);
+    patchCovisibilityEdges(covis_state, growth.graph_changes, growth.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 500u);
+
+    const double large_ms = measure_live_tick_ms(5);
+    // Incremental live tick must stay flat (< 10 ms even on 500 KFs / 40k pts / 10k poses).
+    EXPECT_LT(large_ms, 10.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+    EXPECT_LT(large_ms, std::max(5.0, small_ms * 4.0)) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // 3. Keyframe erasure emits removed_graph_pairs incrementally.
+    uint64_t erased_pair = 0;
+    {
+        std::lock_guard lock(map.mutex);
+        const uint32_t victim_id = map.keyframe_order[250];
+        const auto victim = map.getKeyframe(victim_id);
+        ASSERT_NE(victim, nullptr);
+        erased_pair = victim->frame_id;
+        map.eraseKeyframe(victim_id);
+    }
+    const auto after_erase = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(after_erase.covisibility_changed);
+    EXPECT_FALSE(after_erase.graph_complete);
+    EXPECT_NE(std::find(after_erase.removed_graph_pairs.begin(), after_erase.removed_graph_pairs.end(), erased_pair),
+              after_erase.removed_graph_pairs.end());
+    patchCovisibilityEdges(covis_state, after_erase.graph_changes, after_erase.removed_graph_pairs);
+    EXPECT_EQ(covis_state.covisibility->size(), 499u);
+    EXPECT_EQ(covis_state.covisibility->find(erased_pair), nullptr);
+
+    // 4. Loop-closure warp_epoch bump triggers a complete resync.
+    {
+        std::lock_guard lock(map.mutex);
+        ++map.warp_epoch;
+    }
+    const auto warped = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/false, /*incremental=*/true);
+    EXPECT_TRUE(warped.poses_complete);
+    EXPECT_TRUE(warped.points_complete);
+    EXPECT_TRUE(warped.graph_complete);
+    EXPECT_EQ(warped.poses.size(), map.trajectory.size());
+
+    // 5. Requesting depth provenance populates depth covisibility & keyframe depth observations.
+    const auto with_prov = tracker.rigMap(/*bulk=*/true, /*include_depth_provenance=*/true, /*incremental=*/true);
+    EXPECT_FALSE(with_prov.depth_covisibility_neighbour_pairs.empty());
+    EXPECT_FALSE(with_prov.keyframe_depth_observations.empty());
+}
+
+TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
+    using namespace lfs::slam;
+    std::stop_source stop_src;
+    Options opts;
+    opts.no_dense = true;
+    opts.bulk_publish_interval = 0.0;
+    Tracker tracker(makeSyntheticMonoCalib(), opts, stop_src.get_token());
+    auto& map = tracker.map();
+
+    Snapshot state;
+    populateSyntheticMap(map, 40, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 40u);
+    EXPECT_EQ(state.map_points, 3200u);
+    EXPECT_EQ(state.trajectorySamples().size(), 800u);
+    EXPECT_FALSE(state.observation_links.empty());
+    EXPECT_TRUE(state.trajectory.empty());
+    EXPECT_NE(state.trajectory_history, nullptr);
+
+    auto measure_mono_tick_ms = [&](size_t iterations) -> double {
+        std::vector<double> samples;
+        samples.reserve(iterations);
+        for (size_t it = 0; it < iterations; ++it) {
+            {
+                std::lock_guard lock(map.mutex);
+                const uint32_t last_kf_id = map.keyframe_order.back();
+                const auto last_kf = map.getKeyframe(last_kf_id);
+                EXPECT_NE(last_kf, nullptr);
+                if (!last_kf)
+                    return -1.0;
+                last_kf->pose_cw.t.y() += 1e-3;
+                map.markKeyframePoseDirty(last_kf_id);
+                uint64_t fid = map.trajectory.back().frame_id + 1;
+                for (size_t f = 0; f < 6; ++f) {
+                    engine::SE3 pose = last_kf->pose_cw;
+                    pose.t.x() -= 0.01 * double(f + 1);
+                    map.recordTrackedPose(fid, double(fid) / 30.0, last_kf_id, pose, false);
+                    ++fid;
+                }
+                size_t dirtied = 0;
+                for (size_t i = 0; i < last_kf->landmark_ids.size() && dirtied < 40; ++i) {
+                    const uint32_t lm_id = last_kf->landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    if (auto lm = map.getLandmark(lm_id)) {
+                        lm->position.z() += 1e-3;
+                        map.dirty_landmarks.insert(lm_id);
+                        ++dirtied;
+                    }
+                }
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            tracker.publishSnapshot(state, /*force_bulk=*/false);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            samples.push_back(ms);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double small_ms = measure_mono_tick_ms(5);
+
+    // Grow map 10x (400 KFs, 32k landmarks, >8k poses, ~6k provenance links).
+    populateSyntheticMap(map, 400, 80, 20, 15);
+    tracker.publishSnapshot(state, /*force_bulk=*/false);
+    EXPECT_EQ(state.keyframes, 400u);
+    EXPECT_EQ(state.map_points, 32000u);
+
+    const double large_ms = measure_mono_tick_ms(5);
+    EXPECT_LT(large_ms, 15.0) << "small_ms=" << small_ms << " large_ms=" << large_ms;
+
+    // Incremental snapshot must match forced full publication counts.
+    const size_t inc_kfs = state.keyframes;
+    const size_t inc_pts = state.map_points;
+    const size_t inc_traj = state.trajectorySamples().size();
+    const size_t inc_links = state.observation_links.size();
+    tracker.publishSnapshot(state, /*force_bulk=*/true);
+    EXPECT_EQ(state.keyframes, inc_kfs);
+    EXPECT_EQ(state.map_points, inc_pts);
+    EXPECT_EQ(state.trajectorySamples().size(), inc_traj);
+    EXPECT_EQ(state.observation_links.size(), inc_links);
 }

@@ -643,6 +643,15 @@ namespace lfs::vis {
                 }
             });
         callback_cleanup_.add([] { python::set_sequencer_callbacks(nullptr, nullptr); });
+        python::set_show_sequencer_export_callback([]() {
+            auto* gm = python::get_gui_manager();
+            if (!gm || !gm->sequencerUI().openExportSettings())
+                return false;
+            gm->panelLayout().setShowSequencer(true);
+            gm->activateBottomDockTab(std::string(gui::native_panels::SEQUENCER_PANEL_ID));
+            return true;
+        });
+        callback_cleanup_.add([] { python::set_show_sequencer_export_callback(nullptr); });
 
         python::set_overlay_callbacks(
             []() {
@@ -2614,13 +2623,13 @@ namespace lfs::vis {
         if (input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2])
             return true;
 
+        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
+            return true;
+        }
+
         if (selection_tool_ && selection_tool_->isEnabled() && gui_manager_ &&
             gui_manager_->isPositionInViewport(input.mouse_x, input.mouse_y)) {
             return gui_manager_->selectionCursorNeedsRender(input.mouse_x, input.mouse_y);
-        }
-
-        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
-            return true;
         }
 
         const auto targets = window_manager_->inputRouter().pointerTargets(input.mouse_x, input.mouse_y);
@@ -5285,7 +5294,11 @@ namespace lfs::vis {
                     trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
                     if (const auto snap = trainer->skybox_snapshot();
                         snap && lfs::core::skybox_snapshot_is_non_black(*snap)) {
-                        if (lfs::core::upsert_skybox_background_node(scene, *snap) != lfs::core::NULL_NODE) {
+                        const lfs::core::SkyboxShellOptions shell_opts =
+                            trainer->getParams().optimization.use_lidar_priors
+                                ? lfs::core::make_lidar_skybox_shell_options()
+                                : lfs::core::SkyboxShellOptions{};
+                        if (lfs::core::upsert_skybox_background_node(scene, *snap, shell_opts) != lfs::core::NULL_NODE) {
                             lfs::core::events::state::SceneChanged{
                                 .mutation_flags = static_cast<std::uint32_t>(
                                     lfs::core::Scene::MutationType::MODEL_CHANGED)}
