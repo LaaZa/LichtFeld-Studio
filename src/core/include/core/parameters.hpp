@@ -709,6 +709,16 @@ namespace lfs::core {
             // --slam mode: run headless SLAM pose estimation and export COLMAP to
             // dataset.output_path without launching the GUI or starting 3DGS training.
             bool slam_only = false;
+            double slam_fps = 30.0;
+            bool slam_no_dense = false;
+            std::filesystem::path slam_floorplan;
+            double slam_floorplan_resolution = 0.01;
+            bool slam_frame_select = false;
+            bool slam_sharp_only = true;
+            float slam_min_sharpness_ratio = 0.80f;
+            bool slam_spatial_select = true;
+            float slam_max_overlap_pct = 70.0f;
+            size_t slam_max_frames = 0;
 
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty

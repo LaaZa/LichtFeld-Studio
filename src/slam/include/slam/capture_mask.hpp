@@ -21,17 +21,24 @@ namespace lfs::slam {
         double lens_circle_radius_fraction = 0.455;
         bool enable_rim_occluder = true;
 
+        static constexpr size_t kMaxMaskLenses = 32;
+
         // Static per-lens valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Applies to every frame of that lens (e.g. static brush paint over rig/hand/stick).
-        std::array<core::Tensor, 2> static_lens_valid_mask{};
+        // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
+        std::vector<core::Tensor> static_lens_valid_mask{2};
 
         // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
         // Combines tracked SAM 2 masks and per-frame brush touch-ups.
-        std::array<std::unordered_map<uint64_t, core::Tensor>, 2> frame_valid_masks{};
+        std::vector<std::unordered_map<uint64_t, core::Tensor>> frame_valid_masks{2};
 
         // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
         // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
-        std::array<std::unordered_map<uint64_t, std::filesystem::path>, 2> frame_mask_paths{};
+        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> frame_mask_paths{2};
+
+        void ensureLensCount(size_t n);
+        bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        size_t loadFrameMasksFromDirectory(size_t lens, const std::filesystem::path& dir_path);
 
         [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
         [[nodiscard]] bool hasExternalMasks() const noexcept;
@@ -76,5 +83,63 @@ namespace lfs::slam {
 
     // Normalizes any valid 2D CPU uint8 tensor to contiguous binary 0/255 values.
     [[nodiscard]] core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask);
+
+    // Configuration for automatic dynamic-object and operator/tripod masking applied
+    // before SLAM feature extraction and depth fusion.
+    struct AutoMaskOptions {
+        bool enable_static_operator_tripod = true;
+        bool enable_dynamic_motion = true;
+        int work_width = 160;
+        int work_height = 90;
+        size_t static_warmup_frames = 8;
+        float static_std_threshold = 4.5f; // Grayscale temporal std cutoff for camera-attached static occluders.
+        float nadir_band_fraction = 0.42f; // Bottom vertical band where static operator/tripod may anchor.
+        float motion_residual_threshold = 24.0f;
+        float min_blob_fraction = 0.004f;  // Minimum connected moving blob area fraction to mask.
+        float max_masked_fraction = 0.40f; // Safety guard against masking whole-frame exposure/static camera.
+        int dilation_radius = 2;           // Low-res dilation safety halo around masked blobs.
+    };
+
+    // Detects a camera-attached static operator/tripod/selfie-stick silhouette anchored to the
+    // bottom/nadir border across a sequence of RGB frames. Returns a CPU uint8 [mask_h, mask_w]
+    // valid-pixel mask (255 = valid scene, 0 = masked occluder), or invalid tensor if none detected.
+    [[nodiscard]] core::Tensor detectStaticOperatorTripodMask(
+        const std::vector<core::Tensor>& frames_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Detects moving foreground objects between two consecutive RGB frames using ego-motion-
+    // compensated block residual + morphological connected-component filtering. Returns a CPU
+    // uint8 [mask_h, mask_w] valid-pixel mask (255 = static scene, 0 = dynamic foreground), or
+    // invalid tensor if no significant dynamic region is detected.
+    [[nodiscard]] core::Tensor detectDynamicMotionMask(
+        const core::Tensor& prev_rgb_u8,
+        const core::Tensor& curr_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Stateful online masker maintaining per-lens previous frames and static operator/tripod
+    // accumulators to synthesize valid-pixel masks before tracking and depth fusion.
+    class AutoDynamicMasker {
+    public:
+        explicit AutoDynamicMasker(AutoMaskOptions options = {});
+
+        // Synthesizes automatic static-occluder + dynamic-object valid mask for `rgb_u8` and
+        // composes (logical AND) with `existing_valid_mask` (if valid) at native image resolution.
+        [[nodiscard]] core::Tensor processFrame(size_t lens,
+                                                const core::Tensor& rgb_u8,
+                                                const core::Tensor& existing_valid_mask = {});
+
+        void reset();
+
+    private:
+        struct LensState {
+            std::vector<uint8_t> prev_gray;
+            std::vector<std::vector<uint8_t>> warmup_grays;
+            core::Tensor cached_static_mask;
+            size_t static_warmup_attempts = 0;
+            bool static_evaluated = false;
+        };
+        AutoMaskOptions options_;
+        std::vector<LensState> lenses_;
+    };
 
 } // namespace lfs::slam

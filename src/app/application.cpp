@@ -1095,6 +1095,12 @@ namespace lfs::app {
             HeadlessRunCoordinator coordinator;
             lfs::slam::Options slam_options;
             slam_options.video = capture_path;
+            slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
+            slam_options.realtime = false;
+            slam_options.no_dense = params.slam_no_dense;
+            slam_options.trajectory_output_dir = params.dataset.output_path;
+            slam_options.floorplan_path = params.slam_floorplan;
+            slam_options.floorplan_resolution = params.slam_floorplan_resolution;
             if (lfs::core::native_fs::is_directory(capture_path)) {
                 const auto discovered = lfs::core::discover_slam_video_files(capture_path);
                 if (discovered.size() >= 2) {
@@ -1177,7 +1183,14 @@ namespace lfs::app {
             if (will_export_colmap) {
                 progress_bar.report(0.99f, "Exporting COLMAP...");
                 try {
-                    session.exportColmap(params.dataset.output_path);
+                    lfs::slam::DatasetFrameSelectionOptions sel_opts;
+                    sel_opts.enabled = params.slam_frame_select;
+                    sel_opts.sharp_only = params.slam_sharp_only;
+                    sel_opts.min_sharpness_ratio = params.slam_min_sharpness_ratio;
+                    sel_opts.spatial_select = params.slam_spatial_select;
+                    sel_opts.max_overlap_pct = params.slam_max_overlap_pct;
+                    sel_opts.target_max_frames = params.slam_max_frames;
+                    session.exportColmap(params.dataset.output_path, 4000000, sel_opts);
                 } catch (const std::exception& e) {
                     progress_bar.abort();
                     LOG_ERROR("Failed to export COLMAP dataset to {}: {}",

@@ -31,10 +31,15 @@ def resolve_capture_path(path: str) -> str:
     Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.
     """
 
+def classify_capture_drop(paths: Sequence[str]) -> dict:
+    """
+    Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.
+    """
+
 class Session:
     def __init__(self) -> None: ...
 
-    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 1800, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2) -> None: ...
+    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 1800, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2, parallel_submap_workers: int = 0, auto_order_clips: bool = True, auto_dynamic_mask: bool = False) -> None: ...
 
     def gravity_alignment(self) -> dict: ...
 
@@ -42,9 +47,19 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000) -> str:
+    def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.8, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 6.0, use_tracked_trajectory: bool = True) -> dict:
+        """
+        Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation (defaults to ~6 fps Auto target, capped at 300).
+        """
+
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None) -> str:
         """
         Export tracked keyframes, images, and point cloud as a COLMAP binary dataset.
+        """
+
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
+        """
+        Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
         """
 
     def trajectory(self) -> list:

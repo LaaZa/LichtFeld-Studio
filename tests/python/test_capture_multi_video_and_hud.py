@@ -574,3 +574,166 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     target, kwargs = started_calls[0]
     assert target == "/tmp/sample.insv"
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
+
+
+def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_path):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    v1 = tmp_path / "cam0.mp4"
+    v2 = tmp_path / "cam1.mp4"
+    calib = tmp_path / "rig.json"
+    mask_png = tmp_path / "mask0.png"
+    mask_dir = tmp_path / "masks"
+    mask_dir.mkdir()
+    v1.write_bytes(b"v1")
+    v2.write_bytes(b"v2")
+    calib.write_text('{"rig_type":"multi_camera"}', encoding="utf-8")
+    mask_png.write_bytes(b"png")
+
+    started_calls = []
+    loaded_static_files = []
+    loaded_mask_dirs = []
+
+    class FakeSession:
+        def start(self, target, **kwargs):
+            started_calls.append((target, kwargs))
+
+    class FakePublisher:
+        name = ""
+
+        def set_color_mode(self, _):
+            pass
+
+        def set_cutaway_mode(self, _):
+            pass
+
+        def set_visual_options(self, _):
+            pass
+
+    class FakeMaskSpec:
+        enable_lens_circle = False
+        lens_circle_radius_fraction = 0.455
+        enable_rim_occluder = False
+
+        def set_static_lens_mask_file(self, lens, path):
+            loaded_static_files.append((lens, path))
+            return True
+
+        def load_mask_directory(self, lens, path):
+            loaded_mask_dirs.append((lens, path))
+            return 2
+
+    def fake_classify(paths):
+        return {
+            "videos": [str(v1), str(v2)],
+            "mcap": [],
+            "image_sequences": [],
+            "calibration": str(calib),
+            "masks": [str(mask_png), str(mask_dir)],
+            "unhandled": [],
+            "is_clean_slam_drop": True,
+        }
+
+    fake_lf.get_scene = lambda: None
+    fake_lf.slam = SimpleNamespace(
+        Session=FakeSession,
+        ScenePublisher=FakePublisher,
+        classify_capture_drop=fake_classify,
+    )
+    fake_lf.capture.CaptureMaskSpec = FakeMaskSpec
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace()
+    fake_lf.ui.set_panel_enabled = lambda *_: None
+    fake_lf.ui.set_main_panel_active_tab = lambda *_: None
+    fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
+    fake_lf.ui.activate_bottom_dock_tab = lambda *_: None
+    fake_lf.ui.set_bottom_dock_height = lambda *_: None
+    fake_lf.ui.add_tick_callback = lambda *_: None
+    fake_lf.ui.add_key_handler = lambda *_: None
+    fake_lf.ui.request_redraw = lambda *_: None
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.pool = SimpleNamespace(submit=lambda _fn: SimpleNamespace(add_done_callback=lambda _cb: None))
+    ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
+
+    assert ctrl.calibration_path == str(calib.resolve())
+    assert ctrl.video_paths == [str(v1.resolve()), str(v2.resolve())]
+    assert len(ctrl.dropped_mask_paths) == 2
+
+    # Dropping an updated calibration JSON onto an active session preserves loaded videos.
+    calib2 = tmp_path / "rig_v2.json"
+    calib2.write_text('{"rig_type":"multi_camera"}', encoding="utf-8")
+    ctrl.open("", calibration_path=str(calib2))
+    assert ctrl.calibration_path == str(calib2.resolve())
+    assert ctrl.video_paths == [str(v1.resolve()), str(v2.resolve())]
+
+    ctrl.start_slam()
+    assert len(started_calls) == 1
+    target, kwargs = started_calls[0]
+    assert target == str(v1.resolve())
+    assert kwargs["videos"] == [str(v1.resolve()), str(v2.resolve())]
+    assert kwargs["calibration"] == str(calib2.resolve())
+    assert len(loaded_static_files) == 1
+    assert len(loaded_mask_dirs) == 1
+
+
+def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    handoff_calls = []
+    export_calls = []
+    load_file_calls = []
+
+    class FakeSession:
+        def handoff_to_scene(self):
+            handoff_calls.append(True)
+            return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
+
+        def export_colmap(self, out_dir):
+            export_calls.append(out_dir)
+            return out_dir
+
+    fake_params = SimpleNamespace(
+        has_params=lambda: True,
+        mask_mode=None,
+        gut=True,
+        undistort=False,
+        pose_opt=False,
+        bg_mode=None,
+    )
+    fake_lf.MaskMode = SimpleNamespace(IGNORE="ignore", NONE="none")
+    fake_lf.BackgroundMode = SimpleNamespace(SKYBOX="skybox")
+    fake_lf.get_render_settings = lambda: SimpleNamespace(point_cloud_mode=True)
+    fake_lf.optimization_params = lambda: fake_params
+    fake_lf.load_file = lambda *a, **kw: load_file_calls.append((a, kw))
+    fake_lf.ui.set_panel_enabled = lambda *_: None
+    fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
+    fake_lf.ui.activate_bottom_dock_tab = lambda *_: None
+    fake_lf.ui.set_bottom_dock_height = lambda *_: None
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.session = FakeSession()
+
+    # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
+    ctrl.train()
+    assert len(handoff_calls) == 1
+    assert len(export_calls) == 0
+    assert len(load_file_calls) == 0
+    assert ctrl.handoff_phase == "loading"
+    assert ctrl.handoff_counts.get("in_memory") is True
+    assert ctrl.handoff_counts.get("masks") == 4
+    assert fake_params.mask_mode == "ignore"
+
+    # 2. Explicit output_dir still triggers disk COLMAP export cleanly.
+    ctrl.handoff_phase = "ready"
+    submitted = []
+    ctrl.pool = SimpleNamespace(submit=lambda fn, *args: (submitted.append((fn, args)), SimpleNamespace(add_done_callback=lambda _cb: None))[1])
+    explicit_dir = tmp_path / "explicit_colmap_out"
+    ctrl.train(output_dir=str(explicit_dir))
+    assert ctrl.handoff_phase == "exporting"
+    assert len(submitted) == 1
+    assert submitted[0][1][0] == str(explicit_dir)

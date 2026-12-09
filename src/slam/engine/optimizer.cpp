@@ -412,7 +412,8 @@ namespace lfs::slam::engine {
         CameraModel* refined_camera,
         const std::vector<BaPosPrior>& pos_priors,
         const std::vector<BaAbsRotPrior>& abs_rot_priors,
-        const std::vector<BaDistPrior>& dist_priors) {
+        const std::vector<BaDistPrior>& dist_priors,
+        const std::vector<BaImuTripletPrior>& imu_triplets) {
         BaStats stats;
         const auto start_time = std::chrono::steady_clock::now();
         const auto over_budget = [&] {
@@ -441,7 +442,11 @@ namespace lfs::slam::engine {
         const bool opt_dist = opt_mono && options.optimize_distortion;
         CameraModel active_cam = camera;
         const Calibration cal0 = camera.monoCalibration();
-        const double f0 = std::max(50.0, 0.5 * (cal0.fx + cal0.fy));
+        const double fx0 = std::max(50.0, cal0.fx);
+        const double fy0 = std::max(50.0, cal0.fy);
+        const double f0 = 0.5 * (fx0 + fy0);
+        const double fx_scale0 = fx0 / f0;
+        const double fy_scale0 = fy0 / f0;
         const bool auto_pinhole_cal = cal0.source.find("Automatic pinhole") != std::string::npos;
         const double cx0 = auto_pinhole_cal ? 0.5 * double(cal0.width) : cal0.cx;
         const double cy0 = auto_pinhole_cal ? 0.5 * double(cal0.height) : cal0.cy;
@@ -475,8 +480,8 @@ namespace lfs::slam::engine {
                 opt_pp ? std::clamp(c.cy + di[2], cy0 - 0.10 * double(c.height), cy0 + 0.10 * double(c.height)) : c.cy;
             const double k1_new = opt_dist ? std::clamp(c.k[0] + di[3], -0.8, 0.8) : c.k[0];
             const double k2_new = opt_dist ? std::clamp(c.k[1] + di[4], -0.8, 0.8) : c.k[1];
-            c.fx = f_new;
-            c.fy = f_new;
+            c.fx = f_new * fx_scale0;
+            c.fy = f_new * fy_scale0;
             c.cx = cx_new;
             c.cy = cy_new;
             c.k[0] = k1_new;
@@ -488,8 +493,9 @@ namespace lfs::slam::engine {
             return CameraModel::fromMono(c);
         };
 
-        auto mono_intrinsics_jacobian = [opt_pp, opt_dist](const CameraModel& cam, const Eigen::Vector3d& p_rig,
-                                                           Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
+        auto mono_intrinsics_jacobian = [opt_pp, opt_dist, fx_scale0, fy_scale0](
+                                            const CameraModel& cam, const Eigen::Vector3d& p_rig,
+                                            Eigen::Matrix<double, 2, kIntrDim>& J_i) -> bool {
             if (p_rig.z() <= 1e-6)
                 return false;
             const auto& c = cam.monoCalibration();
@@ -503,17 +509,16 @@ namespace lfs::slam::engine {
             const double radial = 1.0 + r2 * (c.k[0] + r2 * (c.k[1] + r2 * c.k[2]));
             const double dx = a * radial + 2.0 * c.p1 * a * b + c.p2 * (r2 + 2.0 * a * a);
             const double dy = b * radial + c.p1 * (r2 + 2.0 * b * b) + 2.0 * c.p2 * a * b;
-            const double f = 0.5 * (c.fx + c.fy);
-            J_i(0, 0) = dx;
+            J_i(0, 0) = fx_scale0 * dx;
             J_i(0, 1) = opt_pp ? 1.0 : 0.0;
             J_i(0, 2) = 0.0;
-            J_i(0, 3) = opt_dist ? (f * a * r2) : 0.0;
-            J_i(0, 4) = opt_dist ? (f * a * r4) : 0.0;
-            J_i(1, 0) = dy;
+            J_i(0, 3) = opt_dist ? (c.fx * a * r2) : 0.0;
+            J_i(0, 4) = opt_dist ? (c.fx * a * r4) : 0.0;
+            J_i(1, 0) = fy_scale0 * dy;
             J_i(1, 1) = 0.0;
             J_i(1, 2) = opt_pp ? 1.0 : 0.0;
-            J_i(1, 3) = opt_dist ? (f * b * r2) : 0.0;
-            J_i(1, 4) = opt_dist ? (f * b * r4) : 0.0;
+            J_i(1, 3) = opt_dist ? (c.fy * b * r2) : 0.0;
+            J_i(1, 4) = opt_dist ? (c.fy * b * r4) : 0.0;
             return J_i.allFinite();
         };
 
@@ -580,7 +585,14 @@ namespace lfs::slam::engine {
                     continue;
                 const Eigen::Matrix3d err_R = P[rp.pose_j].pose_cw.R * P[rp.pose_i].pose_cw.R.transpose() * rp.R_ji_meas.transpose();
                 const Eigen::Vector3d r = logSO3(err_R);
-                total += rp.inv_var * r.squaredNorm();
+                const double e2 = rp.inv_var * r.squaredNorm();
+                if (rp.huber_delta > 0.0) {
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, rp.huber_delta * rp.huber_delta, rho, w);
+                    total += rho;
+                } else {
+                    total += e2;
+                }
             }
             for (const auto& pp : pos_priors) {
                 if (!(pp.inv_var > 0.0) || pp.pose_idx < 0 || size_t(pp.pose_idx) >= P.size())
@@ -609,6 +621,28 @@ namespace lfs::slam::engine {
                 const double r = d - dp.target_distance;
                 total += dp.inv_var * r * r;
             }
+            for (const auto& tp : imu_triplets) {
+                if (!(tp.inv_var > 0.0) ||
+                    tp.pose_a < 0 || size_t(tp.pose_a) >= P.size() ||
+                    tp.pose_b < 0 || size_t(tp.pose_b) >= P.size() ||
+                    tp.pose_c < 0 || size_t(tp.pose_c) >= P.size())
+                    continue;
+                const SE3& Ta = P[tp.pose_a].pose_cw;
+                const SE3& Tb = P[tp.pose_b].pose_cw;
+                const SE3& Tc = P[tp.pose_c].pose_cw;
+                const Eigen::Vector3d r =
+                    tp.alpha_a * Ta.center() + tp.alpha_b * Tb.center() + tp.alpha_c * Tc.center() +
+                    Ta.R.transpose() * tp.v_a + Tb.R.transpose() * tp.v_b + Tc.R.transpose() * tp.v_c -
+                    tp.g_term;
+                const double e2 = tp.inv_var * r.squaredNorm();
+                if (tp.huber_delta > 0.0) {
+                    double rho = 0.0, w = 1.0;
+                    huberLoss(e2, tp.huber_delta * tp.huber_delta, rho, w);
+                    total += rho;
+                } else {
+                    total += e2;
+                }
+            }
             if (opt_mono) {
                 const auto d = intr_delta_from_init(cam);
                 total += (intr_prior_w.array() * d.array().square()).sum();
@@ -617,6 +651,47 @@ namespace lfs::slam::engine {
         };
 
         double current_cost = eval_total_cost(poses, points, active_cam);
+        if (!imu_triplets.empty() && core::Logger::get().is_enabled(core::LogLevel::Debug)) {
+            double c_vis = 0.0, c_rot = 0.0, c_imu = 0.0;
+            for (const auto& e : edges) {
+                if (e.outlier || points[e.point_idx].outlier)
+                    continue;
+                Eigen::Vector2d uv;
+                if (!active_cam.projectRig(e.sensor, poses[e.pose_idx].pose_cw * points[e.point_idx].pos, uv, false)) {
+                    c_vis += 25.0 * delta2;
+                    continue;
+                }
+                double rho = 0.0, w = 1.0;
+                huberLoss(e.inv_var * (uv - e.pixel).squaredNorm(), delta2, rho, w);
+                c_vis += rho;
+            }
+            for (const auto& rp : rot_priors) {
+                if (!(rp.inv_var > 0.0))
+                    continue;
+                const Eigen::Vector3d r = logSO3(poses[rp.pose_j].pose_cw.R * poses[rp.pose_i].pose_cw.R.transpose() * rp.R_ji_meas.transpose());
+                double rho = 0.0, w = 1.0;
+                huberLoss(rp.inv_var * r.squaredNorm(), rp.huber_delta * rp.huber_delta, rho, w);
+                c_rot += rho;
+            }
+            double imu_rmax = 0.0, imu_rsum = 0.0;
+            for (const auto& tp : imu_triplets) {
+                const SE3& Ta = poses[tp.pose_a].pose_cw;
+                const SE3& Tb = poses[tp.pose_b].pose_cw;
+                const SE3& Tc = poses[tp.pose_c].pose_cw;
+                const Eigen::Vector3d r =
+                    tp.alpha_a * Ta.center() + tp.alpha_b * Tb.center() + tp.alpha_c * Tc.center() +
+                    Ta.R.transpose() * tp.v_a + Tb.R.transpose() * tp.v_b + Tc.R.transpose() * tp.v_c -
+                    tp.g_term;
+                imu_rmax = std::max(imu_rmax, r.norm());
+                imu_rsum += r.norm();
+                double rho = 0.0, w = 1.0;
+                huberLoss(tp.inv_var * r.squaredNorm(), tp.huber_delta * tp.huber_delta, rho, w);
+                c_imu += rho;
+            }
+            LOG_DEBUG("BA init breakdown: total={:.0f} vis={:.0f} rot={:.0f} imu={:.0f} (mean_r={:.3f} max_r={:.3f} m/s)",
+                      current_cost, c_vis, c_rot, c_imu,
+                      imu_rsum / double(imu_triplets.size()), imu_rmax);
+        }
         double initial_huber_cost = current_cost;
         if (use_cauchy) {
             use_cauchy = false;
@@ -767,6 +842,22 @@ namespace lfs::slam::engine {
                 if (va >= 0 && vb >= 0 && va != vb)
                     block_keys.push_back(key_of(std::min(va, vb), std::max(va, vb)));
             }
+            for (const auto& tp : imu_triplets) {
+                if (!(tp.inv_var > 0.0) ||
+                    tp.pose_a < 0 || size_t(tp.pose_a) >= poses.size() ||
+                    tp.pose_b < 0 || size_t(tp.pose_b) >= poses.size() ||
+                    tp.pose_c < 0 || size_t(tp.pose_c) >= poses.size())
+                    continue;
+                const std::array<int, 3> vs{pose_to_var[tp.pose_a], pose_to_var[tp.pose_b], pose_to_var[tp.pose_c]};
+                for (int p = 0; p < 3; ++p) {
+                    if (vs[p] < 0)
+                        continue;
+                    for (int q = p + 1; q < 3; ++q) {
+                        if (vs[q] >= 0 && vs[p] != vs[q])
+                            block_keys.push_back(key_of(std::min(vs[p], vs[q]), std::max(vs[p], vs[q])));
+                    }
+                }
+            }
             std::vector<int> p_vcs;
             p_vcs.reserve(32);
             for (size_t p = 0; p < points.size(); ++p) {
@@ -843,6 +934,7 @@ namespace lfs::slam::engine {
             t_pattern += std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
         }
 
+        const bool has_inertial_chain = !rot_priors.empty() || !imu_triplets.empty();
         const bool use_pcg = !use_dense && !opt_mono && n_var > 120;
         std::vector<Eigen::Matrix<double, 6, 6>> sparse_blocks(block_keys.size());
         std::vector<Eigen::Matrix<double, 6, 6>> cached_point_blocks(block_keys.size());
@@ -881,7 +973,8 @@ namespace lfs::slam::engine {
                 // and before declaring early convergence so low-frequency global scale modes
                 // across long weakly-coupled loops always converge, while intermediate steps
                 // run fast TBB-parallel 6x6 Block-Jacobi PCG.
-                const bool iter_use_pcg = use_pcg && !force_exact_next && (iter % 8 != 0);
+                const int exact_period = has_inertial_chain ? 4 : 8;
+                bool iter_use_pcg = use_pcg && !force_exact_next && (iter % exact_period != 0);
                 force_exact_next = false;
                 const auto ta0 = std::chrono::steady_clock::now();
                 for (int vc = 0; vc < n_var; ++vc) {
@@ -1024,21 +1117,28 @@ namespace lfs::slam::engine {
                     const Eigen::Matrix3d& Rj = poses[rp.pose_j].pose_cw.R;
                     const Eigen::Matrix3d R_ji = Rj * Ri.transpose();
                     const Eigen::Vector3d r = logSO3(R_ji * rp.R_ji_meas.transpose());
+                    double wi = rp.inv_var;
+                    if (rp.huber_delta > 0.0) {
+                        const double e2 = rp.inv_var * r.squaredNorm();
+                        double rho = 0.0, w = 1.0;
+                        huberLoss(e2, rp.huber_delta * rp.huber_delta, rho, w);
+                        wi = w * rp.inv_var;
+                    }
                     const Eigen::Matrix3d J_l_inv = Eigen::Matrix3d::Identity() - 0.5 * skew(r);
                     const Eigen::Matrix3d Jj = J_l_inv;
                     const Eigen::Matrix3d Ji = -J_l_inv * R_ji;
                     const int vi = pose_to_var[rp.pose_i];
                     const int vj = pose_to_var[rp.pose_j];
                     if (vi >= 0) {
-                        H_cc[vi].topLeftCorner<3, 3>().noalias() += rp.inv_var * (Ji.transpose() * Ji);
-                        g_c[vi].head<3>().noalias() += rp.inv_var * (Ji.transpose() * r);
+                        H_cc[vi].topLeftCorner<3, 3>().noalias() += wi * (Ji.transpose() * Ji);
+                        g_c[vi].head<3>().noalias() += wi * (Ji.transpose() * r);
                     }
                     if (vj >= 0) {
-                        H_cc[vj].topLeftCorner<3, 3>().noalias() += rp.inv_var * (Jj.transpose() * Jj);
-                        g_c[vj].head<3>().noalias() += rp.inv_var * (Jj.transpose() * r);
+                        H_cc[vj].topLeftCorner<3, 3>().noalias() += wi * (Jj.transpose() * Jj);
+                        g_c[vj].head<3>().noalias() += wi * (Jj.transpose() * r);
                     }
                     if (vi >= 0 && vj >= 0 && vi != vj) {
-                        rot_cross.push_back({vi, vj, rp.inv_var * (Ji.transpose() * Jj)});
+                        rot_cross.push_back({vi, vj, wi * (Ji.transpose() * Jj)});
                     }
                 }
 
@@ -1113,6 +1213,63 @@ namespace lfs::slam::engine {
                     }
                 }
 
+                // Assemble velocity-eliminated 3-pose IMU preintegration priors (full 6x6 blocks).
+                struct ImuCrossBlock {
+                    int vp, vq;
+                    Eigen::Matrix<double, 6, 6> H_pq;
+                };
+                std::vector<ImuCrossBlock> imu_cross;
+                imu_cross.reserve(imu_triplets.size() * 3);
+                for (const auto& tp : imu_triplets) {
+                    if (!(tp.inv_var > 0.0) ||
+                        tp.pose_a < 0 || size_t(tp.pose_a) >= poses.size() ||
+                        tp.pose_b < 0 || size_t(tp.pose_b) >= poses.size() ||
+                        tp.pose_c < 0 || size_t(tp.pose_c) >= poses.size())
+                        continue;
+                    const SE3& Ta = poses[tp.pose_a].pose_cw;
+                    const SE3& Tb = poses[tp.pose_b].pose_cw;
+                    const SE3& Tc = poses[tp.pose_c].pose_cw;
+                    const Eigen::Vector3d r =
+                        tp.alpha_a * Ta.center() + tp.alpha_b * Tb.center() + tp.alpha_c * Tc.center() +
+                        Ta.R.transpose() * tp.v_a + Tb.R.transpose() * tp.v_b + Tc.R.transpose() * tp.v_c -
+                        tp.g_term;
+                    double wi = tp.inv_var;
+                    if (tp.huber_delta > 0.0) {
+                        const double e2 = tp.inv_var * r.squaredNorm();
+                        double rho = 0.0, w = 1.0;
+                        huberLoss(e2, tp.huber_delta * tp.huber_delta, rho, w);
+                        wi = w * tp.inv_var;
+                    }
+                    const std::array<int, 3> vs{pose_to_var[tp.pose_a], pose_to_var[tp.pose_b], pose_to_var[tp.pose_c]};
+                    const std::array<const SE3*, 3> Ts{&Ta, &Tb, &Tc};
+                    const std::array<double, 3> alphas{tp.alpha_a, tp.alpha_b, tp.alpha_c};
+                    const std::array<Eigen::Vector3d, 3> vecs{tp.v_a, tp.v_b, tp.v_c};
+                    std::array<Eigen::Matrix<double, 3, 6>, 3> Js;
+                    for (int k = 0; k < 3; ++k) {
+                        if (vs[k] < 0)
+                            continue;
+                        const Eigen::Matrix3d Rt = Ts[k]->R.transpose();
+                        Js[k].leftCols<3>() = Rt * skew(vecs[k]);
+                        Js[k].rightCols<3>() = -alphas[k] * Rt;
+                        H_cc[vs[k]].noalias() += wi * (Js[k].transpose() * Js[k]);
+                        g_c[vs[k]].noalias() += wi * (Js[k].transpose() * r);
+                    }
+                    for (int p = 0; p < 3; ++p) {
+                        if (vs[p] < 0)
+                            continue;
+                        for (int q = p + 1; q < 3; ++q) {
+                            if (vs[q] < 0)
+                                continue;
+                            const Eigen::Matrix<double, 6, 6> H_pq = wi * (Js[p].transpose() * Js[q]);
+                            if (vs[p] == vs[q]) {
+                                H_cc[vs[p]].noalias() += H_pq + H_pq.transpose();
+                            } else {
+                                imu_cross.push_back({vs[p], vs[q], H_pq});
+                            }
+                        }
+                    }
+                }
+
                 t_asm += std::chrono::duration<double>(std::chrono::steady_clock::now() - ta0).count();
 
                 // LM damping trials
@@ -1128,6 +1285,7 @@ namespace lfs::slam::engine {
                     if (over_budget())
                         break;
                     ++total_trials;
+                    bool trial_used_pcg = false;
 
                     Eigen::VectorXd rhs = Eigen::VectorXd::Zero(cam_dim);
                     for (int vc = 0; vc < n_var; ++vc)
@@ -1235,6 +1393,10 @@ namespace lfs::slam::engine {
                         for (const auto& dc : dist_cross) {
                             S.block<3, 3>(6 * dc.va + 3, 6 * dc.vb + 3) += dc.H_ab;
                             S.block<3, 3>(6 * dc.vb + 3, 6 * dc.va + 3) += dc.H_ab.transpose();
+                        }
+                        for (const auto& ic : imu_cross) {
+                            S.block<6, 6>(6 * ic.vp, 6 * ic.vq) += ic.H_pq;
+                            S.block<6, 6>(6 * ic.vq, 6 * ic.vp) += ic.H_pq.transpose();
                         }
                         if (points.size() >= 256) {
                             tbb::combinable<DenseSchurAccum> tls([&] {
@@ -1481,6 +1643,17 @@ namespace lfs::slam::engine {
                                     sparse_blocks[bi].bottomRightCorner<3, 3>().noalias() += dc.H_ab.transpose();
                             }
                         }
+                        for (const auto& ic : imu_cross) {
+                            const int lo = std::min(ic.vp, ic.vq);
+                            const int hi = std::max(ic.vp, ic.vq);
+                            const int32_t bi = lookup_block(lo, hi);
+                            if (bi >= 0) {
+                                if (ic.vp < ic.vq)
+                                    sparse_blocks[bi].noalias() += ic.H_pq;
+                                else
+                                    sparse_blocks[bi].noalias() += ic.H_pq.transpose();
+                            }
+                        }
 
                         bool solved = false;
                         bool reject_indefinite = false;
@@ -1583,6 +1756,7 @@ namespace lfs::slam::engine {
                                         pcg_x.allFinite()) {
                                         delta_c = pcg_x;
                                         solved = true;
+                                        trial_used_pcg = true;
                                         ++pcg_solves;
                                     }
                                 }
@@ -1590,9 +1764,9 @@ namespace lfs::slam::engine {
                         }
 
                         if (reject_indefinite) {
-                            t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                            reject_trial();
-                            continue;
+                            // If PCG hit an indefinite/poorly preconditioned direction, retry exact LDLT at same lambda.
+                            iter_use_pcg = false;
+                            reject_indefinite = false;
                         }
 
                         if (!solved) {
@@ -1747,6 +1921,11 @@ namespace lfs::slam::engine {
                             }
                         }
                         break;
+                    }
+                    if (trial_used_pcg) {
+                        // Inexact PCG step did not decrease cost; retry exact LDLT at the same lambda before damping.
+                        iter_use_pcg = false;
+                        continue;
                     }
                     reject_trial();
                 }

@@ -81,7 +81,7 @@ namespace lfs::slam::engine {
         SE3 pose_cw;
         size_t features = 0;
         size_t inliers = 0;
-        std::array<size_t, 2> sensor_inliers{0, 0};
+        std::vector<size_t> sensor_inliers{0, 0};
         double rmse_px = 0.0;
         double motion_track_ms = 0.0;
         double local_map_search_ms = 0.0;
@@ -104,8 +104,9 @@ namespace lfs::slam::engine {
         TrackingMetrics processFrame(FrameData& frame);
 
         // Transition to a new independent video clip inside the same unified map.
-        // Drains pending mapping/loop work from the previous clip, resets frame-to-frame
-        // continuity without clearing the map, and optionally registers a monocular
+        // Non-blocking: allows pending async mapping/loop work from the previous clip to
+        // continue draining in the background while immediately resetting foreground
+        // continuity without clearing the map, and optionally registering a monocular
         // calibration for the new clip (returning its camera index in CameraModel).
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr);
 
@@ -159,6 +160,7 @@ namespace lfs::slam::engine {
         bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr);
         bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
         void runEarlyMonoIntrinsicsCalibration();
+        bool runEarlyViMetricRescale();
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
         void insertKeyframe(FrameData& frame);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
@@ -199,8 +201,10 @@ namespace lfs::slam::engine {
         void resumeMapper();
         void drainOrdered();
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
-                                         std::vector<DeferredLoopSeed>* loop_seeds = nullptr);
+                                         std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
+                                         double reproj_gate_px = 3.5);
         size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
+        size_t retriangulateAndFilterMap();
 
         CameraModel camera_;
         EngineConfig config_;
@@ -310,6 +314,19 @@ namespace lfs::slam::engine {
         CachedGimbalAnchor live_gimbal_anchor_;
         bool early_mono_calibrated_ = false;
         int early_mono_calib_passes_ = 0;
+        bool early_vi_rescaled_ = false;
+        size_t next_early_vi_kf_attempt_ = 25;
+        struct LiveViState {
+            bool valid = false;
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            double gyro_med_deg = 0.15;
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
+            Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        };
+        LiveViState live_vi_state_;
     };
 
 } // namespace lfs::slam::engine

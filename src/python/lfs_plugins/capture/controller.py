@@ -118,6 +118,8 @@ class CaptureController(SlamHandoffMixin):
             self._ready_frame = None
         self.capture_path = ""
         self.resolved_slam_path = ""
+        self.calibration_path = ""
+        self.dropped_mask_paths: list[str] = []
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
         self.stage = 1
@@ -201,6 +203,7 @@ class CaptureController(SlamHandoffMixin):
         self.session = None
         self.publisher = None
         self.snap: dict[str, Any] = {}
+        self.slam_fps: float = 30.0
         self.slam_phase = "ready"
         self.slam_revision = -1
         self.next_publish = 0.0
@@ -244,6 +247,17 @@ class CaptureController(SlamHandoffMixin):
         self.handoff_t = 0.0
         self.settle: dict[str, Any] | None = None
         self.final_bounds = None
+
+        # Pre-dataset sharp & spatially clever frame selection (user-adjustable before Train 3DGS)
+        self.frame_sel_sharp_only: bool = True
+        self.frame_sel_min_sharpness_pct: float = 80.0
+        self.frame_sel_spatial: bool = True
+        self.frame_sel_max_overlap_pct: float = 70.0
+        self.frame_sel_max_frames: int = 0
+        self.frame_proposal: dict[str, Any] | None = None
+        self._proposal_future = None
+        self._proposal_seq: int = 0
+        self._proposal_inflight_seq: int = 0
 
     def touch(self, rail: bool = True, timeline: bool = True) -> None:
         if rail and self.rail_handle is not None:
@@ -345,17 +359,62 @@ class CaptureController(SlamHandoffMixin):
         return len(self.clips) - 1
 
     def open(self, path: str | Sequence[str], *, initial_stage: int = 1, auto_start: bool = False,
-             output_path: str = "") -> None:
+             output_path: str = "", calibration_path: str = "",
+             mask_paths: Sequence[str] = ()) -> None:
+        # Allow dropping calibration JSON and/or mask files onto an already-loaded Capture session
+        # without resetting the active video list.
+        has_primary = bool(path) if not isinstance(path, (list, tuple)) else any(str(p).strip() for p in path)
+        if not has_primary and self.capture_path:
+            if calibration_path:
+                self.calibration_path = os.path.abspath(logical_path(str(calibration_path)))
+            if mask_paths:
+                for mp in mask_paths:
+                    if str(mp).strip():
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in self.dropped_mask_paths:
+                            self.dropped_mask_paths.append(nmp)
+            self.touch()
+            return
+
         if self.session is not None and self.snap.get("running"):
             self.stop_slam()
         self.ensure_hooks()
         self.close_capture()
+
+        resolved_calib = os.path.abspath(logical_path(str(calibration_path))) if str(calibration_path or "").strip() else ""
+        resolved_masks: list[str] = [
+            os.path.abspath(logical_path(str(mp)))
+            for mp in (mask_paths or ())
+            if str(mp).strip()
+        ]
 
         multi_paths: list[str] = []
         if isinstance(path, (list, tuple)):
             raw_list = [str(p) for p in path if str(p).strip()]
             if not raw_list:
                 return
+            # Automatically classify mixed multi-camera drops (videos + calibration JSON + masks + folders).
+            classify_fn = getattr(getattr(lf, "slam", None), "classify_capture_drop", None)
+            if callable(classify_fn) and len(raw_list) > 1:
+                try:
+                    bundle = classify_fn(raw_list) or {}
+                    if not resolved_calib and bundle.get("calibration"):
+                        resolved_calib = os.path.abspath(logical_path(str(bundle["calibration"])))
+                    for mp in bundle.get("masks", []) or []:
+                        nmp = os.path.abspath(logical_path(str(mp)))
+                        if nmp not in resolved_masks:
+                            resolved_masks.append(nmp)
+                    b_videos = list(bundle.get("videos", []) or [])
+                    b_mcap = list(bundle.get("mcap", []) or [])
+                    b_seq = list(bundle.get("image_sequences", []) or [])
+                    if b_videos:
+                        raw_list = b_videos
+                    elif b_mcap:
+                        raw_list = b_mcap
+                    elif b_seq:
+                        raw_list = b_seq
+                except Exception:
+                    pass
             if len(raw_list) == 1:
                 norm = os.path.abspath(logical_path(raw_list[0]))
             else:
@@ -389,6 +448,8 @@ class CaptureController(SlamHandoffMixin):
             return
 
         self.capture_path = norm
+        self.calibration_path = resolved_calib
+        self.dropped_mask_paths = resolved_masks
         self.video_paths = list(multi_paths)
         self._cli_output_path = str(output_path or "")
         self._auto_start_after_load = bool(auto_start)
@@ -853,10 +914,125 @@ class CaptureController(SlamHandoffMixin):
         elif mode == "distance":
             self.capture_range.density = lf.capture.CaptureDensityMode.BY_DISTANCE
             self.capture_range.min_distance_m = 0.5
+        elif mode == "sharpest":
+            self.capture_range.density = lf.capture.CaptureDensityMode.SHARPEST_IN_WINDOW
+            self.capture_range.window_seconds = 1.0
         else:
             self.capture_range.density = lf.capture.CaptureDensityMode.ALL
         self._sync_range_fields()
         self.touch()
+
+    def set_slam_fps(self, fps: float) -> None:
+        clamped = float(max(1.0, min(60.0, round(float(fps)))))
+        if abs(clamped - self.slam_fps) < 1e-6:
+            return
+        self.slam_fps = clamped
+        self.touch(timeline=False)
+
+    def frame_selection_dict(self) -> dict[str, Any]:
+        enabled = bool(
+            self.frame_sel_sharp_only
+            or self.frame_sel_spatial
+            or self.frame_sel_max_frames > 0
+        )
+        return {
+            "enabled": enabled,
+            "sharp_only": bool(self.frame_sel_sharp_only),
+            "min_sharpness_ratio": float(self.frame_sel_min_sharpness_pct) / 100.0,
+            "spatial_select": bool(self.frame_sel_spatial),
+            "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
+            "target_max_frames": int(max(0, self.frame_sel_max_frames)),
+        }
+
+    def toggle_frame_sel_sharp_only(self) -> None:
+        self.frame_sel_sharp_only = not self.frame_sel_sharp_only
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def toggle_frame_sel_spatial(self) -> None:
+        self.frame_sel_spatial = not self.frame_sel_spatial
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
+        clamped = float(max(0.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_min_sharpness_pct) < 1e-6:
+            return
+        self.frame_sel_min_sharpness_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_overlap_pct(self, pct: float) -> None:
+        clamped = float(max(20.0, min(100.0, round(float(pct)))))
+        if abs(clamped - self.frame_sel_max_overlap_pct) < 1e-6:
+            return
+        self.frame_sel_max_overlap_pct = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def set_frame_sel_max_frames(self, count: float) -> None:
+        clamped = int(max(0, min(2000, round(float(count)))))
+        if clamped == self.frame_sel_max_frames:
+            return
+        self.frame_sel_max_frames = clamped
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def refresh_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        self._proposal_seq += 1
+        if self._proposal_future is not None and not self._proposal_future.done():
+            return
+        self._submit_frame_proposal()
+
+    def _submit_frame_proposal(self) -> None:
+        if self.session is None or self.slam_phase != "done":
+            return
+        propose_fn = getattr(self.session, "propose_keyframes", None)
+        if not callable(propose_fn):
+            return
+        seq = self._proposal_seq
+        sel = self.frame_selection_dict()
+        self._proposal_inflight_seq = seq
+        if not sel["enabled"]:
+            total = int((self.snap or {}).get("keyframes", 0) or 0)
+            self.frame_proposal = {
+                "total_keyframes": total,
+                "proposed_keyframes": total,
+                "blurry_rejected": 0,
+                "spatial_rejected": 0,
+                "median_sharpness": 0.0,
+            }
+            self._proposal_future = None
+            return
+        fut = self.pool.submit(
+            propose_fn,
+            sharp_only=sel["sharp_only"],
+            min_sharpness_ratio=sel["min_sharpness_ratio"],
+            spatial_select=sel["spatial_select"],
+            max_overlap_pct=sel["max_overlap_pct"],
+            target_max_frames=sel["target_max_frames"],
+        )
+        fut.add_done_callback(lambda _f: lf.ui.request_redraw())
+        self._proposal_future = fut
+
+    def _poll_frame_proposal(self) -> bool:
+        if self._proposal_future is None or not self._proposal_future.done():
+            return False
+        fut, self._proposal_future = self._proposal_future, None
+        try:
+            res = fut.result()
+            if isinstance(res, dict):
+                self.frame_proposal = res
+        except Exception:
+            pass
+        if self._proposal_seq > self._proposal_inflight_seq:
+            self._submit_frame_proposal()
+        return True
 
     def kept_indices(self) -> list[int]:
         if self.frame_count <= 0 or not self.frame_times:
@@ -1279,7 +1455,7 @@ class CaptureController(SlamHandoffMixin):
             self.touch()
 
     def build_mask_spec(self):
-        return mk.build_capture_mask_spec(
+        spec = mk.build_capture_mask_spec(
             enable_lens_circle=bool(self.mask_presets.get("circle", True) and self.is_fisheye),
             enable_rim_occluder=bool(self.mask_presets.get("rim", False) and self.is_fisheye),
             lens_count=self.lens_count,
@@ -1292,6 +1468,17 @@ class CaptureController(SlamHandoffMixin):
             range_jobs=self.mask_range_jobs,
             rim_occluders=self.occluders,
         )
+        dropped = list(getattr(self, "dropped_mask_paths", []) or [])
+        if dropped and spec is not None:
+            for idx, mpath in enumerate(dropped):
+                p = Path(mpath)
+                if p.is_dir() and hasattr(spec, "load_mask_directory"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.load_mask_directory(lens, str(p))
+                elif p.is_file() and hasattr(spec, "set_static_lens_mask_file"):
+                    lens = idx if len(dropped) > 1 else 0
+                    spec.set_static_lens_mask_file(lens, str(p))
+        return spec
 
     def mask_summary(self) -> str:
         parts = []
@@ -1429,6 +1616,7 @@ class CaptureController(SlamHandoffMixin):
                 self.publisher.tick_visuals()
 
         self._update_collapse()
+        changed |= self._poll_frame_proposal()
         self._poll_handoff()
         if self.camera.update():
             changed = True
@@ -1444,6 +1632,7 @@ class CaptureController(SlamHandoffMixin):
             or self.slam_phase in ("starting", "running", "finishing")
             or self.handoff_phase in ("exporting", "loading", "settling")
             or self.export_frames_future is not None
+            or self._proposal_future is not None
         )
         if busy:
             lf.ui.request_redraw()
@@ -1487,7 +1676,10 @@ class CaptureController(SlamHandoffMixin):
             "mask_range_status": dict(self.mask_range_status),
             "tracked_mask_count": self.tracked_mask_count(),
             "slam_phase": self.slam_phase,
+            "slam_fps": self.slam_fps,
             "slam_snapshot_phase": s.get("phase"),
+            "frame_selection": self.frame_selection_dict(),
+            "frame_proposal": dict(self.frame_proposal) if self.frame_proposal else None,
             "slam_state": s.get("state"),
             "slam_color_mode": self.color_mode,
             "slam_cutaway_mode": self.cutaway_mode,

@@ -3,6 +3,7 @@
 #include "depth.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
+#include "gpu_service.hpp"
 #include "moge_depth.hpp"
 #include "moge_orientation.hpp"
 #include "rig_depth_schedule.hpp"
@@ -871,6 +872,7 @@ namespace lfs::slam {
             const size_t count = raw_depth.size();
             out_depth.assign(count, 0.f);
             const bool have_dims = width > 0 && height > 0 && count == size_t(width) * size_t(height);
+            const bool coarse_grid = have_dims && std::max(width, height) <= 720;
             const size_t stride = have_dims ? size_t(width) : 0;
             for (size_t i = 0; i < count; ++i) {
                 const float z = scale * raw_depth[i] + shift;
@@ -885,8 +887,9 @@ namespace lfs::slam {
                     const int x = int(i - size_t(y) * stride);
                     if (is_far && (x < 2 || x >= width - 2 || y < 2 || y >= height - 2))
                         continue;
-                    // Erode 2 px around MoGe sky/invalid boundaries at all depths so flying
-                    // depth-interpolated sky halos along tree branches and rooflines never seed points.
+                    // Erode around MoGe sky/invalid boundaries at all depths so flying depth-interpolated
+                    // sky halos along tree branches and rooflines never seed points; keep angular erosion
+                    // consistent on <=720px working grids so thin distant structures remain intact.
                     const float n1_min = is_far ? kDepthFarFieldNeighbor1MinMask : 0.50f;
                     const float n2_min = is_far ? kDepthFarFieldNeighbor2MinMask : 0.30f;
                     const bool near_invalid_1 =
@@ -896,19 +899,82 @@ namespace lfs::slam {
                         (y + 1 < height && raw_mask[i + stride] < n1_min);
                     if (near_invalid_1)
                         continue;
-                    const bool near_invalid_2 =
-                        (x > 1 && raw_mask[i - 2] < n2_min) ||
-                        (x + 2 < width && raw_mask[i + 2] < n2_min) ||
-                        (y > 1 && raw_mask[i - 2 * stride] < n2_min) ||
-                        (y + 2 < height && raw_mask[i + 2 * stride] < n2_min) ||
+                    const bool near_invalid_diag =
                         (x > 0 && y > 0 && raw_mask[i - stride - 1] < n2_min) ||
                         (x + 1 < width && y > 0 && raw_mask[i - stride + 1] < n2_min) ||
                         (x > 0 && y + 1 < height && raw_mask[i + stride - 1] < n2_min) ||
                         (x + 1 < width && y + 1 < height && raw_mask[i + stride + 1] < n2_min);
+                    const bool near_invalid_2 =
+                        near_invalid_diag ||
+                        (!coarse_grid &&
+                         ((x > 1 && raw_mask[i - 2] < n2_min) ||
+                          (x + 2 < width && raw_mask[i + 2] < n2_min) ||
+                          (y > 1 && raw_mask[i - 2 * stride] < n2_min) ||
+                          (y + 2 < height && raw_mask[i + 2 * stride] < n2_min)));
                     if (near_invalid_2)
                         continue;
                 }
                 out_depth[i] = z;
+            }
+            // Reject steep foreground/background occlusion cliffs (flying depth veils between
+            // foreground silhouettes and background road/sky) while leaving fine 3-px surface checks
+            // to fuse_kernel so thin frame tubes and foliage are never double-eroded.
+            if (have_dims && width >= 5 && height >= 5) {
+                const float kDepthJumpRejectRel = coarse_grid ? 0.14f : 0.10f;
+                const float kDepthJumpDilateRel = coarse_grid ? 0.22f : 0.16f;
+                std::vector<uint8_t> edge_flag(count, 0);
+                for (int y = 1; y < height - 1; ++y) {
+                    const size_t row = size_t(y) * stride;
+                    for (int x = 1; x < width - 1; ++x) {
+                        const size_t i = row + size_t(x);
+                        const float z = out_depth[i];
+                        if (!(z > 0.f))
+                            continue;
+                        const float zl = out_depth[i - 1];
+                        const float zr = out_depth[i + 1];
+                        const float zu = out_depth[i - stride];
+                        const float zd = out_depth[i + stride];
+                        float max_rel = 0.f;
+                        const auto check_nbr = [&](float zn) {
+                            if (zn > 0.f) {
+                                const float rel = std::abs(z - zn) / std::min(z, zn);
+                                if (rel > max_rel)
+                                    max_rel = rel;
+                            }
+                        };
+                        check_nbr(zl);
+                        check_nbr(zr);
+                        check_nbr(zu);
+                        check_nbr(zd);
+                        // Also catch 2-pixel smooth interpolation ramps spanning a depth cliff.
+                        if (zl > 0.f && zr > 0.f) {
+                            const float span_rel = std::abs(zr - zl) / std::min(zl, zr);
+                            if (span_rel > 2.0f * kDepthJumpRejectRel)
+                                max_rel = std::max(max_rel, 0.5f * span_rel);
+                        }
+                        if (zu > 0.f && zd > 0.f) {
+                            const float span_rel = std::abs(zd - zu) / std::min(zu, zd);
+                            if (span_rel > 2.0f * kDepthJumpRejectRel)
+                                max_rel = std::max(max_rel, 0.5f * span_rel);
+                        }
+                        if (max_rel > kDepthJumpDilateRel)
+                            edge_flag[i] = 2;
+                        else if (max_rel > kDepthJumpRejectRel)
+                            edge_flag[i] = 1;
+                    }
+                }
+                for (int y = 1; y < height - 1; ++y) {
+                    const size_t row = size_t(y) * stride;
+                    for (int x = 1; x < width - 1; ++x) {
+                        const size_t i = row + size_t(x);
+                        if (!(out_depth[i] > 0.f))
+                            continue;
+                        if (edge_flag[i] > 0 || edge_flag[i - 1] == 2 || edge_flag[i + 1] == 2 ||
+                            edge_flag[i - stride] == 2 || edge_flag[i + stride] == 2) {
+                            out_depth[i] = 0.f;
+                        }
+                    }
+                }
             }
         }
         struct CachedView {
@@ -1986,7 +2052,13 @@ namespace lfs::slam {
             return false;
         }
         double view_gap(const Snapshot& state, const DepthStepRequest& request) {
-            return depthAdmissionGap(state.duration, request.processed_capture_span);
+            const double base = depthAdmissionGap(state.duration, request.processed_capture_span);
+            if (state.lens_count == 2)
+                return base;
+            const double span = request.processed_capture_span.value_or(state.duration);
+            if (std::isfinite(span) && span > 0.0)
+                return std::max(base, span / 24.0);
+            return base;
         }
 
         Tensor load_rgb_path(const std::filesystem::path& path, int& width, int& height) {
@@ -2390,18 +2462,28 @@ namespace lfs::slam {
                         return fusion[a.index].keyframe_id < fusion[b.index].keyframe_id;
                     };
                     auto best = images.end();
-                    // Slots 4..5 reserve up to 2 diverse wide-baseline or cross-pass revisit neighbors
-                    // so fusion both detects cross-pass ghost sheets and gets real far-field parallax.
-                    if (result[i].size() >= 4 && result[i].size() < 6 && !local_baselines.empty()) {
+                    // Slots 3..6 reserve up to 4 diverse wide-baseline or cross-pass revisit neighbors
+                    // so fusion both kills drifted multi-layer wall copies and catches fake foreground
+                    // discs from oblique viewpoints while still keeping 3 tight local views.
+                    if (result[i].size() >= 3 && result[i].size() < 7 && !local_baselines.empty()) {
                         auto b_copy = local_baselines;
                         const size_t mid = b_copy.size() / 2;
                         std::nth_element(b_copy.begin(), b_copy.begin() + mid, b_copy.end());
-                        const float wide_threshold = std::max(b_copy[mid] * 1.6f, far_baseline_gate);
-                        const size_t min_diverse_agree = std::max<size_t>(4, best_agreement / 8);
+                        const float wide_threshold = std::max(b_copy[mid] * 1.5f, far_baseline_gate);
+                        const size_t min_diverse_agree = std::max<size_t>(4, best_agreement / 10);
                         for (auto it = images.begin(); it != images.end(); ++it) {
                             const auto& c = it->second;
                             const bool is_diverse = (c.dt >= kDepthRevisitGapSeconds || c.baseline >= wide_threshold);
                             if (!is_diverse || c.agreement < min_diverse_agree)
+                                continue;
+                            // Spread wide-baseline picks spatially so they don't all cluster at one pose.
+                            float min_sep = std::numeric_limits<float>::infinity();
+                            for (int prev_idx : result[i]) {
+                                const float sep = glm::length(fusion[c.index].center - fusion[size_t(prev_idx)].center);
+                                if (sep < min_sep)
+                                    min_sep = sep;
+                            }
+                            if (min_sep < 0.25f * wide_threshold)
                                 continue;
                             if (best == images.end() ||
                                 c.agreement > best->second.agreement ||
@@ -2652,7 +2734,8 @@ namespace lfs::slam {
         std::filesystem::path weights;
         std::string depth_calibration = "scale";
         std::string depth_view_gate = "permissive";
-        std::optional<core::nn::models::Moge> model;
+        SlamGpuService::MogeLease moge_lease;
+        bool model_ready = false;
         std::unordered_map<uint32_t, CachedView> cache;
         std::unordered_map<uint32_t, std::pair<int, int>> camera_dims_cache;
         std::unordered_map<uint32_t, RefinementCameraContent> refinement_content_hashes;
@@ -2850,62 +2933,23 @@ namespace lfs::slam {
 
         bool ensure_model(const std::stop_token stop,
                           const std::function<void(std::string)>& report_status) {
-            if (model)
+            if (model_ready)
                 return true;
-            const auto default_weights = core::nn::models::defaultMogeWeightsPath();
-            const bool uses_default_cache =
-                weights.empty() ||
-                (!default_weights.empty() &&
-                 weights.lexically_normal() == default_weights.lexically_normal());
-            if (uses_default_cache) {
-                auto prepared = preprocessing::ensure_moge_weights(
-                    true,
-                    [stop] { return stop.stop_requested(); },
-                    [&](const preprocessing::ModelPreparationPhase phase,
-                        const std::uintmax_t done, const std::uintmax_t total) {
-                        if (!report_status)
-                            return;
-                        switch (phase) {
-                        case preprocessing::ModelPreparationPhase::Waiting:
-                            report_status("Waiting for MoGe-3 weights");
-                            break;
-                        case preprocessing::ModelPreparationPhase::Downloading:
-                            if (total > 0) {
-                                const auto pct = static_cast<unsigned>(
-                                    std::min<std::uintmax_t>(100, (done * 100) / total));
-                                report_status(std::format("Downloading MoGe-3 ({}%)", pct));
-                            } else {
-                                report_status("Downloading MoGe-3");
-                            }
-                            break;
-                        case preprocessing::ModelPreparationPhase::Verifying:
-                            report_status("Verifying MoGe-3 weights");
-                            break;
-                        }
-                    });
-                if (!prepared) {
-                    if (stop.stop_requested() || prepared.error().code() == lfs::ErrorCode::Cancelled)
-                        return false;
-                    throw std::runtime_error(std::string(prepared.error().detail()));
-                }
-                if (report_status)
-                    report_status("Loading MoGe-3");
-                auto loaded = core::nn::models::Moge::load(*prepared, Device::CUDA);
-                if (!loaded)
-                    throw std::runtime_error(std::string(loaded.error().detail()));
-                model = std::move(*loaded);
-                return true;
+            if (!moge_lease_held) {
+                moge_lease = SlamGpuService::instance().acquireMogeLease();
+                moge_lease_held = true;
             }
-            if (!lfs::core::native_fs::is_regular_file(weights))
-                throw std::runtime_error("MoGe-3 native weights are missing: " + core::path_to_utf8(weights));
-            if (report_status)
-                report_status("Loading MoGe-3");
-            auto loaded = core::nn::models::Moge::load(weights, Device::CUDA);
-            if (!loaded)
-                throw std::runtime_error(std::string(loaded.error().detail()));
-            model = std::move(*loaded);
-            return true;
+            const bool ok = SlamGpuService::instance().ensureMoge(weights, stop, report_status);
+            model_ready = ok;
+            return ok;
         }
+        void release_model() {
+            model_ready = false;
+            moge_lease = {};
+            moge_lease_held = false;
+            SlamGpuService::instance().releaseIdleResources();
+        }
+        bool moge_lease_held = false;
         void retain_surface(Snapshot& state, DepthStepDiagnostics& diag, bool stale, const std::function<void()>& publish, std::string message) {
             diag.previous_surface_retained = have_surface;
             diag.surface_views = surface_views;
@@ -3515,18 +3559,18 @@ namespace lfs::slam {
                 std::vector<float> measured_z(view.anchor_z.begin(), view.anchor_z.begin() + measured_anchors);
                 const float m_p95 = quantile(measured_z, 0.95);
                 const float m_p50 = quantile(measured_z, 0.5);
-                view.affine_far_mask_depth = m_p95 * 1.45f;
+                view.affine_far_mask_depth = std::max(m_p95 * 1.65f, m_p50 * 3.5f);
                 view.affine_max_depth = has_shift
-                                            ? std::min(m_p95 * 2.2f, m_p50 * 8.0f)
-                                            : std::min(std::max(m_p95 * 3.5f, m_p50 * 11.0f), m_p50 * 20.0f);
+                                            ? std::min(std::max(m_p95 * 4.5f, m_p50 * 12.0f), m_p50 * 24.0f)
+                                            : std::min(std::max(m_p95 * 5.0f, m_p50 * 14.0f), m_p50 * 28.0f);
                 view.affine_min_depth = m_p50 * 0.05f;
             } else {
                 const float a_p90 = quantile(view.anchor_z, 0.90);
                 const float a_p50 = quantile(view.anchor_z, 0.5);
-                view.affine_far_mask_depth = a_p90 * 1.40f;
+                view.affine_far_mask_depth = std::max(a_p90 * 1.55f, a_p50 * 3.0f);
                 view.affine_max_depth = has_shift
-                                            ? std::min(a_p90 * 2.0f, a_p50 * 7.0f)
-                                            : std::min(std::max(a_p90 * 3.0f, a_p50 * 9.0f), a_p50 * 16.0f);
+                                            ? std::min(std::max(a_p90 * 3.5f, a_p50 * 10.0f), a_p50 * 20.0f)
+                                            : std::min(std::max(a_p90 * 4.0f, a_p50 * 12.0f), a_p50 * 24.0f);
                 view.affine_min_depth = a_p50 * 0.05f;
             }
             if (view.learned_raw_payload && !raw_lease)
@@ -3612,6 +3656,38 @@ namespace lfs::slam {
                 }
             return restored;
         }
+        static Tensor downscale_rgb_area_u8(const Tensor& src_in, int dst_w, int dst_h) {
+            const Tensor src = src_in.device() == Device::CPU ? src_in.contiguous() : src_in.cpu().contiguous();
+            const int src_h = int(src.shape()[0]);
+            const int src_w = int(src.shape()[1]);
+            auto dst = Tensor::empty({size_t(dst_h), size_t(dst_w), size_t{3}}, Device::CPU, DataType::UInt8);
+            const auto* sp = src.ptr<uint8_t>();
+            auto* dp = dst.ptr<uint8_t>();
+            for (int y = 0; y < dst_h; ++y) {
+                const int y0 = (y * src_h) / dst_h;
+                const int y1 = std::min(src_h, std::max(y0 + 1, ((y + 1) * src_h) / dst_h));
+                for (int x = 0; x < dst_w; ++x) {
+                    const int x0 = (x * src_w) / dst_w;
+                    const int x1 = std::min(src_w, std::max(x0 + 1, ((x + 1) * src_w) / dst_w));
+                    uint32_t r = 0, g = 0, b = 0, n = 0;
+                    for (int sy = y0; sy < y1; ++sy) {
+                        const uint8_t* row = sp + (size_t(sy) * size_t(src_w) + size_t(x0)) * 3;
+                        for (int sx = x0; sx < x1; ++sx, row += 3) {
+                            r += row[0];
+                            g += row[1];
+                            b += row[2];
+                            ++n;
+                        }
+                    }
+                    uint8_t* out = dp + (size_t(y) * size_t(dst_w) + size_t(x)) * 3;
+                    const uint32_t half = n >> 1;
+                    out[0] = uint8_t((r + half) / n);
+                    out[1] = uint8_t((g + half) / n);
+                    out[2] = uint8_t((b + half) / n);
+                }
+            }
+            return dst;
+        }
         void infer_into(CachedView& view, const CameraSample& camera, const Snapshot& state, const DepthStepRequest& req) {
             const auto began = std::chrono::steady_clock::now();
             revise_input(view);
@@ -3621,10 +3697,26 @@ namespace lfs::slam {
             view.observed_predictions.clear();
             view.fusion_depth_cpu = {};
             view.fusion_depth_revision = 0;
+            view.rgb_compressed.reset();
+            view.rgb_compressed_width = 0;
+            view.rgb_compressed_height = 0;
+            view.rgb_uncompressed_bytes = 0;
             int width = 0, height = 0;
             auto raw = rgb_for(camera, req, width, height);
             view.source_rgb = raw.contiguous();
             view.source_rgb_hash = tensor_content_hash(view.source_rgb);
+            // Monocular views evicted to full-resolution JPEGs on disk would otherwise run MoGe upsampling,
+            // undistortion, MVS NCC, and voxel fusion at 9x native pixel count. Keep every monocular depth
+            // view at uniform <=640px working resolution (matching live preview thumbnails) while keeping
+            // calibrated rig/LiDAR paths untouched.
+            if (!camera.depth_rectified && std::max(width, height) > 640) {
+                constexpr int kMonoDepthMaxDim = 640;
+                const int dst_w = width >= height ? kMonoDepthMaxDim : std::max(2, (width * kMonoDepthMaxDim) / height);
+                const int dst_h = width >= height ? std::max(2, (height * kMonoDepthMaxDim) / width) : kMonoDepthMaxDim;
+                view.source_rgb = downscale_rgb_area_u8(view.source_rgb, dst_w, dst_h);
+                width = dst_w;
+                height = dst_h;
+            }
             view.calibration = calibration_signature(state, camera);
             const auto& calibration = view.calibration;
             const unsigned quarter = calibration.quarter_turns;
@@ -3684,16 +3776,19 @@ namespace lfs::slam {
                 model_input = oriented_raw.to(Device::CUDA, stream).to(DataType::Float32).div(255.f).permute({2, 0, 1}).contiguous();
                 view.rgb = view.source_rgb;
             }
-            auto output = model->forward(model_input.unsqueeze(0), req.depth_tokens);
-            if (!output)
-                throw std::runtime_error(std::string(output.error().detail()));
-            auto point_head = output->points.contiguous().to(Device::CPU, stream);
-            auto mask = output->mask.contiguous().to(Device::CPU, stream);
-            auto metric_scale = output->metric_scale.contiguous().to(Device::CPU, stream);
-            view.normal = output->normal.contiguous().to(Device::CPU, stream);
-            const auto status = cudaStreamSynchronize(stream);
-            if (status != cudaSuccess)
-                throw std::runtime_error(cudaGetErrorString(status));
+            // For monocular depth at <=640px working resolution, 1200 ViT tokens (~560x420 encoder grid)
+            // preserves sharp far-field structures while running ~2x faster than 1800 tokens. Explicit
+            // non-default depth_tokens overrides and calibrated rig views keep their requested token count.
+            const int effective_tokens =
+                (!camera.depth_rectified && req.depth_tokens == core::nn::models::kMogeProductionTokens)
+                    ? 1200
+                    : req.depth_tokens;
+            auto moge_res = SlamGpuService::instance().inferMoge(
+                MogeInferRequest{weights, std::move(model_input), effective_tokens, {}, {}});
+            auto point_head = std::move(moge_res.points_cpu);
+            auto mask = std::move(moge_res.mask_cpu);
+            view.normal = std::move(moge_res.normal_cpu);
+            const float moge_scale_val = moge_res.metric_scale;
             const size_t count = size_t(view.width) * view.height;
             view.raw_depth.resize(count);
             view.mask.resize(count);
@@ -3728,7 +3823,7 @@ namespace lfs::slam {
                     }
                 }
             }
-            view.moge_metric_scale = metric_scale.ptr<float>()[0];
+            view.moge_metric_scale = moge_scale_val;
             view.moge_calibration = recoverUprightMogeDepthShift(
                 {point_head.ptr<float>(), count * 3}, {mask.ptr<float>(), count},
                 domain ? std::span<const uint8_t>(domain, count) : std::span<const uint8_t>{},
@@ -3892,7 +3987,8 @@ namespace lfs::slam {
                     }
                 }
                 view.camera.image_rgb = {};
-                if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty()) {
+                if (!view.camera.depth_image_path.empty() || !view.camera.depth_fusion_image_path.empty() ||
+                    !view.camera.image_path.empty()) {
                     if (view.source_rgb.is_valid()) {
                         view.source_rgb = {};
                         dropped = true;
@@ -4014,8 +4110,9 @@ namespace lfs::slam {
                     ++it;
             }
         }
-        void refine_learned_depth(std::vector<CachedView*>& accepted, const Snapshot& state, const DepthStepRequest& request,
-                                  DepthStepDiagnostics& diag, bool finishing_drain, double source_time, std::stop_token stop) {
+        void refine_learned_depth(std::vector<CachedView*>& accepted, Snapshot& state, const DepthStepRequest& request,
+                                  DepthStepDiagnostics& diag, bool finishing_drain, double source_time, std::stop_token stop,
+                                  const std::function<void()>& ping = {}) {
             if (!refinement_content_hashes.empty() && (finishing_drain || request.drain || (diag.map_version & 7u) == 0u))
                 prune_refinement_content_hashes(state);
             const auto view_rgb_path = [](const CachedView& view) -> std::filesystem::path {
@@ -4084,9 +4181,10 @@ namespace lfs::slam {
             const auto source_for_camera = [this](const CameraSample& camera) {
                 auto rgb = camera.image_rgb;
                 const bool resident = rgb.is_valid();
-                if (!rgb.is_valid() && !camera.depth_image_path.empty()) {
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
+                if (!rgb.is_valid() && !disk_path.empty()) {
                     int width = 0, height = 0;
-                    rgb = load_cached_rgb_path(camera.id, camera.depth_image_path, width, height);
+                    rgb = load_cached_rgb_path(camera.id, disk_path, width, height);
                 }
                 if (!rgb.is_valid() || rgb.ndim() != 3)
                     return LearnedDepthRefineSource{};
@@ -4096,8 +4194,8 @@ namespace lfs::slam {
                     content.image = {};
                 const uint64_t hash = resident
                                           ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
-                                          : (!camera.depth_image_path.empty()
-                                                 ? file_path_identity_hash(camera.depth_image_path, width, height)
+                                          : (!disk_path.empty()
+                                                 ? file_path_identity_hash(disk_path, width, height)
                                                  : tensor_content_hash(rgb));
                 LearnedDepthRefineSource source{std::move(rgb), width, height,
                                                 float(camera.fx), float(camera.fy), float(camera.cx), float(camera.cy),
@@ -4123,7 +4221,8 @@ namespace lfs::slam {
                     height = int(camera.image_rgb.shape()[0]);
                     return true;
                 }
-                if (camera.depth_image_path.empty())
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
+                if (disk_path.empty())
                     return false;
                 if (camera.image_width > 0 && camera.image_height > 0) {
                     width = camera.image_width;
@@ -4135,7 +4234,7 @@ namespace lfs::slam {
                     height = cached->second.second;
                     return true;
                 }
-                const auto info = core::get_image_info(camera.depth_image_path);
+                const auto info = core::get_image_info(disk_path);
                 const int file_width = std::get<0>(info), file_height = std::get<1>(info);
                 if (file_width <= 0 || file_height <= 0)
                     return false;
@@ -4146,10 +4245,11 @@ namespace lfs::slam {
             };
             const auto geometry_for_camera = [this](const CameraSample& camera, int width, int height) {
                 auto& content = refinement_content_hashes[camera.id];
+                const auto& disk_path = !camera.depth_image_path.empty() ? camera.depth_image_path : camera.image_path;
                 const uint64_t rgb_hash = camera.image_rgb.is_valid()
                                               ? hash_resident_cpu_tensor(camera.image_rgb, content.image)
-                                              : (!camera.depth_image_path.empty()
-                                                     ? file_path_identity_hash(camera.depth_image_path, width, height)
+                                              : (!disk_path.empty()
+                                                     ? file_path_identity_hash(disk_path, width, height)
                                                      : uint64_t(0));
                 LearnedDepthRefineSource source{{},
                                                 width,
@@ -4197,9 +4297,11 @@ namespace lfs::slam {
                 return source;
             };
             std::unordered_map<uint32_t, CameraSample> pool_cameras;
+            std::unordered_map<uint32_t, const CachedView*> mono_pool_views;
             std::unordered_map<uint32_t, LearnedDepthRefineSource> camera_sources;
             std::vector<uint32_t> catalog_ids;
             std::unordered_set<uint32_t> camera_rgb_ready;
+            std::vector<uint32_t> mono_rgb_lru;
             std::unordered_set<uint32_t> camera_unusable;
             std::unordered_map<uint32_t, LearnedDepthRefineSource> view_sources;
             std::unordered_set<uint32_t> required_sources;
@@ -4256,7 +4358,7 @@ namespace lfs::slam {
                     if (camera.id == UINT32_MAX || !std::isfinite(camera.timestamp))
                         continue;
                     if (!camera.depth_rectified ||
-                        ((!camera.image_rgb.is_valid() && camera.depth_image_path.empty()) || !(camera.fx > 0) || !(camera.fy > 0) ||
+                        ((!camera.image_rgb.is_valid() && camera.depth_image_path.empty() && camera.image_path.empty()) || !(camera.fx > 0) || !(camera.fy > 0) ||
                          !std::isfinite(camera.fx) || !std::isfinite(camera.fy) || !std::isfinite(camera.cx) || !std::isfinite(camera.cy)))
                         continue;
                     bool valid_pose = std::abs(glm::determinant(camera.rotation) - 1) <= 1e-3;
@@ -4276,19 +4378,48 @@ namespace lfs::slam {
                     camera_sources.emplace(camera.id, geometry_for_camera(camera, width, height));
                     catalog_ids.push_back(camera.id);
                 }
+                if (finishing_drain || request.drain) {
+                    for (const auto* view : accepted) {
+                        if (!view || view->camera.depth_rectified || view->id == UINT32_MAX ||
+                            pool_cameras.contains(view->id) || !view_has_refinable_rgb(*view))
+                            continue;
+                        bool valid_pose = std::abs(glm::determinant(view->camera.rotation) - 1) <= 1e-3;
+                        for (int column = 0; column < 3; ++column) {
+                            valid_pose = valid_pose && std::isfinite(view->camera.center[column]);
+                            for (int row = 0; row < 3; ++row)
+                                valid_pose = valid_pose && std::isfinite(view->camera.rotation[column][row]);
+                        }
+                        if (!valid_pose)
+                            continue;
+                        pool_cameras.emplace(view->id, view->camera);
+                        mono_pool_views.emplace(view->id, view);
+                        camera_sources.emplace(view->id, geometry_for_view(*view));
+                        catalog_ids.push_back(view->id);
+                    }
+                }
             };
             const auto materialize_camera = [&](uint32_t id) {
                 ensure_catalog();
                 if (camera_unusable.contains(id))
                     return false;
-                if (camera_rgb_ready.contains(id))
+                if (camera_rgb_ready.contains(id)) {
+                    if (mono_pool_views.contains(id)) {
+                        std::erase(mono_rgb_lru, id);
+                        mono_rgb_lru.push_back(id);
+                    }
                     return true;
-                const auto camera = pool_cameras.find(id);
-                if (camera == pool_cameras.end()) {
-                    camera_unusable.insert(id);
-                    return false;
                 }
-                LearnedDepthRefineSource loaded = source_for_camera(camera->second);
+                LearnedDepthRefineSource loaded;
+                if (const auto mono_it = mono_pool_views.find(id); mono_it != mono_pool_views.end()) {
+                    loaded = source_for(*mono_it->second);
+                } else {
+                    const auto camera = pool_cameras.find(id);
+                    if (camera == pool_cameras.end()) {
+                        camera_unusable.insert(id);
+                        return false;
+                    }
+                    loaded = source_for_camera(camera->second);
+                }
                 if (!usable_source_rgb(loaded)) {
                     camera_unusable.insert(id);
                     return false;
@@ -4300,6 +4431,21 @@ namespace lfs::slam {
                 }
                 camera_sources[id] = std::move(loaded);
                 camera_rgb_ready.insert(id);
+                if (mono_pool_views.contains(id)) {
+                    mono_rgb_lru.push_back(id);
+                    constexpr size_t kMaxMaterializedMonoRgb = 24;
+                    if (mono_rgb_lru.size() > kMaxMaterializedMonoRgb) {
+                        const uint32_t evict_id = mono_rgb_lru.front();
+                        mono_rgb_lru.erase(mono_rgb_lru.begin());
+                        if (evict_id != id) {
+                            if (auto it = camera_sources.find(evict_id); it != camera_sources.end()) {
+                                it->second.rgb = {};
+                                it->second.valid_mask = {};
+                            }
+                            camera_rgb_ready.erase(evict_id);
+                        }
+                    }
+                }
                 return true;
             };
             const auto materialize_view = [&](const CachedView& view) -> const LearnedDepthRefineSource& {
@@ -4318,6 +4464,9 @@ namespace lfs::slam {
                 if ((finishing_drain || request.drain) && spatial_revisit_radius > 0.0 &&
                     glm::length(glm::vec3(camera.center) - ref_geom.center) <= float(spatial_revisit_radius) &&
                     glm::dot(glm::vec3(camera.rotation[2]), ref_geom.rotation[2]) >= 0.25f)
+                    return true;
+                if ((finishing_drain || request.drain) && !camera.depth_rectified &&
+                    glm::dot(glm::vec3(camera.rotation[2]), ref_geom.rotation[2]) >= 0.20f)
                     return true;
                 return false;
             };
@@ -4342,8 +4491,8 @@ namespace lfs::slam {
                     view.rgb_identity = identity;
                     ++view.rgb_revision;
                 }
-                if (request.learned_depth_refinement && view.camera.depth_rectified && view.rgb.is_valid() &&
-                    (finishing_drain || request.drain || rgb_changed || view.rgb_hash == 0))
+                if (request.learned_depth_refinement && (view.camera.depth_rectified || finishing_drain || request.drain) &&
+                    view.rgb.is_valid() && (finishing_drain || request.drain || rgb_changed || view.rgb_hash == 0))
                     view.rgb_hash = hash_resident_cpu_tensor(view.rgb, content.view_rgb);
             }
             const auto refine_began = std::chrono::steady_clock::now();
@@ -4362,8 +4511,9 @@ namespace lfs::slam {
                 record.keyframe_id = view->id;
                 record.source_time = source_time;
                 record.map_version = diag.map_version;
-                if (!view->camera.depth_rectified || !view_has_refinable_rgb(*view)) {
-                    record.reason = view->camera.depth_rectified ? "missing_rgb" : "not_rectified";
+                const bool mono_drain_refinable = !view->camera.depth_rectified && (finishing_drain || request.drain);
+                if ((!view->camera.depth_rectified && !mono_drain_refinable) || !view_has_refinable_rgb(*view)) {
+                    record.reason = (view->camera.depth_rectified || mono_drain_refinable) ? "missing_rgb" : "not_rectified";
                     diag.learned_depth_refinement.push_back(std::move(record));
                     continue;
                 }
@@ -4577,8 +4727,9 @@ namespace lfs::slam {
                     diag.learned_depth_refinement.push_back(std::move(record));
                     continue;
                 }
-                if ((finishing_drain || request.drain) &&
-                    refine_elapsed > (view->learned_refinement_initial_done ? 10.0 : 25.0)) {
+                const double drain_refine_budget =
+                    view->learned_refinement_initial_done ? 10.0 : 25.0;
+                if ((finishing_drain || request.drain) && refine_elapsed > drain_refine_budget) {
                     record.validation_revision = view->learned_refinement_validation_revision;
                     record.reason = "drain_refinement_budget_reached";
                     ++diag.learned_depth_refinement_skipped;
@@ -4650,8 +4801,12 @@ namespace lfs::slam {
                 for (;;) {
                     pool = build_windowed_pool(ref_geom);
                     after = {};
+                    const int refine_max_sources =
+                        view->camera.depth_rectified
+                            ? request.learned_depth_refinement_sources
+                            : std::min(request.learned_depth_refinement_sources, 3);
                     selection = selectLearnedDepthSources(ref_geom, view->learned_refinement_seed, pool, &after,
-                                                          &view->learned_refinement_selection_cache, request.learned_depth_refinement_sources,
+                                                          &view->learned_refinement_selection_cache, refine_max_sources,
                                                           request.learned_depth_refinement_diverse);
                     sources.clear();
                     record.sources.clear();
@@ -4721,6 +4876,14 @@ namespace lfs::slam {
                 if (skip_view)
                     continue;
                 const auto& reference = materialize_view(*view);
+                if (view_sources.size() > 8) {
+                    for (auto it = view_sources.begin(); it != view_sources.end();) {
+                        if (it->first != view->id)
+                            it = view_sources.erase(it);
+                        else
+                            ++it;
+                    }
+                }
                 if (!finishing_drain && !request.drain)
                     ++live_refined_this_step;
                 if (view->learned_refinement_checks++)
@@ -4735,9 +4898,27 @@ namespace lfs::slam {
                 if (is_extra_call)
                     extra_call_issued = true;
                 const auto began = std::chrono::steady_clock::now();
+                if ((finishing_drain || request.drain) && ping) {
+                    state.depth_message = std::format("Refining depth (MVS) {} / {}",
+                                                      diag.learned_depth_refinement_attempts, order.size());
+                    ping();
+                }
                 try {
                     LearnedDepthRefineOptions refine_options;
-                    refine_options.pyramid = request.learned_depth_refinement_pyramid;
+                    if (!view->camera.depth_rectified) {
+                        // Monocular MoGe views (<=640px) run fast single-pass NCC over 9 log-spaced
+                        // levels [-18%, +22%] across up to 3 wide-baseline sources (~0.02s/view) with
+                        // 3.5% inter-source agreement so textured surfaces lock cleanly while
+                        // hallucinated foreground veils fail MVS cleanly.
+                        refine_options.pyramid = false;
+                        refine_options.candidate_count = 9;
+                        refine_options.depth_band_min = 0.82f;
+                        refine_options.depth_band_max = 1.22f;
+                        refine_options.agreement_ratio = 1.035f;
+                        refine_options.cost_gate = 0.56f;
+                    } else {
+                        refine_options.pyramid = request.learned_depth_refinement_pyramid;
+                    }
                     const auto result = refineLearnedDepth(reference, view->learned_refinement_seed,
                                                            view->learned_refinement_seed_normal, sources, refine_options, core::getCurrentCUDAStream());
                     record.seconds = result.seconds;
@@ -4805,8 +4986,12 @@ namespace lfs::slam {
                         }
                     }
                     auto merged_confidence = Tensor::zeros({size_t(view->height), size_t(view->width)}, Device::CPU);
-                    for (size_t pixel = 0; pixel < pixels; ++pixel)
-                        merged_confidence.ptr<float>()[pixel] = staged_witnesses[pixel].first == UINT32_MAX ? 0.f : 1.f;
+                    for (size_t pixel = 0; pixel < pixels; ++pixel) {
+                        if (staged_witnesses[pixel].first != UINT32_MAX)
+                            merged_confidence.ptr<float>()[pixel] = 1.f;
+                        else if (candidate_confidence[pixel] < 0.f)
+                            merged_confidence.ptr<float>()[pixel] = -1.f;
+                    }
                     if (!view->learned_refinement_confidence.is_valid() ||
                         std::memcmp(view->learned_refinement_confidence.data_ptr(), merged_confidence.data_ptr(), merged_confidence.bytes()) != 0)
                         field_changed = true;
@@ -5032,7 +5217,7 @@ namespace lfs::slam {
     const DepthStepDiagnostics& DepthProcessor::last() const { return impl_->last; }
     size_t DepthProcessor::retainedRefinementCaptureBytes() const { return impl_->retained_refinement_capture_bytes(); }
     DepthMemoryAccounting DepthProcessor::memoryAccounting() const { return impl_->memory_accounting(); }
-    bool DepthProcessor::model_loaded() const { return impl_ && impl_->model.has_value(); }
+    bool DepthProcessor::model_loaded() const { return impl_ && impl_->model_ready; }
 
     DepthStepDiagnostics DepthProcessor::process(Snapshot& state, const DepthStepRequest& request_in,
                                                  std::stop_token stop, const std::function<void()>& publish) {
@@ -5091,7 +5276,7 @@ namespace lfs::slam {
                 state.depth_message = std::move(message);
                 ping();
             };
-            if (!p.model)
+            if (!p.model_ready)
                 report_model_status("Loading MoGe-3");
             if (!p.ensure_model(stop, report_model_status)) {
                 state.depth_message = "Depth stopped";
@@ -5609,7 +5794,7 @@ namespace lfs::slam {
         if (request.learned_depth_refinement && !request.defer_fusion && !stop.stop_requested()) {
             const auto began = std::chrono::steady_clock::now();
             NvtxRange refine_range("depth.refine_learned");
-            p.refine_learned_depth(accepted, state, request, diag, global, state.timestamp, stop);
+            p.refine_learned_depth(accepted, state, request, diag, global, state.timestamp, stop, ping);
             diag.learned_depth_refinement_cpu_seconds = std::max(0., std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() - diag.learned_depth_refinement_seconds);
         }
 
@@ -5746,10 +5931,14 @@ namespace lfs::slam {
                     diag.fusion_input_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fuse_began).count();
                     auto candidate_volume = p.volume.forkForUpdate();
                     candidate_volume.map_version = diag.map_version;
+                    if (state.gravity_alignment.available && gravityDirectionValid(state.gravity_alignment.down_map)) {
+                        const glm::dvec3 up = -state.gravity_alignment.down_map;
+                        candidate_volume.setUpHint(glm::vec3(float(up.x), float(up.y), float(up.z)));
+                    }
                     const bool released_old_gpu =
-                        p.volume.hashCapacity() > 0 || (finishing_drain && p.model.has_value());
-                    if (finishing_drain && p.model)
-                        p.model.reset();
+                        p.volume.hashCapacity() > 0 || (finishing_drain && p.model_ready);
+                    if (finishing_drain && p.model_ready)
+                        p.release_model();
                     p.volume.releaseHashStorage();
                     if (finishing_drain)
                         p.volume.clearContributionCache();
@@ -5784,10 +5973,10 @@ namespace lfs::slam {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
                     if (finishing_drain) {
-                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                        const bool released_gpu = p.model_ready || p.volume.hashCapacity() > 0 ||
                                                   p.volume.cachedContributionBytes() > 0;
-                        if (p.model)
-                            p.model.reset();
+                        if (p.model_ready)
+                            p.release_model();
                         p.volume.releaseHashStorage();
                         p.volume.clearContributionCache();
                         if (released_gpu)
@@ -5826,6 +6015,8 @@ namespace lfs::slam {
                         const glm::dvec3 up = -state.gravity_alignment.down_map;
                         consolidation_parameters.up_hint = glm::vec3(float(up.x), float(up.y), float(up.z));
                     }
+                    state.depth_message = "Carving & consolidating surface...";
+                    ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
                     diag.fusion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
                     if (!stop.stop_requested() && result.points.is_valid()) {
@@ -5962,10 +6153,10 @@ namespace lfs::slam {
                     NvtxRange consolidation_range("depth.consolidation");
                     const auto consolidation_began = std::chrono::steady_clock::now();
                     if (finishing_drain) {
-                        const bool released_gpu = p.model.has_value() || p.volume.hashCapacity() > 0 ||
+                        const bool released_gpu = p.model_ready || p.volume.hashCapacity() > 0 ||
                                                   p.volume.cachedContributionBytes() > 0;
-                        if (p.model)
-                            p.model.reset();
+                        if (p.model_ready)
+                            p.release_model();
                         p.volume.releaseHashStorage();
                         p.volume.clearContributionCache();
                         if (released_gpu)
@@ -6004,8 +6195,39 @@ namespace lfs::slam {
                         const glm::dvec3 up = -state.gravity_alignment.down_map;
                         consolidation_parameters.up_hint = glm::vec3(float(up.x), float(up.y), float(up.z));
                     }
+                    state.depth_message = "Carving & consolidating surface...";
+                    ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
                     diag.fusion_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
+                    double refine_sup_sum = 0.0;
+                    size_t refine_sup_n = 0;
+                    for (const auto& rec : diag.learned_depth_refinement) {
+                        if (rec.refined) {
+                            refine_sup_sum += rec.supported_fraction;
+                            ++refine_sup_n;
+                        }
+                    }
+                    const double refine_sup_pct = refine_sup_n > 0 ? (100.0 * refine_sup_sum / double(refine_sup_n)) : 0.0;
+                    LOG_INFO("Final depth consolidation: {} pts from {} views (graph={}, refine_attempts={} [mean_sup={:.1f}%], anchor_dep={}, see_through_rm={}, tube_rm={}, minor_rm={}, free_rm={}, tube_r={:.4f} [{}], clearance={:.4f}, t_infer={:.2f}s, t_affine={:.2f}s, t_graph={:.2f}s, t_mvs={:.2f}s, t_rebuild={:.2f}s, t_cons={:.2f}s)",
+                             result.points.is_valid() ? result.points.shape()[0] : size_t(0),
+                             accepted.size(),
+                             diag.graph_reason.empty() ? "none" : diag.graph_reason,
+                             diag.learned_depth_refinement_attempts,
+                             refine_sup_pct,
+                             diag.fusion_anchor_deposits,
+                             result.surface_consolidation.carving_see_through_removed,
+                             result.surface_consolidation.carving_tube_removed,
+                             result.surface_consolidation.minor_mode_removed,
+                             result.surface_consolidation.free_space_removed,
+                             result.surface_consolidation.carving_tube_radius,
+                             result.surface_consolidation.carving_tube_radius_source,
+                             result.surface_consolidation.carving_clearance,
+                             diag.inference_seconds,
+                             diag.affine_seconds,
+                             diag.graph_seconds + diag.validation_seconds,
+                             diag.learned_depth_refinement_seconds,
+                             diag.fusion_rebuild_seconds,
+                             result.surface_consolidation.seconds);
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         // store_surface clears rebuild and support counters; preserve them across consolidation.
                         const bool fusion_rebuilt = diag.fusion_rebuilt;
