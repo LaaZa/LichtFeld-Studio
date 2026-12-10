@@ -301,6 +301,8 @@ class PanelOption(enum.Enum):
 
     HIDE_HEADER = 2
 
+    FILL_VIEWPORT = 16
+
 class PollDependency(enum.Enum):
     NONE = 0
 
@@ -2730,7 +2732,9 @@ def set_sequencer_visible(visible: bool) -> None:
     """Set sequencer panel visibility"""
 
 def show_sequencer_export() -> bool:
-    """Open the sequencer and its video export dialog; returns false when video export is unavailable"""
+    """
+    Open the sequencer and its video export dialog; returns false when video export is unavailable
+    """
 
 def is_drag_hovering() -> bool:
     """Check if files are being dragged over the window"""

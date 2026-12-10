@@ -1868,6 +1868,12 @@ namespace lfs::vis {
         if (scene_.cameraRemovalError(id))
             return std::unexpected(std::string(LOC("scene.remove_temporal_camera_group")));
 
+        if (lfs::core::is_skybox_handle(*node)) {
+            if (const auto* trainer = services().trainerOrNull(); trainer && trainer->hasTrainer()) {
+                return std::unexpected("Cannot delete the learned skysphere while training is attached");
+            }
+        }
+
         if (const auto* locked = firstLockedNode(scene_, id)) {
             return std::unexpected(
                 std::format("Cannot delete '{}': node is locked", locked->name));
@@ -4107,7 +4113,6 @@ namespace lfs::vis {
         bool early_stop_skybox_use_lidar = false;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
-        const bool trainer_was_finished = trainer_mgr && trainer_mgr->isFinished();
         if (trainer_mgr) {
             if (trainer_mgr->isPaused()) {
                 if (auto* active_trainer = trainer_mgr->getTrainer()) {
@@ -4126,8 +4131,7 @@ namespace lfs::vis {
                 ppisp = trainer->takePPISP();
                 controller_pool = trainer->takePPISPControllerPool();
             }
-            if (trainer && !trainer_was_finished &&
-                trainer->getParams().optimization.bg_mode == lfs::core::param::BackgroundMode::Skybox) {
+            if (trainer && trainer->skybox_active()) {
                 early_stop_skybox = trainer->skybox_snapshot();
                 early_stop_skybox_use_lidar = trainer->getParams().optimization.use_lidar_priors;
             }
@@ -4177,15 +4181,26 @@ namespace lfs::vis {
         };
         std::vector<PreservedSplatNode> preserved_extra_splats;
         bool has_preserved_background = false;
+        bool skybox_handle_visible = true;
+        bool skybox_handle_locked = false;
         for (const auto* node : scene_.getNodes()) {
-            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT || !node->model) {
+            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT) {
                 continue;
             }
-            if (node->name == lfs::core::kSkyboxBackgroundNodeName) {
+            if (lfs::core::is_skybox_handle(*node)) {
+                skybox_handle_visible = node->visible;
+                skybox_handle_locked = node->locked;
+                continue;
+            }
+            if (!node->model) {
+                continue;
+            }
+            const bool is_bg = lfs::core::is_skybox_background_node_name(node->name);
+            if (is_bg) {
                 has_preserved_background = true;
             }
             preserved_extra_splats.push_back({
-                .name = node->name,
+                .name = is_bg ? std::string(lfs::core::kSkysphereNodeName) : node->name,
                 .model = nullptr,
                 .world_transform = scene_.getWorldTransform(node->id),
                 .visible = node->visible,
@@ -4203,9 +4218,19 @@ namespace lfs::vis {
         // Keep the model owned by the scene until trainer teardown succeeds:
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
+        const auto edit_splat_allocator = makeViewerSplatTensorAllocator();
         for (auto& extra : preserved_extra_splats) {
-            if (auto* node = scene_.getMutableNode(extra.name)) {
+            auto* node = scene_.getMutableNode(extra.name);
+            if (!node && extra.name == lfs::core::kSkysphereNodeName) {
+                node = scene_.getMutableNode(std::string(lfs::core::kLegacySkyboxBackgroundNodeName));
+            }
+            if (node && node->model) {
                 extra.model = std::move(node->model);
+                if (edit_splat_allocator && !lfs::io::splatTensorsRendererReady(*extra.model)) {
+                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*extra.model, edit_splat_allocator); !migrated) {
+                        LOG_WARN("Preserved splat edit-mode migration skipped for '{}': {}", extra.name, migrated.error().format());
+                    }
+                }
             }
         }
         if (motion) {
@@ -4226,9 +4251,8 @@ namespace lfs::vis {
             LOG_ERROR("Edit mode keeps the noise infill: {}", e.what());
         }
 
-        // If the user switched to edit mode before training completed (e.g. from a paused skybox run),
-        // materialize the learned skybox as the separate Background shell node so it is not lost,
-        // and prune any model splats outside the skybox sphere (for both LiDAR and SfM).
+        // Materialize the learned skysphere as a separate Skysphere node alongside the foreground model,
+        // contracting any distant splats smoothly inside the sphere rather than pruning them.
         if (!has_preserved_background && early_stop_skybox &&
             lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
             try {
@@ -4244,52 +4268,52 @@ namespace lfs::vis {
                 if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), shell_opts)) {
                     const auto splat_allocator = makeViewerSplatTensorAllocator();
                     try {
-                        if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, bounds)) {
+                        if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, bounds)) {
                             *splat_data = std::move(*inside);
                             if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
                                 if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
-                                    LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                    LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
                                 }
                             }
                         }
                     } catch (const std::exception& e) {
-                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
                     }
                     if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
                         if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
-                            LOG_WARN("Background shell edit-mode migration skipped: {}", migrated.error().format());
+                            LOG_WARN("Skysphere edit-mode migration skipped: {}", migrated.error().format());
                         }
                     }
                     preserved_extra_splats.push_back({
-                        .name = std::string(lfs::core::kSkyboxBackgroundNodeName),
+                        .name = std::string(lfs::core::kSkysphereNodeName),
                         .model = std::move(bg_shell),
                         .world_transform = old_model_world,
-                        .visible = true,
-                        .locked = false,
+                        .visible = skybox_handle_visible,
+                        .locked = skybox_handle_locked,
                     });
                     has_preserved_background = true;
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("Edit mode skipped skybox shell materialization: {}", e.what());
+                LOG_ERROR("Edit mode skipped skysphere materialization: {}", e.what());
             }
         } else if (has_preserved_background) {
             for (const auto& extra : preserved_extra_splats) {
-                if (extra.name == lfs::core::kSkyboxBackgroundNodeName && extra.model) {
+                if (lfs::core::is_skybox_background_node_name(extra.name) && extra.model) {
                     try {
                         if (const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*extra.model)) {
                             const glm::mat4 model_to_bg = glm::inverse(extra.world_transform) * old_model_world;
-                            if (auto inside = lfs::core::without_splats_outside_skybox(*splat_data, *bounds, model_to_bg)) {
+                            if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, *bounds, model_to_bg)) {
                                 *splat_data = std::move(*inside);
                                 const auto splat_allocator = makeViewerSplatTensorAllocator();
                                 if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
                                     if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
-                                        LOG_WARN("Skybox-pruned edit-mode migration skipped: {}", migrated.error().format());
+                                        LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
                                     }
                                 }
                             }
                         }
                     } catch (const std::exception& e) {
-                        LOG_ERROR("Edit mode keeps unpruned splats outside skybox: {}", e.what());
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
                     }
                     break;
                 }
@@ -4299,6 +4323,11 @@ namespace lfs::vis {
         size_t num_gaussians = splat_data->size();
 
         scene_.clear();
+        if (edit_splat_allocator) {
+            scene_.setCombinedModelAllocator(edit_splat_allocator);
+        }
+        last_skybox_sync_trainer_ = nullptr;
+        last_skybox_sync_revision_ = 0;
         {
             std::lock_guard lock(state_mutex_);
             splat_paths_.clear();
@@ -4354,6 +4383,67 @@ namespace lfs::vis {
 
         op::undoHistory().clear();
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
+    }
+
+    void SceneManager::syncLearnedSkyboxNode() {
+        const auto* trainer_mgr = services().trainerOrNull();
+        const auto* trainer = (trainer_mgr && trainer_mgr->hasTrainer()) ? trainer_mgr->getTrainer() : nullptr;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snap;
+        if (trainer && trainer->skybox_active()) {
+            snap = trainer->skybox_snapshot();
+        }
+        const bool want_handle = snap && lfs::core::skybox_snapshot_is_non_black(*snap);
+        const std::uint64_t snap_revision = want_handle ? snap->revision : 0;
+        const auto* existing = lfs::core::find_skybox_background_node(scene_);
+        const bool has_handle = existing && lfs::core::is_skybox_handle(*existing);
+        const bool has_shell = existing && !has_handle;
+
+        if (trainer == last_skybox_sync_trainer_ &&
+            snap_revision == last_skybox_sync_revision_ &&
+            want_handle == has_handle &&
+            !(trainer && has_shell)) {
+            return;
+        }
+
+        bool mutated = false;
+        if (trainer) {
+            if (want_handle) {
+                if (!has_handle) {
+                    mutated = lfs::core::upsert_skybox_handle_node(scene_) != lfs::core::NULL_NODE;
+                }
+            } else if (has_handle) {
+                scene_.removeNodeById(existing->id, false);
+                mutated = true;
+            }
+        } else if (has_handle) {
+            scene_.removeNodeById(existing->id, false);
+            mutated = true;
+        }
+
+        last_skybox_sync_trainer_ = trainer;
+        last_skybox_sync_revision_ = snap_revision;
+
+        if (mutated) {
+            state::SceneChanged{
+                .mutation_flags = static_cast<std::uint32_t>(core::Scene::MutationType::MODEL_CHANGED)}
+                .emit();
+            if (auto* rm = services().renderingOrNull()) {
+                rm->markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
+            }
+        }
+    }
+
+    bool SceneManager::learnedSkyboxVisible() const {
+        const auto* bg = lfs::core::find_skybox_background_node(scene_);
+        const auto* trainer_mgr = services().trainerOrNull();
+        const bool has_trainer = trainer_mgr && trainer_mgr->hasTrainer();
+        if (has_trainer) {
+            if (bg && lfs::core::is_skybox_handle(*bg)) {
+                return scene_.isNodeEffectivelyVisible(bg->id);
+            }
+            return !(bg && bg->model);
+        }
+        return !(bg && bg->model);
     }
 
     const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
@@ -4542,6 +4632,23 @@ namespace lfs::vis {
                     }
                     return result.contiguous();
                 };
+                const auto as_cuda_u8 = [](const core::Tensor& source) {
+                    core::Tensor result = source.device() == core::Device::CUDA ? source : source.cuda();
+                    if (result.dtype() != core::DataType::UInt8) {
+                        result = result.to(core::DataType::UInt8);
+                    }
+                    return result.contiguous();
+                };
+                const bool all_u8_colors = !parts.empty() && std::all_of(
+                                                                 parts.begin(), parts.end(),
+                                                                 [](const MergedPointCloudCachePart& part) {
+                                                                     return part.colors_dtype == core::DataType::UInt8;
+                                                                 });
+                const core::DataType target_color_dtype =
+                    all_u8_colors ? core::DataType::UInt8 : core::DataType::Float32;
+                const size_t target_point_bytes =
+                    3 * sizeof(float) +
+                    (target_color_dtype == core::DataType::UInt8 ? 3 * sizeof(uint8_t) : 3 * sizeof(float));
                 const auto source_identity_matches = [](const MergedPointCloudCachePart& old,
                                                         const MergedPointCloudCachePart& current) {
                     return old.node_uuid == current.node_uuid &&
@@ -4556,26 +4663,25 @@ namespace lfs::vis {
                                            size_t count) {
                     if (count == 0)
                         return;
-                    const auto means = as_cuda_float(part.source->means)
-                                           .slice(0, source_begin, source_begin + count);
-                    auto colors = as_cuda_float(part.source->colors)
-                                      .slice(0, source_begin, source_begin + count);
-                    if (part.source->colors.dtype() == core::DataType::UInt8) {
-                        colors = colors.mul(1.0f / 255.0f);
-                    }
+                    const auto means = as_cuda_float(
+                        part.source->means.slice(0, source_begin, source_begin + count));
                     means_destination.slice(0, destination_begin, destination_begin + count)
                         .copy_from(means);
-                    colors_destination.slice(0, destination_begin, destination_begin + count)
-                        .copy_from(colors);
-                };
-                const auto make_indices = [&](const std::vector<MergedPointCloudCachePart>& layout) {
-                    std::vector<int> indices;
-                    indices.reserve(offset);
-                    for (size_t slot = 0; slot < layout.size(); ++slot) {
-                        indices.insert(indices.end(), layout[slot].count, static_cast<int>(slot));
+                    const auto src_colors_slice =
+                        part.source->colors.slice(0, source_begin, source_begin + count);
+                    if (colors_destination.dtype() == core::DataType::UInt8 &&
+                        part.source->colors.dtype() == core::DataType::UInt8) {
+                        const auto colors = as_cuda_u8(src_colors_slice);
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
+                    } else {
+                        auto colors = as_cuda_float(src_colors_slice);
+                        if (part.source->colors.dtype() == core::DataType::UInt8) {
+                            colors = colors.mul(1.0f / 255.0f);
+                        }
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
                     }
-                    return std::make_shared<core::Tensor>(
-                        core::Tensor::from_vector(indices, {indices.size()}, core::Device::CPU).cuda());
                 };
                 const auto ensure_merged_view = [&] {
                     if (!cache.merged) {
@@ -4585,7 +4691,8 @@ namespace lfs::vis {
                         cache.merged->means = core::Tensor::zeros(
                             {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
                         cache.merged->colors = core::Tensor::zeros(
-                            {size_t{0}, size_t{3}}, core::Device::CUDA, core::DataType::Float32);
+                            {size_t{0}, size_t{3}}, core::Device::CUDA,
+                            cache.colors_storage.is_valid() ? cache.colors_storage.dtype() : core::DataType::Float32);
                     } else {
                         cache.merged->means = cache.means_storage.slice(0, 0, cache.logical_points);
                         cache.merged->colors = cache.colors_storage.slice(0, 0, cache.logical_points);
@@ -4600,9 +4707,17 @@ namespace lfs::vis {
                     cache.means_storage = core::Tensor::zeros_direct(
                         {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
                     cache.colors_storage = core::Tensor::zeros_direct(
-                        {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
-                    for (const auto& part : parts) {
+                        {capacity, size_t{3}}, capacity, core::Device::CUDA, target_color_dtype);
+                    cache.transform_indices_storage = core::Tensor::zeros_direct(
+                        {capacity}, capacity, core::Device::CUDA, core::DataType::Int32);
+                    for (size_t slot = 0; slot < parts.size(); ++slot) {
+                        const auto& part = parts[slot];
                         copy_node(cache.means_storage, cache.colors_storage, part, 0, part.offset, part.count);
+                        if (part.count > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, part.offset, part.offset + part.count)
+                                .fill_(static_cast<float>(slot));
+                        }
                     }
                     cache.logical_points = total;
                     cache.data_capacity = capacity;
@@ -4613,7 +4728,12 @@ namespace lfs::vis {
                         cache.transforms.push_back(part.world_transform);
                         cache.visibility.push_back(part.visible);
                     }
-                    cache.transform_indices = make_indices(cache.parts);
+                    cache.transform_indices =
+                        total == 0
+                            ? std::make_shared<core::Tensor>(
+                                  core::Tensor::zeros({size_t{0}}, core::Device::CUDA, core::DataType::Int32))
+                            : std::make_shared<core::Tensor>(
+                                  cache.transform_indices_storage.slice(0, 0, total));
                     ++cache.revision;
                     cache.force_full_upload = true;
                     cache.dirty_ranges = total == 0
@@ -4623,14 +4743,16 @@ namespace lfs::vis {
                     ++point_cloud_render_cache_stats_.merge_builds;
                     point_cloud_render_cache_stats_.merge_build_seconds +=
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - merge_begin).count();
-                    const size_t bytes = total * sizeof(float) * 6;
+                    const size_t bytes = total * target_point_bytes;
                     point_cloud_render_cache_stats_.device_bytes_moved += bytes;
                     if (deletion_rebuild) {
                         point_cloud_render_cache_stats_.deletion_rebuild_bytes += bytes;
                     }
                 };
 
-                bool rebuild = !cache.merged || cache.parts.size() != parts.size();
+                bool rebuild = !cache.merged || !cache.transform_indices_storage.is_valid() ||
+                               cache.colors_storage.dtype() != target_color_dtype ||
+                               cache.parts.size() != parts.size();
                 if (!rebuild) {
                     for (size_t i = 0; i < parts.size(); ++i) {
                         if (!source_identity_matches(cache.parts[i], parts[i])) {
@@ -4649,6 +4771,7 @@ namespace lfs::vis {
                     bool data_changed = false;
                     bool layout_changed = false;
                     size_t operation_bytes = 0;
+                    const size_t prev_logical_points = cache.logical_points;
                     size_t layout_dirty_begin = cache.logical_points;
                     std::vector<bool> count_changed(parts.size(), false);
                     for (size_t i = 0; i < parts.size(); ++i)
@@ -4672,7 +4795,9 @@ namespace lfs::vis {
                             core::Tensor new_means = core::Tensor::zeros_direct(
                                 {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
                             core::Tensor new_colors = core::Tensor::zeros_direct(
-                                {capacity, size_t{3}}, capacity, core::Device::CUDA, core::DataType::Float32);
+                                {capacity, size_t{3}}, capacity, core::Device::CUDA, target_color_dtype);
+                            core::Tensor new_indices = core::Tensor::zeros_direct(
+                                {capacity}, capacity, core::Device::CUDA, core::DataType::Int32);
                             for (const auto& old_part : cache.parts) {
                                 if (old_part.count == 0)
                                     continue;
@@ -4685,12 +4810,16 @@ namespace lfs::vis {
                                 new_colors.slice(0, destination, destination + old_part.count)
                                     .copy_from(cache.colors_storage.slice(0, old_part.offset,
                                                                           old_part.offset + old_part.count));
+                                new_indices.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.transform_indices_storage.slice(0, old_part.offset,
+                                                                                     old_part.offset + old_part.count));
                             }
                             cache.means_storage = std::move(new_means);
                             cache.colors_storage = std::move(new_colors);
+                            cache.transform_indices_storage = std::move(new_indices);
                             cache.data_capacity = capacity;
                             cache.force_full_upload = true;
-                            operation_bytes += old_logical_points * sizeof(float) * 6;
+                            operation_bytes += old_logical_points * (target_point_bytes + sizeof(std::int32_t));
                         } else if (suffix_count > 0) {
                             const size_t destination = static_cast<size_t>(
                                 static_cast<std::ptrdiff_t>(suffix_begin) + delta);
@@ -4700,15 +4829,37 @@ namespace lfs::vis {
                             const auto colors_suffix = cache.colors_storage
                                                            .slice(0, suffix_begin, suffix_begin + suffix_count)
                                                            .clone();
+                            const auto indices_suffix = cache.transform_indices_storage
+                                                            .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                            .clone();
                             cache.means_storage.slice(0, destination, destination + suffix_count)
                                 .copy_from(means_suffix);
                             cache.colors_storage.slice(0, destination, destination + suffix_count)
                                 .copy_from(colors_suffix);
-                            operation_bytes += suffix_count * sizeof(float) * 6;
+                            cache.transform_indices_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(indices_suffix);
+                            operation_bytes += suffix_count * (target_point_bytes + sizeof(std::int32_t));
                         }
+                        size_t copy_begin = 0;
+                        if (delta > 0 &&
+                            old.means_ptr == current.means_ptr &&
+                            old.colors_ptr == current.colors_ptr &&
+                            old.means_dtype == current.means_dtype &&
+                            old.colors_dtype == current.colors_dtype) {
+                            if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                copy_begin = std::min(*dirty_begin, old_count);
+                            }
+                        }
+                        const size_t copy_count = current.count - copy_begin;
                         copy_node(cache.means_storage, cache.colors_storage, current,
-                                  0, old.offset, current.count);
-                        operation_bytes += current.count * sizeof(float) * 6;
+                                  copy_begin, old.offset + copy_begin, copy_count);
+                        operation_bytes += copy_count * target_point_bytes;
+                        if (delta > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, old.offset + old_count, old.offset + current.count)
+                                .fill_(static_cast<float>(i));
+                            operation_bytes += static_cast<size_t>(delta) * sizeof(std::int32_t);
+                        }
                         cache.logical_points = static_cast<size_t>(
                             static_cast<std::ptrdiff_t>(old_logical_points) + delta);
                         old.count = current.count;
@@ -4717,7 +4868,7 @@ namespace lfs::vis {
                                 static_cast<std::ptrdiff_t>(parts[j].offset) + delta);
                             cache.parts[j].offset = parts[j].offset;
                         }
-                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset);
+                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset + copy_begin);
                         data_changed = true;
                         layout_changed = true;
                     }
@@ -4734,11 +4885,23 @@ namespace lfs::vis {
                                                      old.means_dtype != current.means_dtype ||
                                                      old.colors_dtype != current.colors_dtype;
                         if (content_changed && current.count > 0 && !count_changed[i]) {
-                            copy_node(cache.means_storage, cache.colors_storage, current,
-                                      0, current.offset, current.count);
-                            cache.dirty_ranges.emplace_back(current.offset, current.count);
-                            operation_bytes += current.count * sizeof(float) * 6;
-                            data_changed = true;
+                            size_t copy_begin = 0;
+                            if (old.means_ptr == current.means_ptr &&
+                                old.colors_ptr == current.colors_ptr &&
+                                old.means_dtype == current.means_dtype &&
+                                old.colors_dtype == current.colors_dtype) {
+                                if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                    copy_begin = std::min(*dirty_begin, current.count);
+                                }
+                            }
+                            if (copy_begin < current.count) {
+                                const size_t copy_count = current.count - copy_begin;
+                                copy_node(cache.means_storage, cache.colors_storage, current,
+                                          copy_begin, current.offset + copy_begin, copy_count);
+                                cache.dirty_ranges.emplace_back(current.offset + copy_begin, copy_count);
+                                operation_bytes += copy_count * target_point_bytes;
+                                data_changed = true;
+                            }
                         }
                     }
 
@@ -4777,8 +4940,16 @@ namespace lfs::vis {
                         cache.visibility[i] = parts[i].visible;
                     }
                     if (layout_changed) {
-                        cache.transform_indices = make_indices(parts);
-                        operation_bytes += offset * sizeof(std::int32_t);
+                        cache.transform_indices =
+                            offset == 0
+                                ? std::make_shared<core::Tensor>(
+                                      core::Tensor::zeros({size_t{0}}, core::Device::CUDA, core::DataType::Int32))
+                                : std::make_shared<core::Tensor>(
+                                      cache.transform_indices_storage.slice(0, 0, offset));
+                        if (offset == prev_logical_points) {
+                            // Equal-net-delta boundary shift between parts: force upload so Vulkan refreshes shifted indices.
+                            cache.force_full_upload = true;
+                        }
                     }
                     if (data_changed) {
                         ++cache.revision;
@@ -5789,6 +5960,9 @@ namespace lfs::vis {
             if (destination &&
                 !core::isSceneNodeParentCompatible(destination->type, scene_.getNodeById(id)->type))
                 return false;
+            if (lfs::core::is_skybox_handle(*scene_.getNodeById(id))) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot move '{}': node is locked", locked->name);
                 return false;
@@ -5909,6 +6083,9 @@ namespace lfs::vis {
             if (scene_.getNodeById(id)->parent_id != parent_id)
                 return false;
         for (const core::NodeId id : ids) {
+            if (const auto* candidate = scene_.getNodeById(id); candidate && lfs::core::is_skybox_handle(*candidate)) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot group '{}': node is locked", locked->name);
                 return false;
@@ -6158,6 +6335,9 @@ namespace lfs::vis {
         const auto* src = scene_.getNodeById(id);
         if (!src)
             return {};
+        if (lfs::core::is_skybox_handle(*src)) {
+            return {};
+        }
         if (const auto* locked = firstLockedNode(scene_, id)) {
             LOG_WARN("Cannot duplicate '{}': node is locked", locked->name);
             return {};
@@ -7377,7 +7557,9 @@ namespace lfs::vis {
                 }
 
                 const size_t selected_count = plan.selection_mask.slice(0, offset, node_end).count_nonzero();
-                if (selected_count == node_size) {
+                // A fully erased sequence frame must retain its playback slot and UUID.
+                const auto* parent = scene_.getNodeById(node->parent_id);
+                if (selected_count == node_size && !(parent && parent->type == core::NodeType::PLY_SEQUENCE)) {
                     plan.removed_node_names.push_back(node->name);
                 } else if (selected_count > 0) {
                     plan.partial_slices.push_back(GaussianDeletionSlice{

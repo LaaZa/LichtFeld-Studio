@@ -13,8 +13,9 @@ from urllib.parse import quote
 import lichtfeld as lf
 
 from ..panels import panel_class
+from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
-from . import controller as controller_mod
+from . import controller as controller_mod, open_capture
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -57,7 +58,10 @@ class CaptureRailPanel(Panel):
     def __init__(self):
         self._handle = None
         self._doc = None
-        self._shelf_sig = None
+        self._clip_drag = None
+        self._clip_focus_path = None
+        self._recent_rows = None
+        self._shelf_built = False
         self._clips_sig = None
         self._thumb_path = ""
 
@@ -66,32 +70,42 @@ class CaptureRailPanel(Panel):
         if model is None:
             return
         st = controller_mod.get
+        model.bind_func("people_range_running", lambda: st()._people_range is not None)
         b = model.bind_func
 
         b("flow_text", self._flow_text)
         b("has_capture", lambda: bool(st().capture_path))
-        b("has_video_capture", lambda: st().source_kind == "video" and st().slam_phase == "ready")
         b("has_multi_video", lambda: len(st().clips) > 1)
         b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
-        b("has_recent", lambda: bool(st().recent_shelf()))
-        b("ready", lambda: st().status[1] == "done")
+        b("has_recent", lambda: bool(self._recent_rows))
+        b("recent_open", lambda: self._recent_rows is not None)
+        b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
+        b("loading", lambda: st().loading)
+        b("can_edit_videos", lambda: st().can_edit_videos())
+        b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
+        b("source_change_blocked", lambda: st().source_change_blocked())
+        b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
+        b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
+        b("ready", lambda: st().status[1] == "done" and not st().loading)
         for n in range(1, 6):
             idx = str(n)
             b("open" + idx, lambda n=n: st().stage == n and st().status[n] != "locked")
             b("done" + idx, lambda n=n: st().status[n] == "done")
             b("locked" + idx, lambda n=n: st().status[n] == "locked")
             b("ready" + idx, lambda n=n: st().status[n] == "ready")
-        b("busy1", lambda: st().status[1] == "busy")
+        b("busy1", lambda: st().loading)
         b("error1", lambda: st().status[1] == "error")
         b("running4", lambda: st().slam_phase in ("starting", "running", "finishing"))
         b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("sum1", self._sum1)
         b("sum2", self._sum2)
-        b("sum3", lambda: st().mask_summary() if st().capture_path else "")
+        b("sum3", lambda: st().mask_summary(all_clips=True) if st().capture_path else "")
         b("sum4", self._sum4)
         b("sum5", self._sum5)
 
         # Stage 1: Source
+        b("source_path", lambda: st().capture_path)
+        b("has_device_thumb", lambda: bool((st().metadata or {}).get("preview_image_path")))
         b("dev_name", self._dev_name)
         b("dev_product", self._dev_product)
         b("dev_serial", self._dev_serial)
@@ -112,44 +126,17 @@ class CaptureRailPanel(Panel):
         b("source_note", self._source_note)
 
         # Stage 2: Range
-        b("in_text", lambda: controller_mod.fmt_clock(st().range_in))
-        b("out_text", lambda: controller_mod.fmt_clock(st().range_out))
-        b("kept_text", self._kept_text)
+        b("range_total", lambda: str(st().frame_count))
+        b("range_selected", lambda: str(st().kept_count()))
         b("suggestion_accepted", lambda: st().suggestion_accepted)
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
         b("suggestion_hint", self._suggestion_hint)
-        b("dens_all", lambda: st().density == "all")
-        b("dens_every2", lambda: st().density == "every2")
-        b("dens_distance", lambda: st().density == "distance")
-        b("dens_sharpest", lambda: st().density == "sharpest")
-        b("range_truth", self._range_truth)
-        b("export_frames_busy", lambda: st().export_frames_future is not None)
+        b("export_frames_busy", lambda: st().loading or st().export_frames_future is not None)
         b("export_frames_status", lambda: st().export_frames_status)
 
         # Stage 3: Unified Mask
-        b("circle_on", lambda: bool(st().mask_presets.get("circle", False)))
-        b("rim_on", lambda: bool(st().mask_presets.get("rim", False)))
-        b("sam_on", lambda: bool(st().mask_presets.get("operator", False)))
-        b("tool_sam", lambda: st().mask_tool == "sam")
-        b("tool_box", lambda: st().mask_tool == "box")
-        b("tool_paint", lambda: st().mask_tool == "paint")
-        b("tool_erase", lambda: st().mask_tool == "erase")
-        b("tool_brushing", lambda: st().mask_tool in ("paint", "erase"))
-        b("scope_static", lambda: st().paint_scope == "static")
-        b("scope_frame", lambda: st().paint_scope == "frame")
-        model.bind("brush_px", lambda: st().brush_px, lambda v: st().set_brush_px(float(v)))
-        b("brush_text", lambda: f"{st().brush_px:.0f} px")
-        model.bind("mask_alpha", lambda: st().mask_alpha, lambda v: st().set_mask_alpha(float(v)))
-        b("alpha_text", lambda: f"{int(round(100.0 * st().mask_alpha))} %")
-        b("overlay_label", lambda: "Hide  M" if st().mask_show else "Show  M")
-        b("has_sam_seed", lambda: bool(st().sam_points or st().sam_boxes or st().tracked_mask_count()))
-        b("track_running", lambda: st()._active_range_job_lens is not None)
-        b("can_track_range", lambda: bool(st().sam_points or st().sam_boxes) and st().slam_phase == "ready")
-        b("track_mask_progress", lambda: str(float(st().mask_range_status.get("progress", 0.0))))
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job_lens is not None)
-        b("sam_ready", lambda: st().sam.phase == "ready" or st().tracked_mask_count() > 0)
-        b("sam_text", self._sam_text)
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
         b("has_second_lens", lambda: st().lens_count > 1)
         b("cov0", lambda: self._cov(0))
         b("cov1", lambda: self._cov(1))
@@ -171,8 +158,13 @@ class CaptureRailPanel(Panel):
         b("slam_msg", self._slam_msg)
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
         b("mask_audit_text", self._mask_audit_text)
-        b("pause_label", lambda: "Resume" if st().snap.get("paused") else "Pause")
-        b("timeline_btn", lambda: "Hide timeline  T" if st().timeline_visible else "Timeline  T")
+        b("pause_label", lambda: lf.ui.tr("slam.resume" if st().snap.get("paused") else "slam.pause"))
+        b("pause_icon", lambda: ("../icon/sequencer/play.png" if st().snap.get("paused")
+                                 else "../icon/sequencer/pause.png"))
+        b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
+        b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
+        b("timeline_tooltip", self._timeline_tooltip)
+        b("timeline_visible", lambda: st().timeline_visible)
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
@@ -210,17 +202,21 @@ class CaptureRailPanel(Panel):
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
         b("handoff_text", self._handoff_text)
-        b("can_train", lambda: st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
+        b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)
         b("handed_off", lambda: st().handoff_phase == "handed_off")
         b("export_note", self._export_note)
 
-        b("has_error", lambda: bool(st().error) or st().frame_preview_failed)
+        b("has_error", lambda: bool(st().error) or st().has_frame_preview_error)
+        b("close_label", lambda: lf.ui.tr("common.close"))
         b("error_text", lambda: st().error or (
-            lf.ui.tr("image_preview.load_failed") if st().frame_preview_failed else ""
+            lf.ui.tr("capture.err_frame_preview_unavailable") if st().has_frame_preview_error else ""
         ))
 
         events = {
+            "add_video_folder": lambda: st().add_video_folder(),
+            "toggle_recent": self._toggle_recent,
+            "dismiss_error": lambda: st().dismiss_error(),
             "stage1": lambda: st().open_stage(1),
             "stage2": lambda: st().open_stage(2),
             "stage3": lambda: st().open_stage(3),
@@ -229,34 +225,14 @@ class CaptureRailPanel(Panel):
             "pick_folder": lambda: st().pick_folder(),
             "pick_file": lambda: st().pick_file(),
             "add_videos": lambda: st().add_videos(),
+            "clear_source": lambda: st().clear_source(),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
             "continue3": lambda: st().open_stage(4),
-            "set_in_here": lambda: st().set_in(st().playhead),
-            "set_out_here": lambda: st().set_out(st().playhead),
-            "exclude_here": lambda: st().exclude_around_playhead(),
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
-            "set_dens_all": lambda: st().set_density("all"),
-            "set_dens_every2": lambda: st().set_density("every2"),
-            "set_dens_distance": lambda: st().set_density("distance"),
-            "set_dens_sharpest": lambda: st().set_density("sharpest"),
             "export_frames": lambda: st().export_frames(),
-            "preset_circle": lambda: st().toggle_preset("circle"),
-            "preset_rim": lambda: st().toggle_preset("rim"),
-            "preset_operator": lambda: st().toggle_preset("operator"),
-            "set_tool_sam": lambda: st().set_mask_tool("sam"),
-            "set_tool_box": lambda: st().set_mask_tool("box"),
-            "set_tool_paint": lambda: st().set_mask_tool("paint"),
-            "set_tool_erase": lambda: st().set_mask_tool("erase"),
-            "set_scope_static": lambda: st().set_paint_scope("static"),
-            "set_scope_frame": lambda: st().set_paint_scope("frame"),
-            "clear_paint": lambda: st().clear_paint(),
-            "clear_sam": lambda: st().clear_sam(),
-            "apply_mask_range": lambda: st().apply_mask_range(),
-            "cancel_mask_range": lambda: st().cancel_mask_range(),
-            "toggle_overlay": lambda: st().toggle_mask_overlay(),
             "start_slam": lambda: st().start_slam(),
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),
@@ -288,7 +264,8 @@ class CaptureRailPanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
-        self._shelf_sig = None
+        self._recent_rows = None
+        self._shelf_built = False
         self._clips_sig = None
         self._thumb_path = ""
         s = controller_mod.get()
@@ -309,20 +286,25 @@ class CaptureRailPanel(Panel):
 
     def on_update(self, doc):
         s = controller_mod.get()
-        if not s.capture_path:
+        if self._recent_rows is not None:
+            if s.stage != 1 or s.loading:
+                self._recent_rows = None
+                s.touch(timeline=False)
+            elif not self._shelf_built and doc.get_element_by_id("cs-shelf") is not None:
+                self._build_shelf(doc, self._recent_rows)
+                self._shelf_built = True
+        reviewing = s.stage == 2 and len(s.clips) > 1
+        list_id = "cs-range-clips" if reviewing else "cs-clips"
+        if not s.capture_path or doc.get_element_by_id(list_id) is None:
             self._clips_sig = None
-            rows = s.recent_shelf()
-            sig = tuple(r["path"] for r in rows)
-            if sig != self._shelf_sig:
-                self._build_shelf(doc, rows)
-                self._shelf_sig = sig
         else:
-            self._shelf_sig = None
-            clips = list(getattr(s, "clips", ()) or ())
-            can_edit = s.slam_phase == "ready" and len(clips) > 1
-            csig = (tuple((c.get("path", ""), round(float(c.get("duration", 0.0)), 1)) for c in clips), can_edit)
+            clips = s.clips
+            can_edit = not s.loading and (reviewing or s.can_edit_videos())
+            reorder = can_edit and not reviewing and s.can_reorder_videos()
+            csig = (list_id, s.source, can_edit, reorder, s.active_clip_index(),
+                    s.range_rev if reviewing else tuple(s.dropped_mask_paths))
             if csig != self._clips_sig:
-                self._build_clips(doc, clips, can_edit)
+                self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
                 self._clips_sig = csig
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
@@ -336,41 +318,125 @@ class CaptureRailPanel(Panel):
                     el.remove_property("decorator")
         return False
 
-    def _build_clips(self, doc, clips, can_edit: bool):
-        el = doc.get_element_by_id("cs-clips")
+    def _build_clips(self, doc, clips, can_edit: bool, *, list_id="cs-clips", reviewing=False):
+        el = doc.get_element_by_id(list_id)
         if el is None:
             return
-        if len(clips) <= 1:
-            el.set_inner_rml("")
-            return
+        self._clip_drag = None
         html = []
+        s = controller_mod.get()
+        reorder = can_edit and not reviewing and s.can_reorder_videos()
+        drag_label = html_lib.escape(lf.ui.tr("capture.reorder_clip"), quote=True) if reorder else ""
+        prefix = "cs-range-clip" if reviewing else "cs-clip"
+        active = s.active_clip_index()
+        remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
         for i, c in enumerate(clips):
-            name = html_lib.escape(str(c.get("display_name") or PurePath(str(c.get("path", ""))).name))
+            path = str(c.get("path", ""))
+            title = html_lib.escape(path, quote=True)
+            name = html_lib.escape(str(c.get("display_name") or PurePath(path).name))
             w = int(c.get("width", 0) or 0)
             h = int(c.get("height", 0) or 0)
             dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
             meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
-            rm_btn = f'<button class="btn btn--secondary cs-clip-rm" id="cs-clip-rm-{i}">×</button>' if can_edit else ""
+            action, glyph = remove, "×"
+            if reviewing:
+                span = s.review_clip_span(i)
+                kept = s.clip_kept_frames(span) if span is not None else None
+                if kept is None:
+                    meta = lf.ui.tr("capture.clip_excluded")
+                else:
+                    origin = s.frame_times[span[0]]
+                    a = controller_mod.fmt_clock(s.frame_times[kept[0]] - origin)
+                    b = controller_mod.fmt_clock(s.frame_times[kept[1] - 1] - origin)
+                    meta = f"{a} – {b}"
+                if s.clip_is_excluded(i):
+                    action, glyph = lf.ui.tr("capture.clip_include_action"), "+"
+                else:
+                    action = lf.ui.tr("capture.clip_exclude_action")
+                action = html_lib.escape(action, quote=True)
+            selected = " is-active" if i == active else ""
+            can_remove = can_edit and (reviewing or s.can_remove_video(i))
+            rm_btn = (f'<button type="button" class="cs-clip-rm" id="{prefix}-rm-{i}"'
+                      f' title="{action}" aria-label="{action}">{glyph}</button>') if can_remove else ""
+            grip = (f'<span class="cs-clip-grip" id="{prefix}-grip-{i}"'
+                    f' title="{drag_label}" aria-label="{drag_label}">'
+                    '<img src="../icon/scene/grip.png"/></span>') if reorder else ""
             html.append(
-                f'<div class="cs-clip-row" id="cs-clip-{i}">'
-                f'<span class="cs-clip-idx">{i + 1}</span>'
+                f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
+                f'{grip}<span class="cs-clip-idx">{i + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
                 f'<span class="cs-clip-meta">{meta}</span></div>'
                 f'{rm_btn}</div>'
             )
         el.set_inner_rml("".join(html))
         for i, c in enumerate(clips):
-            row = doc.get_element_by_id(f"cs-clip-{i}")
+            row = doc.get_element_by_id(f"{prefix}-{i}")
             if row is not None:
                 start_t = float(c.get("start_time", 0.0) or 0.0)
                 row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
+            if reorder and row is not None:
+                grip = doc.get_element_by_id(f"{prefix}-grip-{i}")
+                if grip is not None:
+                    grip.set_attribute("aria-keyshortcuts", "ArrowUp ArrowDown")
+                    grip.add_event_listener("dragstart", lambda _e, idx=i: self._start_clip_drag(idx))
+                    grip.add_event_listener("dragend", self._end_clip_drag)
+                    grip.add_event_listener("keydown", lambda ev, idx=i: self._reorder_clip_with_key(ev, idx))
+                    if self._clip_focus_path == c.get("path"):
+                        self._clip_focus_path = None
+                        grip.focus()
+                row.add_event_listener("dragover", lambda ev: self._mark_clip_drop(ev, True))
+                row.add_event_listener("dragout", lambda ev: self._mark_clip_drop(ev, False))
+                row.add_event_listener("dragdrop", lambda ev, idx=i: self._drop_clip(ev, idx))
             if can_edit:
-                rm = doc.get_element_by_id(f"cs-clip-rm-{i}")
+                rm = doc.get_element_by_id(f"{prefix}-rm-{i}")
                 if rm is not None:
                     def _on_rm(ev, idx=i):
                         ev.stop_propagation()
-                        controller_mod.get().remove_video(idx)
+                        if reviewing:
+                            controller_mod.get().toggle_clip_exclusion(idx)
+                        else:
+                            controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    def _reorder_clip_with_key(self, event, index):
+        key = int(event.get_parameter("key_identifier", "0"))
+        if key not in (KI_UP, KI_DOWN):
+            return
+        event.stop_propagation()
+        s = controller_mod.get()
+        target = index + (-1 if key == KI_UP else 1)
+        if s.can_reorder_videos() and 0 <= index < len(s.clips) and 0 <= target < len(s.clips):
+            moved_path = s.clips[index]["path"]
+            s.move_video(index, target, on_commit=lambda p=moved_path: setattr(self, "_clip_focus_path", p))
+
+    def _start_clip_drag(self, index):
+        self._clip_drag = (controller_mod.get().source, index)
+
+    def _end_clip_drag(self, _event):
+        self._clip_drag = None
+
+    def _mark_clip_drop(self, event, active):
+        event.current_target().set_class("is-drop-target", active and self._clip_drag is not None)
+
+    def _drop_clip(self, event, target):
+        self._mark_clip_drop(event, False)
+        drag, self._clip_drag = self._clip_drag, None
+        s = controller_mod.get()
+        if drag is not None and drag[0] is s.source:
+            event.stop_propagation()
+            s.move_video(drag[1], target)
+
+    def _toggle_recent(self):
+        s = controller_mod.get()
+        self._recent_rows = s.recent_shelf() if self._recent_rows is None else None
+        self._shelf_built = False
+        s.touch(timeline=False)
+
+    def _open_recent(self, path):
+        s = controller_mod.get()
+        self._recent_rows = None
+        s.touch(timeline=False)
+        open_capture(path, append_videos=True)
 
     def _build_shelf(self, doc, rows):
         el = doc.get_element_by_id("cs-shelf")
@@ -392,7 +458,7 @@ class CaptureRailPanel(Panel):
         for i, r in enumerate(rows):
             row = doc.get_element_by_id(f"cs-shelf-{i}")
             if row is not None:
-                row.add_event_listener("click", lambda _e, p=r["path"]: controller_mod.get().open(p))
+                row.add_event_listener("click", lambda _e, p=r["path"]: self._open_recent(p))
 
     @staticmethod
     def _toggle_visuals_drawer():
@@ -403,10 +469,7 @@ class CaptureRailPanel(Panel):
     # ------------------------------------------------------------------ Text helpers
     @staticmethod
     def _flow_text() -> str:
-        s = controller_mod.get()
-        if not s.capture_path:
-            return "No capture"
-        return f"{s.stage}/5 · {controller_mod.STAGES[s.stage - 1]}"
+        return controller_mod.get().flow_text()
 
     @staticmethod
     def _dev_name() -> str:
@@ -424,13 +487,14 @@ class CaptureRailPanel(Panel):
             model = str((s.metadata or {}).get("device_model") or "MVP-S1")
             return f"Tersus {model} · LiDAR · fisheye · IMU"
         if s.source_kind == "video":
-            if len(s.clips) > 1:
-                kind = "Dual-fisheye rig" if s.lens_count > 1 else "Multi-video SLAM"
-                return f"{kind} · {len(s.clips)} videos"
-            return "Dual-fisheye video" if s.lens_count > 1 else "Video recording"
+            if s.is_fisheye and s.lens_count == 2:
+                return lf.ui.tr("capture.source_dual_fisheye")
+            if s.lens_count > 1:
+                return lf.ui.tr("capture.source_rig")
+            return lf.ui.tr("capture.source_video")
         if s.source_kind == "image_folder":
-            return f"Image folder · {s.frame_count:,} frames"
-        return "Reading capture…"
+            return lf.ui.tr("capture.source_image_folder")
+        return lf.ui.tr("capture.inspecting") if s.loading else ""
 
     @staticmethod
     def _dev_serial() -> str:
@@ -439,39 +503,40 @@ class CaptureRailPanel(Panel):
         sn = str(m.get("serial_number") or "")
         fw = str(m.get("firmware") or "")
         if sn and fw:
-            return f"SN {sn} · firmware {fw}"
+            return f"SN {sn} · FW {fw}"
         if sn:
             return f"SN {sn}"
-        return s.capture_path
+        return ""
 
     @staticmethod
     def _pill_cam() -> str:
         s = controller_mod.get()
         if not s.lenses:
             return "…"
-        l0 = s.lenses[0]
-        kind = "fisheye" if l0.get("is_fisheye") else "pinhole"
-        return f"{s.lens_count}× {l0['width']}×{l0['height']} {kind}"
+        resolutions = [f"{lens['width']}×{lens['height']}" for lens in s.lenses]
+        if len(set(resolutions)) == 1:
+            return f"{len(resolutions)}× {resolutions[0]}"
+        return " · ".join(resolutions)
 
     @staticmethod
     def _pill_calib() -> str:
         s = controller_mod.get()
         cal = str((s.metadata or {}).get("calibration_time") or "")
         if cal:
-            return f"Factory · {cal[:10]}"
-        return "Ready" if (s.report or {}).get("tracking_calibration_ready") else "Auto"
+            return lf.ui.tr("capture.calibration_factory").format(date=cal[:10])
+        return lf.ui.tr("status.ready" if (s.report or {}).get("tracking_calibration_ready") else "common.auto")
 
     @staticmethod
     def _pill_mount() -> str:
         s = controller_mod.get()
-        return "Calibrated" if (s.metadata or {}).get("imu_calibrated") else "Nominal"
+        return lf.ui.tr("capture.mount_calibrated" if (s.metadata or {}).get("imu_calibrated") else "capture.mount_nominal")
 
     @staticmethod
     def _pill_rtk() -> str:
         s = controller_mod.get()
         rtk = str((s.metadata or {}).get("rtk_fixed_ratio") or "")
         if not rtk or rtk.startswith("0.00"):
-            return "No fix"
+            return lf.ui.tr("capture.rtk_no_fix")
         return rtk
 
     @staticmethod
@@ -500,21 +565,19 @@ class CaptureRailPanel(Panel):
         dt = controller_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
         if dt:
             parts.append(dt)
-        if len(s.clips) > 1:
-            parts.append(f"{len(s.clips)} videos")
         if s.frame_count > 0:
-            unit = "pairs" if s.lens_count > 1 else "frames"
-            parts.append(f"{s.frame_count:,} {unit}")
+            key = "capture.frame_groups_count" if s.lens_count > 1 else "capture.frames_count"
+            parts.append(lf.ui.tr(key).format(count=f"{s.frame_count:,}"))
         return " · ".join(parts)
 
     @staticmethod
     def _source_note() -> str:
         s = controller_mod.get()
         if s.loading:
-            return "Indexing frames and device preview…"
+            return lf.ui.tr("capture.inspecting")
         if s.preview_cloud:
-            return f"Preview.pcd loaded ({s.preview_point_count / 1e6:.1f} M points) · scrub timeline to inspect"
-        return "Ready — scrub timeline or continue to Range."
+            return lf.ui.tr("capture.source_cloud_ready").format(count=f"{s.preview_point_count / 1e6:.1f}")
+        return ""
 
     @staticmethod
     def _sum1() -> str:
@@ -523,7 +586,8 @@ class CaptureRailPanel(Panel):
             return ""
         name = PurePath(s.capture_path).name
         if len(s.clips) > 1:
-            return f"{name} · {len(s.clips)} videos" if os.path.isdir(s.capture_path) else f"{len(s.clips)} videos"
+            count = lf.ui.tr("capture.videos_count").format(count=len(s.clips))
+            return f"{name} · {count}" if os.path.isdir(s.capture_path) else count
         if s.odometry:
             return f"{name} · {s.odometry['path_length_m']:.0f} m"
         return name
@@ -537,13 +601,6 @@ class CaptureRailPanel(Panel):
         unit = "pairs" if s.lens_count > 1 else "frames"
         ex = f" · {len(s.excluded)} excluded" if s.excluded else ""
         return f"{kept} / {s.frame_count} {unit}{ex}"
-
-    @staticmethod
-    def _kept_text() -> str:
-        s = controller_mod.get()
-        if s.frame_count <= 0:
-            return "—"
-        return f"{s.kept_count()} / {s.frame_count}"
 
     @staticmethod
     def _suggestion_text() -> str:
@@ -562,13 +619,6 @@ class CaptureRailPanel(Panel):
         return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
 
     @staticmethod
-    def _range_truth() -> str:
-        s = controller_mod.get()
-        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
-            return "LiDAR tracks the full walk · range applies to camera tracking, colorization, and 3DGS export"
-        return "Range and density apply to masking, SLAM tracking, and frame export"
-
-    @staticmethod
     def _cov(lens: int) -> str:
         s = controller_mod.get()
         if lens >= len(s.coverage):
@@ -582,28 +632,6 @@ class CaptureRailPanel(Panel):
         if c["sam"] > 0.001:
             parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
         return " · ".join(parts)
-
-    @staticmethod
-    def _sam_text() -> str:
-        s = controller_mod.get()
-        if s._active_range_job_lens is not None:
-            st = s.mask_range_status
-            comp = int(st.get("completed", 0))
-            tot = int(st.get("total", 0))
-            stage = str(st.get("stage", "tracking"))
-            return f"SAM 2 tracking ({stage}): {comp}/{tot} frames…"
-        tracked = s.tracked_mask_count()
-        if tracked > 0:
-            wall = float(s.mask_range_status.get("wall_seconds", 0.0))
-            return f"SAM 2 tracked {tracked} frames ({wall:.1f} s) — feeds SLAM & 3DGS"
-        if s.sam.phase == "running" or s.sam.phase == "queued":
-            return "SAM 2 proposing mask…"
-        if s.sam.phase == "error":
-            return f"SAM 2: {s.sam.error}"
-        if s.sam.phase == "ready":
-            sc = f" (score {s.sam.scores[0]:.2f})" if s.sam.scores else ""
-            return f"SAM 2 seed ready{sc} — click Apply to range to track across capture"
-        return "Click or draw a box on an object, or brush with B / E."
 
     @staticmethod
     def _engine_text() -> str:
@@ -742,7 +770,7 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _result_masks() -> str:
         s = controller_mod.get()
-        return f"Unified masks: {s.mask_summary()}"
+        return f"Unified masks: {s.mask_summary(all_clips=True)}"
 
     @staticmethod
     def _result_range() -> str:
@@ -807,11 +835,20 @@ class CaptureRailPanel(Panel):
         return "Exports poses, colorized cloud & unified masks, then opens the Training tab."
 
     @staticmethod
+    def _timeline_tooltip() -> str:
+        label = lf.ui.tr("capture.timeline_label")
+        keymap = lf.keymap
+        trigger = keymap.get_trigger_description(
+            keymap.Action.CAPTURE_TOGGLE_TIMELINE, keymap.ToolMode.CAPTURE,
+        )
+        return f"{label} ({trigger})" if trigger else label
+
+    @staticmethod
     def _train_label() -> str:
         s = controller_mod.get()
         if s.handoff_phase in ("exporting", "loading", "settling"):
-            return "Preparing scene…"
-        return "Train 3DGS"
+            return lf.ui.tr("capture.exporting_scene")
+        return lf.ui.tr("capture.train_3dgs")
 
     @staticmethod
     def _export_note() -> str:

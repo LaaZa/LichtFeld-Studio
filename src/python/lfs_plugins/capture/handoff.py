@@ -20,14 +20,13 @@ SLAM_STEPS = (
     ("Refining poses", ("refining",)),
     ("Colouring cloud", ("colorizing",)),
 )
-SCENE_PUBLISH_INTERVAL_S = 0.25
+SCENE_PUBLISH_INTERVAL_S = 0.05
 SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
 
 DOCK_HEIGHT_RANGE = 260.0
-DOCK_HEIGHT_MASK = 280.0
 DOCK_HEIGHT_MATCH = 290.0
 
 
@@ -38,8 +37,9 @@ class SlamHandoffMixin:
     def start_slam(self) -> None:
         if self.session is not None and self.snap.get("running"):
             return
-        if not self.capture_path:
+        if self.loading or self.source is None or self._people_range is not None:
             return
+        self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
         mask_spec = self.build_mask_spec()
@@ -363,10 +363,7 @@ class SlamHandoffMixin:
                 lf.ui.set_panel_enabled("lfs.capture_timeline", True)
                 lf.ui.set_bottom_dock_collapsed(False)
                 lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
-                target_h = (
-                    DOCK_HEIGHT_MASK if self.timeline_mode == "mask"
-                    else (DOCK_HEIGHT_MATCH if self.timeline_mode == "match" else DOCK_HEIGHT_RANGE)
-                )
+                target_h = DOCK_HEIGHT_MATCH if self.timeline_mode == "match" else DOCK_HEIGHT_RANGE
                 lf.ui.set_bottom_dock_height(target_h, 180)
                 self._applied_dock_height = target_h
             else:
@@ -427,7 +424,7 @@ class SlamHandoffMixin:
                 params.bg_mode = solid_bg
 
     def train(self, output_dir: str | None = None) -> None:
-        if self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
+        if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()

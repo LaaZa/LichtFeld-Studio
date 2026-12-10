@@ -8,6 +8,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -31,7 +32,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace()),
+        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[])),
     )
     modules = {
         package.__name__: package,
@@ -51,6 +52,170 @@ def capture_modules():
             rail=rail_mod,
             timeline=tl_mod,
         )
+
+
+def test_capture_empty_timeline_cannot_start_transport(capture_modules, monkeypatch):
+    state = SimpleNamespace(loading=False, source=None, frame_count=0, step=Mock(), touch=Mock())
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    panel._step_frame(1)
+
+    assert not panel._can_transport(state)
+    assert not panel._playing
+    state.step.assert_not_called()
+    state.touch.assert_not_called()
+
+
+def test_capture_sam_tracking_keeps_lens_jobs_and_windows_per_clip(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    studio = module.CaptureController()
+    studio.source = SimpleNamespace(clip_index_for_frame=lambda frame: int(frame >= 4))
+    studio.frame_count = 8
+    studio.frame_times = list(range(8))
+    studio.clips = [{"start_frame": 0, "frame_count": 4}, {"start_frame": 4, "frame_count": 4}]
+    studio.slam_phase = "ready"
+    studio.sam.close = Mock()
+    left_job = Mock()
+    right_job = Mock()
+    launch = Mock(side_effect=(left_job, right_job))
+    monkeypatch.setattr(module.lf.capture, "mask_range", launch, raising=False)
+    monkeypatch.setattr(module, "_work_root", lambda: str(tmp_path))
+    studio.sam_points = {(0, 1): [(0.3, 0.4, True)], (0, 5): [(0.6, 0.4, True)]}
+    studio.sam_seeds = {0: (0, 1), 1: (0, 5)}
+
+    studio.frame = 1
+    assert studio.apply_mask_range(frame_window=(0, 7))
+    assert launch.call_args.kwargs["frame_window"] == (0, 3)
+    studio._active_range_job = None
+
+    studio.frame = 5
+    assert studio.apply_mask_range()
+    assert launch.call_args.kwargs["frame_window"] == (4, 7)
+    assert studio.mask_range_jobs == {(0, 0): left_job, (1, 0): right_job}
+
+
+def test_capture_source_edits_preserve_external_masks_indexed_by_frame(capture_modules, tmp_path):
+    cls = capture_modules.controller.CaptureController
+    state = cls.__new__(cls)
+    state.stage = 1
+    state.clips = [{"path": "b.insv"}, {"path": "a.insv"}]
+    state.video_paths = ["unresolved-folder"]
+    state.calibration_path = ""
+    state.can_edit_videos = Mock(return_value=True)
+    state.open = Mock()
+    mask_dir = tmp_path / "masks"
+    mask_dir.mkdir()
+    state.dropped_mask_paths = [str(mask_dir)]
+    state.move_video(1, 0)
+    state.remove_video(0)
+    state.open.assert_not_called()
+
+    state.remove_video(1)
+    state.open.assert_called_once_with("b.insv", calibration_path="",
+                                       mask_paths=[str(mask_dir)], video_paths_only=True)
+    state.open.reset_mock()
+
+    static_mask = str(tmp_path / "lens.png")
+    state.dropped_mask_paths = [static_mask]
+    state.move_video(1, 0)
+    state.open.assert_called_once_with(["a.insv", "b.insv"], calibration_path="",
+                                       mask_paths=[static_mask], video_paths_only=True)
+
+
+def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.has_pending_seek.return_value = False
+    transport.snapshot.return_value = SimpleNamespace(revision=0)
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(),
+        loading=False,
+        source_kind="video",
+        timeline_mode="range",
+        stage=2,
+        playhead=0.5,
+        range_in=0.0,
+        range_out=3.0,
+        clips=[{"path": "a.mp4", "start_time": 0.0}, {"path": "b.mp4", "start_time": 2.0}],
+        frame=0,
+        frame_count=90,
+        frame_preview_revision=0,
+        request_frame_decode=Mock(),
+        touch=Mock(),
+    )
+    state.active_clip_index = lambda: int(state.playhead >= 2.0)
+    state.seek = Mock(side_effect=lambda time, **_kw: setattr(state, "playhead", time))
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._toggle_play()
+    transport.open.assert_called_once_with("a.mp4", width=320, allow_proxy=True)
+    transport.seek.assert_called_once_with(0.5)
+    transport.play.assert_called_once()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
+    )
+    panel._poll_transport(state)
+    transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
+    transport.seek.assert_called_with(0.0)
+    assert state.playhead == 2.0
+    state.request_frame_decode.assert_not_called()
+
+    transport.snapshot.return_value = SimpleNamespace(
+        error="", loading=False, lens_count=1, timestamp=1.0, finished=False, revision=2,
+    )
+    panel._poll_transport(state)
+    assert state.playhead == state.range_out
+    transport.pause.assert_called_once()
+    state.request_frame_decode.assert_called_once_with(state.frame)
+
+
+def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
+    transport = Mock()
+    transport.open.side_effect = RuntimeError("cannot open clip")
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    state = SimpleNamespace(
+        source=object(), clips=[{"path": "clip.insv", "start_time": 0.0}],
+        frame=3, frame_times=[0.0, 0.04, 0.08, 0.12], playhead=0.1, active_clip_index=lambda: 0,
+        seek=Mock(), pool=Mock(), request_frame_decode=Mock(), touch=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    panel._seek_transport(state, 0.1)
+
+    state.request_frame_decode.assert_called_once_with(3)
+    state.pool.submit.assert_called_once_with(transport.close)
+    assert panel._transport is None
+
+
+def test_capture_timeline_visibility_hide_closes_transport(capture_modules, monkeypatch):
+    transport = Mock()
+    source = object()
+    state = SimpleNamespace(
+        source=source,
+        loading=False,
+        frame=7,
+        displayed=(2, "old", None),
+        pool=Mock(),
+        request_frame_decode=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._transport = transport
+    panel._transport_source = source
+    panel._playing = True
+
+    panel.on_visibility_changed(False)
+
+    assert panel._transport is None
+    assert not panel._playing
+    transport.pause.assert_called_once_with()
+    state.pool.submit.assert_called_once_with(transport.close)
+    state.request_frame_decode.assert_called_once_with(7)
 
 
 def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_modules):
@@ -179,6 +344,19 @@ def test_multi_video_controller_pick_add_remove_and_size(capture_modules, tmp_pa
     ctrl.remove_video(0)
     assert ctrl.open.call_args.args[0] == merged[1]
 
+    # Removing a leading clip would shift external per-frame mask indices.
+    ctrl.open.reset_mock()
+    ctrl.video_paths = merged[:2]
+    mask_dir = tmp_path / "frame-masks"
+    mask_dir.mkdir()
+    ctrl.dropped_mask_paths = [str(mask_dir)]
+    ctrl.remove_video(0)
+    ctrl.open.assert_not_called()
+    ctrl.remove_video(1)
+    ctrl.open.assert_called_once_with(merged[0], calibration_path="",
+                                     mask_paths=[str(mask_dir)], video_paths_only=True)
+    ctrl.dropped_mask_paths = []
+
     # Refuses removal while SLAM is running.
     ctrl.open.reset_mock()
     ctrl.slam_phase = "running"
@@ -219,6 +397,37 @@ def test_legacy_preferences_migrate_to_capture_json(tmp_path, monkeypatch):
     assert (tmp_path / "capture.json").is_file()
 
 
+def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
+    fallback = object()
+    fresh = object()
+    first, second = Mock(), Mock()
+    first.snapshot.side_effect = [
+        SimpleNamespace(revision=1), SimpleNamespace(revision=2, error="seek failed"),
+    ]
+    second.snapshot.side_effect = [
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=1),
+        SimpleNamespace(revision=2, error="", lens_count=1, loading=False,
+                        preview=[Mock(cpu=Mock(return_value=fresh))]),
+    ]
+    first.has_pending_seek.return_value = second.has_pending_seek.return_value = False
+    capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=Mock(side_effect=[first, second]))
+    source = Mock()
+    source.clip_index_for_frame.return_value = 0
+    source.nearest_frame.side_effect = lambda _lens, ts: ts
+    source.read_preview.return_value = fallback
+    panel = capture_modules.timeline.CaptureTimelinePanel
+
+    samples = list(panel._film_samples(source, [{"path": "clip.insv", "start_time": 0}],
+                                       1, [(0, 0.1), (1, 0.5)], Event()))
+
+    assert samples == [(0, [fallback]), (1, [fresh])]
+    second.seek.assert_called_once_with(0.5, approximate=True)
+    source.read_preview.assert_called_once_with(0, 0.1, 160)
+    first.close.assert_called_once()
+    second.close.assert_called_once()
+
+
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
     tl_mod = capture_modules.timeline
     panel = tl_mod.CaptureTimelinePanel()
@@ -226,6 +435,9 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        source_kind="images",
+        loading=False,
+        lens_count=2,
         frame_count=10,
         frame_times=[float(i) for i in range(10)],
         duration=10.0,
@@ -233,7 +445,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
         pool=Mock(),
         post=Mock(),
     )
-    panel._film_source = src_a
+    panel._ensure_film(s, 8)
+    canceled = panel._film_cancel
     panel._film = [(0, "stale_thumb")]
     panel._film_n = 8
     panel._lane_keys["film"] = (200, 24, 1, 8, 8)
@@ -241,10 +454,57 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     res = panel._ensure_film(s, 8)
     assert res is None
     assert panel._film is None
-    assert panel._film_n == 0
+    assert panel._film_n == 8
     assert panel._film_source is src_b
     assert "film" not in panel._lane_keys
-    s.pool.submit.assert_called_once()
+    assert canceled.is_set()
+    assert s.pool.submit.call_count == 2
+
+
+def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):
+    from concurrent.futures import Future
+
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    s = capture_modules.controller.CaptureController()
+    s.source = object()
+    s.source_kind = "video"
+    s.lens_count = 1
+    s.timeline_mode = "range"
+    s.frame = 2
+    s.frame_times = [0.0, 0.5, 1.0, 1.5]
+    s.duration = 2.0
+    s.pool = Mock()
+    first, second = tmp_path / "first.mp4", tmp_path / "second.mp4"
+    for path in (first, second):
+        path.write_bytes(b"capture")
+    original = [{"path": str(first), "start_frame": 0, "frame_count": 2},
+                {"path": str(second), "start_frame": 2, "frame_count": 2}]
+    s.clips = original.copy()
+    job = Future()
+    s.pool.submit.return_value = job
+    panel._ensure_film(s, 2)
+    rows = [[object(), object()]]
+    job.set_result(rows)
+    assert panel._ensure_film(s, 2) is rows
+
+    s.loading = True
+    assert panel._ensure_film(s, 2) is rows
+    s.loading = False
+    s.source = object()
+    s.clips = [dict(original[1], start_frame=0)]
+    s.frame = 0
+    s.frame_times = [0.0, 0.5]
+    s.duration = 1.0
+    assert panel._ensure_film(s, 2) is rows
+    assert s.pool.submit.call_count == 1
+    s.playhead = 0.1
+    assert panel._scrub_tile(s, 0, None) is rows[0][0]
+
+    second.write_bytes(b"replacement clip")
+    s.source = object()
+    s.pool.submit.return_value = Future()
+    assert panel._ensure_film(s, 2) is None
+    assert s.pool.submit.call_count == 2
 
 
 def test_file_menu_routes_slam_capture_to_capture_not_legacy():
@@ -328,6 +588,22 @@ def test_real_capture_source_and_slam_discovery_on_multi_video_folder(lf):
         report = lf.slam.inspect_recording(open_arg)
         assert report["video_count"] == 2
         assert len(report["video_paths"]) == 2
+
+        remaining_path = src.video_paths[1]
+        trimmed = src.without_video(0)
+        fresh = lf.capture.open(remaining_path)
+        assert src.clip_count == 2
+        assert trimmed.video_paths == [remaining_path]
+        assert trimmed.metadata() == fresh.metadata()
+        assert trimmed.frame_times(0) == fresh.frame_times(0)
+        assert trimmed.clip_index_for_frame(0) == 0
+
+        reversed_paths = list(reversed(src.video_paths))
+        reordered = src.with_videos(reversed_paths)
+        fresh_reordered = lf.capture.open(reversed_paths)
+        assert reordered.video_paths == reversed_paths
+        assert reordered.metadata() == fresh_reordered.metadata()
+        assert reordered.frame_times(0) == fresh_reordered.frame_times(0)
 
 
 def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
@@ -567,6 +843,7 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl = ctrl_mod.CaptureController()
     ctrl.capture_path = "/tmp/sample.insv"
     ctrl.resolved_slam_path = "/tmp/sample.insv"
+    ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
     ctrl.start_slam()
 
@@ -642,7 +919,7 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
         classify_capture_drop=fake_classify,
     )
     fake_lf.capture.CaptureMaskSpec = FakeMaskSpec
-    fake_lf.capture.CaptureRange = lambda: SimpleNamespace()
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(clip_density=[])
     fake_lf.ui.set_panel_enabled = lambda *_: None
     fake_lf.ui.set_main_panel_active_tab = lambda *_: None
     fake_lf.ui.set_bottom_dock_collapsed = lambda *_: None
@@ -653,11 +930,23 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     fake_lf.ui.request_redraw = lambda *_: None
 
     ctrl = ctrl_mod.CaptureController()
-    ctrl.pool = SimpleNamespace(submit=lambda _fn: SimpleNamespace(add_done_callback=lambda _cb: None))
+    src = SimpleNamespace(kind="video", lens_count=2, duration=1.0, frame_count=lambda _: 24)
+    paths = [str(v1.resolve()), str(v2.resolve())]
+    fake_lf.capture.CaptureRange = lambda: SimpleNamespace(reset=lambda _: None)
+    fake_lf.Tensor = SimpleNamespace(full=lambda shape, *_a, **_kw: SimpleNamespace(shape=shape))
+    ctrl._sync_range_fields = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl._start_background_analysis = Mock()
+    job = Mock()
+    job.result.return_value = (src, {}, [], [], None, (None, None), paths[0], {}, paths, [])
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    ctrl.request_frame_decode = Mock()
     ctrl.open([str(v1), str(v2), str(calib), str(mask_png), str(mask_dir)])
+    assert ctrl.calibration_path == "" and ctrl.loading
+    assert ctrl._poll_jobs()
 
     assert ctrl.calibration_path == str(calib.resolve())
-    assert ctrl.video_paths == [str(v1.resolve()), str(v2.resolve())]
+    assert ctrl.video_paths == paths
     assert len(ctrl.dropped_mask_paths) == 2
 
     # Dropping an updated calibration JSON onto an active session preserves loaded videos.
@@ -675,6 +964,230 @@ def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_
     assert kwargs["calibration"] == str(calib2.resolve())
     assert len(loaded_static_files) == 1
     assert len(loaded_mask_dirs) == 1
+
+
+@pytest.mark.parametrize("from_recents", [False, True])
+@pytest.mark.parametrize("phase", ["ready", "done"])
+def test_capture_video_drop_and_recents_append_to_active_source(capture_modules, monkeypatch, from_recents, phase):
+    controller = capture_modules.controller.CaptureController()
+    controller.source_kind = "video"
+    controller.slam_phase = phase
+    controller.video_paths = [str(Path("rig.insv").resolve())]
+    controller._open_source = Mock()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: controller)
+    bundle = dict(videos=["single.mp4"], mcap=[], image_sequences=[], calibration="", masks=[],
+                  is_clean_slam_drop=True)
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    capture = importlib.import_module(capture_modules.controller.__package__)
+
+    from concurrent.futures import Future
+
+    probe = Future()
+    controller.pool = Mock()
+    controller.pool.submit.return_value = probe
+    if from_recents:
+        capture_modules.rail.CaptureRailPanel()._open_recent("single.mp4")
+    else:
+        capture.open_capture("single.mp4", append_videos=True)
+
+    if phase == "done":
+        classify.assert_not_called()
+        assert controller._open_source.call_args.args[0] == "single.mp4"
+        return
+    controller.pool.submit.assert_called_once_with(classify, ["single.mp4"])
+    assert controller.loading
+    assert not controller._poll_jobs()
+    controller._open_source.assert_not_called()
+    probe.set_result(bundle)
+    assert controller._poll_jobs()
+    args = controller._open_source.call_args.args
+    assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
+    assert args[-2:] == (True, None)
+
+
+def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    video = tmp_path / "source.mp4"
+    video.touch()
+    calibration = tmp_path / "rig.json"
+    calibration.touch()
+    bundle = dict(videos=[str(video)], mcap=[], image_sequences=[], calibration=str(calibration),
+                  masks=[], is_clean_slam_drop=True)
+    classify = Mock(return_value=bundle)
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+    from concurrent.futures import Future
+
+    probe, opening, rejected = Future(), Future(), Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.side_effect = [probe, opening, rejected]
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    assert not ctrl._poll_jobs()
+    assert ctrl.source is active
+    probe.set_result(bundle)
+    assert ctrl._poll_jobs()
+    assert ctrl._jobs["open"][-2] == str(calibration.resolve())
+    classify.assert_not_called()
+    assert ctrl.source is active
+
+    opening.set_exception(RuntimeError("Open failed"))
+    ctrl._poll_jobs()
+    ctrl.pool.reset_mock()
+    ctrl.open([str(video), str(calibration)], append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(video), str(calibration)])
+    rejected.set_exception(RuntimeError("Probe failure"))
+    assert ctrl._poll_jobs()
+    assert ctrl.error and ctrl.source is active and not ctrl.loading
+
+
+def test_capture_probes_recent_folder_without_blocking_source_controls(capture_modules, monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.capture_path = "rig.insv"
+    ctrl.source_kind = "video"
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl.ensure_hooks = Mock()
+    ctrl._open_source = Mock()
+    future = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = future
+    classify = Mock()
+    monkeypatch.setattr(capture_modules.lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+
+    ctrl.open(str(tmp_path), append_videos=True)
+    ctrl.pool.submit.assert_called_once_with(classify, [str(tmp_path)])
+    assert ctrl.loading and ctrl.source is active
+    ctrl._poll_jobs()
+    ctrl._open_source.assert_not_called()
+
+    bundle = dict(videos=[], mcap=[], image_sequences=[str(tmp_path)], calibration="",
+                  masks=[], is_clean_slam_drop=True)
+    future.set_result(bundle)
+    assert ctrl._poll_jobs()
+    assert not ctrl.loading and ctrl.source is active
+    ctrl._open_source.assert_called_once_with(str(tmp_path), 1, False, "", "", (), False, bundle)
+
+
+def test_capture_reset_starts_analysis_for_replacement_before_stale_job_finishes(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    stale, fresh = Future(), Future()
+    assert stale.set_running_or_notify_cancel()
+    ctrl._preview_analysis = (ctrl.source, stale)
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = fresh
+
+    ctrl.reset()
+    ctrl.source = SimpleNamespace(frame_count=lambda _lens: 10)
+    ctrl._start_preview_analysis()
+    ctrl.pool.submit.assert_called_once()
+    assert not stale.done()
+    stale.set_result([1.0])
+    assert not ctrl._poll_jobs()
+    fresh.set_result([2.0])
+    assert ctrl._poll_jobs()
+    assert ctrl._preview_analysis is None
+
+
+def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = Mock()
+    ctrl.capture_range = Mock()
+    ctrl.loading = True
+    ctrl.set_in(1.0)
+    ctrl.clear_sam()
+    ctrl.export_frames("output")
+
+    ctrl.capture_range.set_in.assert_not_called()
+    ctrl.source.export_frames.assert_not_called()
+    assert ctrl.export_frames_future is None
+
+    ctrl.loading = False
+    ctrl.pool = Mock()
+
+    def choose_folder():
+        ctrl.source = Mock()
+        return "output"
+
+    monkeypatch.setattr(capture_modules.lf.ui, "open_folder_dialog", choose_folder, raising=False)
+    ctrl.export_frames()
+    ctrl.pool.submit.assert_not_called()
+
+
+def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = source = object()
+    ctrl.range_in = 1.0
+    confirm = Mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "confirm_dialog", confirm, raising=False)
+    action = ctrl.close_capture = Mock()
+    ctrl.clear_source()
+    done = confirm.call_args.args[-1]
+    done("common.cancel")
+    action.assert_not_called()
+    done("exit_popup.discard")
+    action.assert_called_once()
+    ctrl.source = object()
+    done("exit_popup.discard")
+    assert ctrl.source is not source and action.call_count == 1
+
+
+def test_capture_waits_for_posted_sharpness_samples_before_finishing_analysis(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.sharpness = [0.1, 0.9]
+    ctrl.frame_count = 2
+    ctrl.frame_times = [0.0, 0.5]
+    ctrl._preview_analysis = (ctrl.source, Mock())
+    ctrl.rail_handle = Mock()
+
+    final_sample = Mock()
+    ctrl.post(final_sample)
+
+    assert not ctrl._poll_jobs()
+    ctrl._posted.pop(0)()
+    assert ctrl._poll_jobs()
+    final_sample.assert_called_once()
+
+    assert ctrl._preview_analysis is None
+
+
+def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.source = source = object()
+    ctrl.capture_path = "original.insv"
+    ctrl.status[1] = "done"
+    ctrl.range_in = 0.25
+    ctrl._confirm_source_change = lambda action: action()
+    ctrl.close_capture = Mock()
+    job = Mock()
+    job.result.side_effect = RuntimeError("Incompatible source")
+    ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
+    path = tmp_path / "replacement.mp4"
+    path.touch()
+
+    ctrl.open(str(path))
+    assert ctrl._poll_jobs()
+    assert ctrl.source is source and ctrl.capture_path == "original.insv"
+    assert ctrl.status[1] == "done" and not ctrl.loading and ctrl.range_in == 0.25
+    ctrl.close_capture.assert_not_called()
+
+    empty = module.CaptureController()
+    empty.close_capture = Mock()
+    empty.pool = SimpleNamespace(submit=lambda *_a: job)
+    empty.open(str(path))
+    assert empty._poll_jobs()
+    assert empty.source is None and not empty.capture_path
+    assert empty.status[1] == "error" and not empty.loading
 
 
 def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
@@ -703,7 +1216,7 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
         bg_mode=None,
     )
     fake_lf.MaskMode = SimpleNamespace(IGNORE="ignore", NONE="none")
-    fake_lf.BackgroundMode = SimpleNamespace(SKYBOX="skybox")
+    fake_lf.BackgroundMode = SimpleNamespace(SKYSPHERE="skysphere")
     fake_lf.get_render_settings = lambda: SimpleNamespace(point_cloud_mode=True)
     fake_lf.optimization_params = lambda: fake_params
     fake_lf.load_file = lambda *a, **kw: load_file_calls.append((a, kw))
@@ -737,3 +1250,117 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert ctrl.handoff_phase == "exporting"
     assert len(submitted) == 1
     assert submitted[0][1][0] == str(explicit_dir)
+
+
+def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(capture_modules, tmp_path, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    rail_mod = capture_modules.rail
+    fake_lf = capture_modules.lf
+
+    clip_a = tmp_path / "a.mp4"
+    clip_b = tmp_path / "b.mp4"
+    clip_a.write_bytes(b"a")
+    clip_b.write_bytes(b"b")
+
+    ctrl = ctrl_mod.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = "ready"
+    ctrl.stage = 1
+    ctrl.capture_path = str(clip_a)
+    ctrl.video_paths = [str(clip_a), str(clip_b)]
+    ctrl.clips = [
+        {"path": str(clip_a), "display_name": "a.mp4", "start_time": 0.0, "duration": 2.0,
+         "start_frame": 0, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+        {"path": str(clip_b), "display_name": "b.mp4", "start_time": 2.0, "duration": 2.0,
+         "start_frame": 60, "frame_count": 60, "width": 640, "height": 360, "fps": 30.0},
+    ]
+    ctrl.frame_times = [i / 30.0 for i in range(120)]
+    ctrl.duration = 4.0
+    ctrl.range_out = 4.0
+
+    with_videos_calls = []
+    fake_reordered = SimpleNamespace(
+        kind="video",
+        metadata=lambda: {},
+        lenses=lambda: [{"width": 640, "height": 360, "is_fisheye": False}],
+        frame_times=lambda _l: [0.0],
+        video_paths=[str(clip_b), str(clip_a)],
+        clips=lambda: [],
+        odometry=lambda: None,
+        lens_count=1,
+        read_preview=lambda *_a: None,
+    )
+    ctrl.source = SimpleNamespace(
+        clip_index_for_frame=lambda _f: 0,
+        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+    )
+
+    monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
+
+    class FakeEl:
+        def __init__(self):
+            self.rml = ""
+            self.attrs = {}
+            self.listeners = {}
+
+        def set_inner_rml(self, rml):
+            self.rml = rml
+
+        def set_attribute(self, k, v):
+            self.attrs[k] = v
+
+        def add_event_listener(self, ev, fn):
+            self.listeners[ev] = fn
+
+        def focus(self):
+            pass
+
+    elements = {"cs-clips": FakeEl(), "cs-review-clips": FakeEl()}
+
+    class FakeDoc:
+        def get_element_by_id(self, eid):
+            if eid not in elements:
+                elements[eid] = FakeEl()
+            return elements[eid]
+
+    panel = rail_mod.CaptureRailPanel()
+    doc = FakeDoc()
+
+    # Stage 1 shows reorder grips; Stage 3 hides them (same cs-clips container); returning to Stage 1 restores them.
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    ctrl.stage = 3
+    panel.on_update(doc)
+    assert "cs-clip-grip" not in elements["cs-clips"].rml
+
+    ctrl.stage = 1
+    panel.on_update(doc)
+    assert "cs-clip-grip" in elements["cs-clips"].rml
+
+    # Cancelling discard dialog during keyboard reorder must not leave stale _clip_focus_path.
+    ctrl.range_in = 0.5  # unsaved edit forces confirm_dialog
+    confirm = Mock()
+    monkeypatch.setattr(fake_lf.ui, "confirm_dialog", confirm, raising=False)
+    submitted = []
+    ctrl.pool = SimpleNamespace(
+        submit=lambda fn: (submitted.append(fn), SimpleNamespace(add_done_callback=lambda _cb: None))[1]
+    )
+    event = SimpleNamespace(
+        get_parameter=lambda _k, _d="0": str(rail_mod.KI_DOWN),
+        stop_propagation=lambda: None,
+    )
+    panel._reorder_clip_with_key(event, 0)
+    confirm.assert_called_once()
+    assert panel._clip_focus_path is None
+    confirm.call_args.args[-1]("common.cancel")
+    assert panel._clip_focus_path is None
+    assert len(submitted) == 0
+
+    # Confirming discard sets focus target and runs previous.with_videos(reordered_paths).
+    confirm.call_args.args[-1]("exit_popup.discard")
+    assert panel._clip_focus_path == str(clip_a)
+    assert len(submitted) == 1
+    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    submitted[0]()
+    assert with_videos_calls == [[str(clip_b), str(clip_a)]]

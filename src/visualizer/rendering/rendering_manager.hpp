@@ -379,6 +379,8 @@ namespace lfs::vis {
             CustomEffect, // the frame on screen ran a custom program, which may move them
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
+        [[nodiscard]] SceneRenderState buildSelectionRenderState(SceneManager& scene_manager);
+        [[nodiscard]] core::Tensor temporalSelectionVisibility(SceneManager& scene_manager);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings);
@@ -389,7 +391,8 @@ namespace lfs::vis {
         [[nodiscard]] bool isEnvironmentModeExplicit() const;
         void updateSettings(const RenderSettings& settings);
         void setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
-                              bool auto_enable_from_solid = false);
+                              bool auto_enable_from_solid = false,
+                              bool force_from_solid = false);
         void deactivateAutoSkyboxMode();
         void clearLearnedSkybox();
         [[nodiscard]] bool hasLearnedSkybox() const;
@@ -1251,6 +1254,7 @@ namespace lfs::vis {
         std::shared_ptr<const std::filesystem::path> environment_map_path_ =
             std::make_shared<const std::filesystem::path>(settings_.environment_map_path);
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox_;
+        bool learned_skybox_visible_ = true;
         const void* learned_skybox_trainer_ = nullptr;
         const void* auto_enabled_skybox_trainer_ = nullptr;
         bool skybox_auto_enabled_on_open_ = false;

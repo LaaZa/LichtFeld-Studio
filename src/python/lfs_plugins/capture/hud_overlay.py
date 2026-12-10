@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import lichtfeld as lf
 
 from . import controller as controller_mod
@@ -78,13 +80,17 @@ class CaptureHudOverlay(lf.ui.Panel):
             if s.preview_cloud:
                 path = f"  |  {s.odometry['path_length_m']:.0f} m path" if s.odometry else ""
                 pts = f"{s.preview_point_count / 1e6:.1f} M points" if s.preview_point_count else ""
-                return "Device preview  |  not yet refined", f"Preview.pcd  {pts}{path}  |  on-device odometry"
+                cloud_path = getattr(s.source, "preview_point_cloud_path", "") if s.source is not None else ""
+                cloud_name = os.path.basename(cloud_path) if cloud_path else "Preview.pcd"
+                return "Device preview  |  not yet refined", f"{cloud_name}  {pts}{path}  |  on-device odometry"
             if s.loading:
                 return "Reading capture...", ""
             kept = s.kept_count() if s.frame_count else 0
             clips = getattr(s, "clips", ()) or ()
             clip_tag = f"  |  {len(clips)} videos" if len(clips) > 1 else ""
-            return f"{controller_mod.STAGES[s.stage - 1]}{clip_tag}  |  {kept} / {s.frame_count} kept", s.mask_summary()
+            stage = lf.ui.tr(controller_mod.STAGES[s.stage - 1])
+            kept_label = lf.ui.tr("capture.range_kept")
+            return f"{stage}{clip_tag}  |  {kept_label} {kept} / {s.frame_count}", s.mask_summary()
 
         state = "Tracking done" if s.slam_phase == "done" else str(snap.get("state") or "Starting")
         dur = float(snap.get("duration", s.duration) or s.duration)

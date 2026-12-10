@@ -21,6 +21,7 @@
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/environment_math.hpp"
+#include "rendering/export_post_process.hpp"
 #include "rendering/image_layout.hpp"
 #include "rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
@@ -1061,7 +1062,7 @@ namespace lfs::vis {
             VulkanEnvironmentParams environment;
             const bool has_skybox = learned_skybox != nullptr;
             const bool use_skybox =
-                settings.environment_mode == EnvironmentBackgroundMode::Skybox && has_skybox;
+                settings.environment_mode == EnvironmentBackgroundMode::Skysphere && has_skybox;
             environment.enabled = environmentBackgroundEnabled(settings, has_skybox);
             environment.map_path = use_skybox ? nullptr : environment_map_path;
             environment.skybox_sh = use_skybox ? learned_skybox : nullptr;
@@ -1753,7 +1754,7 @@ namespace lfs::vis {
         }
 
         auto render_lock = acquireLiveModelRenderLock(&scene_manager);
-        auto scene_state = scene_manager.buildRenderState();
+        auto scene_state = buildSelectionRenderState(scene_manager);
         const lfs::core::SplatData* const model = scene_state.combined_model;
         if (!hasRenderableGaussians(model)) {
             return std::unexpected("VkSplat selection query found no renderable Gaussian model");
@@ -2011,9 +2012,7 @@ namespace lfs::vis {
                 bool skybox_changed = false;
                 bool mode_changed = false;
                 if (auto live_snap = trainer->skybox_snapshot()) {
-                    const bool trainer_uses_skybox =
-                        trainer->getParams().optimization.bg_mode ==
-                        lfs::core::param::BackgroundMode::Skybox;
+                    const bool trainer_uses_skybox = trainer->skybox_active();
                     std::lock_guard lock(settings_mutex_);
                     const bool snap_differs =
                         learned_skybox_trainer_ != trainer || !learned_skybox_ ||
@@ -2029,7 +2028,7 @@ namespace lfs::vis {
                         auto_enabled_skybox_trainer_ = trainer;
                         if (settings_.environment_mode == EnvironmentBackgroundMode::SolidColor &&
                             !project_environment_mode_explicit_) {
-                            settings_.environment_mode = EnvironmentBackgroundMode::Skybox;
+                            settings_.environment_mode = EnvironmentBackgroundMode::Skysphere;
                             skybox_changed = true;
                             mode_changed = true;
                         }
@@ -2041,7 +2040,7 @@ namespace lfs::vis {
                         learned_skybox_trainer_ = nullptr;
                         auto_enabled_skybox_trainer_ = nullptr;
                         skybox_changed = true;
-                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skybox) {
+                        if (settings_.environment_mode == EnvironmentBackgroundMode::Skysphere) {
                             settings_.environment_mode = EnvironmentBackgroundMode::SolidColor;
                             mode_changed = true;
                         }
@@ -2056,12 +2055,14 @@ namespace lfs::vis {
                 }
             }
         }
+        const bool skybox_visible = !scene_manager || scene_manager->learnedSkyboxVisible();
         std::shared_ptr<const std::filesystem::path> environment_map_path;
         std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox;
-        RenderSettings frame_settings = [this, &environment_map_path, &learned_skybox] {
+        RenderSettings frame_settings = [this, skybox_visible, &environment_map_path, &learned_skybox] {
             std::lock_guard lock(settings_mutex_);
+            learned_skybox_visible_ = skybox_visible;
             environment_map_path = environment_map_path_;
-            learned_skybox = learned_skybox_;
+            learned_skybox = skybox_visible ? learned_skybox_ : nullptr;
             return settings_;
         }();
         const bool has_learned_skybox = learned_skybox != nullptr;
@@ -3778,6 +3779,27 @@ namespace lfs::vis {
                                 request.equirectangular = render_camera->equirectangular;
                             }
 
+                            const bool gt_rgba_solid_composite = [&]() {
+                                if (!camera || !camera->has_alpha() || !trainer_manager)
+                                    return false;
+                                const auto* trainer = trainer_manager->getTrainer();
+                                if (!trainer)
+                                    return false;
+                                const auto& opt = trainer->getParams().optimization;
+                                return opt.mask_mode == lfs::core::param::MaskMode::None && opt.use_alpha_as_mask;
+                            }();
+                            const bool gt_composite_skysphere =
+                                gtComparisonUsesRGBReference(gt_mode) &&
+                                frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
+                                has_learned_skybox &&
+                                render_camera.has_value() &&
+                                !gt_rgba_solid_composite &&
+                                !frame_settings.point_cloud_mode &&
+                                has_visible_gaussian_model;
+                            if (gt_composite_skysphere) {
+                                request.transparent_background = true;
+                            }
+
                             RenderedPanel compare_panel{};
                             std::string compare_error;
                             bool compare_placeholder = false;
@@ -4081,6 +4103,65 @@ namespace lfs::vis {
 
                             if (compare_panel.image || compare_panel.external_image_view != VK_NULL_HANDLE) {
                                 if (gtComparisonUsesRGBReference(gt_mode)) {
+                                    if (gt_composite_skysphere && !compare_placeholder && learned_skybox) {
+                                        std::shared_ptr<lfs::core::Tensor> rgba_image = compare_panel.image;
+                                        if (!rgba_image &&
+                                            compare_panel.external_image_view != VK_NULL_HANDLE &&
+                                            vksplat_viewport_renderer_ &&
+                                            context.vulkan_context) {
+                                            auto read = vksplat_viewport_renderer_->readOutputImageRgba(
+                                                *context.vulkan_context,
+                                                VksplatViewportRenderer::OutputSlot::SplitRight);
+                                            if (read && *read) {
+                                                rgba_image = std::move(*read);
+                                            } else {
+                                                LOG_WARN("VkSplat GT comparison skysphere readback failed: {}",
+                                                         read ? "missing image payload" : read.error());
+                                            }
+                                        }
+                                        if (rgba_image && rgba_image->is_valid() && rgba_image->ndim() == 3 &&
+                                            (rgba_image->size(2) == 4 || rgba_image->size(0) == 4)) {
+                                            const bool is_hwc = rgba_image->size(2) == 4;
+                                            const int img_h = static_cast<int>(is_hwc ? rgba_image->size(0) : rgba_image->size(1));
+                                            const int img_w = static_cast<int>(is_hwc ? rgba_image->size(1) : rgba_image->size(2));
+                                            lfs::rendering::EnvironmentCompositeBandParams env_params{};
+                                            env_params.camera_rotation = render_camera->rotation;
+                                            env_params.full_size = {img_w, img_h};
+                                            env_params.equirectangular_view = render_camera->equirectangular;
+                                            env_params.orthographic = false;
+                                            env_params.exposure = frame_settings.environment_exposure;
+                                            env_params.rotation_degrees = frame_settings.environment_rotation_degrees;
+                                            env_params.skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
+                                            if (render_camera->intrinsics.has_value()) {
+                                                const float sx = static_cast<float>(img_w) /
+                                                                 static_cast<float>(std::max(render_gt_size.x, 1));
+                                                const float sy = static_cast<float>(img_h) /
+                                                                 static_cast<float>(std::max(render_gt_size.y, 1));
+                                                env_params.focal_x = render_camera->intrinsics->focal_x * sx;
+                                                env_params.focal_y = render_camera->intrinsics->focal_y * sy;
+                                                env_params.center_x = render_camera->intrinsics->center_x * sx;
+                                                env_params.center_y = render_camera->intrinsics->center_y * sy;
+                                            } else {
+                                                const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+                                                    {img_w, img_h}, frame_settings.focal_length_mm);
+                                                env_params.focal_x = fx;
+                                                env_params.focal_y = fy;
+                                                env_params.center_x = static_cast<float>(img_w) * 0.5f;
+                                                env_params.center_y = static_cast<float>(img_h) * 0.5f;
+                                            }
+                                            if (auto composited = lfs::rendering::compositeSkyboxOverRgbaFloat(
+                                                    *learned_skybox, env_params, *rgba_image,
+                                                    compare_panel.metadata.flip_y);
+                                                composited) {
+                                                compare_panel.image = std::make_shared<lfs::core::Tensor>(std::move(*composited));
+                                                compare_panel.flip_y = compare_panel.metadata.flip_y;
+                                                compare_panel.external_image_view = VK_NULL_HANDLE;
+                                                compare_panel.external_image_generation = 0;
+                                            } else {
+                                                LOG_WARN("GT comparison skysphere composite failed: {}", composited.error());
+                                            }
+                                        }
+                                    }
                                     bool compare_panel_ppisp_applied = false;
                                     if (!compare_panel.image &&
                                         compare_panel.external_image_view != VK_NULL_HANDLE &&
@@ -4955,7 +5036,7 @@ namespace lfs::vis {
                         const lfs::rendering::FrameView capture_frame_view = request.frame_view;
                         const bool use_skybox_capture =
                             transparent_viewer_compositing &&
-                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skybox &&
+                            frame_settings.environment_mode == EnvironmentBackgroundMode::Skysphere &&
                             has_learned_skybox;
                         const glm::mat3 capture_skybox_world_to_data = skyboxWorldToData(frame_ctx.scene_state);
                         const auto make_capture_composite_request =
@@ -5646,6 +5727,27 @@ namespace lfs::vis {
         };
     }
 
+    SceneRenderState RenderingManager::buildSelectionRenderState(SceneManager& scene_manager) {
+        auto state = scene_manager.buildRenderState();
+        // Script-created splats can be editable before a file import sets the scene content type.
+        if (!state.combined_model)
+            state.combined_model = scene_manager.getModelForRendering();
+        applyTemporalPoseToSceneState(&scene_manager, state);
+        return state;
+    }
+
+    core::Tensor RenderingManager::temporalSelectionVisibility(SceneManager& scene_manager) {
+        if (!temporal_splat_seconds_)
+            return {};
+        auto render_lock = acquireLiveModelRenderLock(&scene_manager);
+        auto state = buildSelectionRenderState(scene_manager);
+        if (!temporal_sample_ || state.combined_model != temporal_sample_.get())
+            return {};
+        const auto& logits = state.combined_model->opacity_raw();
+        logits.sync_to_stream(core::getCurrentCUDAStream());
+        return logits.flatten().gt(core::temporal_hidden_logit);
+    }
+
     void RenderingManager::applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state) {
         const auto* model = scene_state.combined_model;
         if (!scene_manager || !model || !temporal_splat_seconds_)
@@ -5673,7 +5775,9 @@ namespace lfs::vis {
             temporal_sample_seconds_.reset();
         }
         if (temporal_motion_gpu_.is_valid()) {
-            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_) {
+            const auto generation = scene.renderGeneration();
+            if (!temporal_sample_ || temporal_sample_seconds_ != temporal_splat_seconds_ || temporal_source_generation_ != generation ||
+                temporal_sample_->deleted_mask_version() != model->deleted_mask_version()) {
                 std::vector<lfs::training::TemporalRasterRange> ranges;
                 if (!temporal_motion_ranges_.empty()) {
                     ranges.reserve(temporal_motion_ranges_.size());
@@ -5694,6 +5798,7 @@ namespace lfs::vis {
                 temporal_sample_ = std::make_shared<const core::SplatData>(
                     model->render_pose(std::move(pose.means), std::move(pose.rotations), std::move(pose.logits)));
                 temporal_sample_seconds_ = temporal_splat_seconds_;
+                temporal_source_generation_ = generation;
             }
             scene_state.combined_model = temporal_sample_.get();
             scene_state.owned_combined_model = temporal_sample_;

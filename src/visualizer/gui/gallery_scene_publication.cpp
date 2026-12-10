@@ -134,7 +134,7 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool hasSkyboxBackgroundNode(const std::vector<GalleryScenePublishNode>& nodes) noexcept {
             return nodes.size() > 1 &&
                    std::ranges::any_of(nodes, [](const auto& node) {
-                       return node.name == core::kSkyboxBackgroundNodeName;
+                       return core::is_skybox_background_node_name(node.name);
                    });
         }
 
@@ -193,7 +193,7 @@ namespace lfs::vis::gui {
                     .name = std::move(published.name),
                     .is_background = false,
                 });
-                materialized.back().is_background = materialized.back().name == core::kSkyboxBackgroundNodeName;
+                materialized.back().is_background = core::is_skybox_background_node_name(materialized.back().name);
             }
 
             if (materialized.empty())
@@ -282,7 +282,7 @@ namespace lfs::vis::gui {
                         (item.world_transform == bg_world_transform)
                             ? glm::mat4{1.0f}
                             : (world_to_bg * item.world_transform);
-                    if (auto inside = core::without_splats_outside_skybox(*src, *bg_bounds, model_to_bg)) {
+                    if (auto inside = core::with_splats_inside_skybox(*src, *bg_bounds, model_to_bg)) {
                         if (needs_cuda) {
                             cuda_owned.back() = std::move(*inside);
                             src = &cuda_owned.back();
@@ -588,7 +588,7 @@ namespace lfs::vis::gui {
             }
             if (publication.environment_source.empty())
                 throw std::runtime_error("gallery_project_hdr_unavailable: The HDR background file is missing.");
-        } else if (settings->environment_mode == EnvironmentBackgroundMode::Skybox) {
+        } else if (settings->environment_mode == EnvironmentBackgroundMode::Skysphere) {
             std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
             if (const auto ckpt_uuid = document->bound_checkpoint_uuid(); ckpt_uuid && *ckpt_uuid) {
                 if (const auto* checkpoint = document->find_checkpoint(**ckpt_uuid)) {

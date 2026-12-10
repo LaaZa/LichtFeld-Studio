@@ -12,6 +12,8 @@
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
 
+#include <core/nn/ops.hpp>
+
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -90,7 +92,8 @@ namespace lfs::python {
             const std::string& direction,
             const bool keep_subject,
             const int preview_mask_size,
-            const std::string& cache_dir) {
+            const std::string& cache_dir,
+            const std::optional<int> reviewed_border_offset) {
             if (!source)
                 throw std::invalid_argument("mask_range: source must not be None");
             slam::CaptureMaskRangeRequest req;
@@ -104,6 +107,7 @@ namespace lfs::python {
             if (!weights.empty())
                 req.weights = core::utf8_to_path(weights);
             req.dilation_radius = dilation;
+            req.reviewed_border_offset = reviewed_border_offset;
             req.apply_lens_circle = apply_lens_circle;
             req.circle_radius_fraction = circle_radius_fraction;
             req.direction = parseDirection(direction);
@@ -142,6 +146,7 @@ namespace lfs::python {
             .def_rw("out_time", &io::CaptureRange::out_time)
             .def_rw("excluded_spans", &io::CaptureRange::excluded_spans)
             .def_rw("density", &io::CaptureRange::density)
+            .def_rw("clip_density", &io::CaptureRange::clip_density)
             .def_rw("every_n", &io::CaptureRange::every_n)
             .def_rw("min_distance_m", &io::CaptureRange::min_distance_m)
             .def_rw("min_angle_deg", &io::CaptureRange::min_angle_deg)
@@ -217,21 +222,46 @@ namespace lfs::python {
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     if (lens < spec.static_lens_valid_mask.size())
                         spec.static_lens_valid_mask[lens] = {};
+                    if (lens < spec.external_static_lens_valid_mask.size())
+                        spec.external_static_lens_valid_mask[lens] = {};
                 },
                 nb::arg("lens"))
             .def(
+                "set_clip_mask",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t first, const uint64_t stop,
+                   const PyTensor& mask) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses || first >= stop)
+                        throw std::invalid_argument("Invalid Capture clip mask range");
+                    auto valid = slam::normalizeBinaryMaskU8(mask.tensor());
+                    if (!valid.is_valid())
+                        throw std::invalid_argument("Capture clip mask must be a uint8 image");
+                    for (auto& clip : spec.clip_masks) {
+                        if (clip.lens != lens || clip.stop <= first || stop <= clip.first)
+                            continue;
+                        if (clip.first != first || clip.stop != stop)
+                            throw std::invalid_argument("Overlapping Capture clip mask ranges");
+                        clip.valid = std::move(valid);
+                        return;
+                    }
+                    spec.ensureLensCount(lens + 1);
+                    spec.clip_masks.push_back({lens, first, stop, std::move(valid)});
+                },
+                nb::arg("lens"), nb::arg("first"), nb::arg("stop"), nb::arg("mask"))
+            .def(
                 "set_frame_mask",
-                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask) {
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask,
+                   const bool replaces_static) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
                     if (norm.is_valid())
-                        spec.frame_valid_masks[lens][frame_index] = std::move(norm);
+                        spec.frame_valid_masks[lens][frame_index] = {
+                            std::move(norm), replaces_static, replaces_static, true};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
-                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"),
+                nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"), nb::arg("replaces_static") = false,
                 "Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "set_frame_mask_path",
@@ -325,6 +355,8 @@ namespace lfs::python {
                 for (const auto& [src_idx, p] : job.allMaskPaths())
                     out[nb::cast(src_idx)] = core::path_to_utf8(p);
                 return out; })
+            .def("mask_count", [](const slam::CaptureMaskRangeJob& job) {
+                return job.allMaskPaths().size(); })
             .def("populate_mask_spec", &slam::CaptureMaskRangeJob::populateMaskSpec, nb::arg("spec"));
 
         nb::class_<slam::CaptureSource>(
@@ -337,6 +369,19 @@ namespace lfs::python {
             .def_prop_ro("duration", &slam::CaptureSource::duration)
             .def_prop_ro("lens_count", &slam::CaptureSource::lensCount)
             .def_prop_ro("clip_count", &slam::CaptureSource::clipCount)
+            .def("without_video", &slam::CaptureSource::withoutVideo, nb::arg("index"), nb::call_guard<nb::gil_scoped_release>(), "Rebuild a video source without the selected clip, reusing unchanged clip metadata.")
+            .def(
+                "with_videos",
+                [](const slam::CaptureSource& s, const std::vector<std::string>& paths) {
+                    std::vector<std::filesystem::path> fs_paths;
+                    fs_paths.reserve(paths.size());
+                    for (const auto& p : paths)
+                        fs_paths.push_back(core::utf8_to_path(p));
+                    nb::gil_scoped_release release;
+                    return s.withVideos(fs_paths);
+                },
+                nb::arg("paths"),
+                "Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.")
             .def_prop_ro("video_paths", [](const slam::CaptureSource& s) {
                 std::vector<std::string> out;
                 const auto paths = s.videoPaths();
@@ -359,6 +404,11 @@ namespace lfs::python {
                     d["height"] = c.height;
                     d["fps"] = c.fps;
                     d["size_bytes"] = c.size_bytes;
+                    d["color"] = c.preview.color;
+                    d["hdr_type"] = c.preview.hdr_type;
+                    d["assumed_sdr"] = c.preview.assumed_sdr;
+                    d["projection"] = c.preview.projection;
+                    d["projection_calibrated"] = bool(c.preview.calibration);
                     out.append(d);
                 }
                 return out;
@@ -432,9 +482,10 @@ namespace lfs::python {
                     if (!res.first.is_valid() || !res.second.is_valid())
                         return nb::none();
                     return nb::make_tuple(PyTensor(std::move(res.first)), PyTensor(std::move(res.second))); }, nb::arg("keep_every") = 1)
-            .def("compute_sharpness", [](const slam::CaptureSource& s, const size_t lens, const int max_dim, const int stride) {
+            .def("compute_sharpness", [](const slam::CaptureSource& s, const size_t lens, const int max_dim, const int stride, const size_t first, const size_t stop) {
                     nb::gil_scoped_release release;
-                    return s.computeSharpness(lens, max_dim, stride); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1)
+                    return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
+            .def("select_frames", &slam::CaptureSource::selectFrames, nb::arg("range"), nb::arg("lens") = size_t(0), nb::call_guard<nb::gil_scoped_release>())
             .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality) {
                     slam::CaptureExportResult res;
                     {
@@ -445,7 +496,7 @@ namespace lfs::python {
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
                     return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95)
-            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "");
+            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt);
 
         m.def(
             "open",
@@ -478,7 +529,7 @@ namespace lfs::python {
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
               nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
-              nb::arg("cache_dir") = "",
+              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt,
               "Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.");
 
         m.def(
@@ -632,6 +683,24 @@ namespace lfs::python {
             nb::arg("h"), nb::arg("w"), nb::arg("static_masked") = std::nullopt,
             nb::arg("frame_add") = std::nullopt, nb::arg("frame_erase") = std::nullopt,
             "Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).");
+
+        m.def(
+            "offset_masked_boundary_u8",
+            [](const PyTensor& mask, const int offset) {
+                const auto& input = mask.tensor();
+                if (!input.is_valid() || input.ndim() != 2 || input.dtype() != core::DataType::UInt8 ||
+                    input.numel() == 0 || offset < -6 || offset > 6)
+                    throw std::invalid_argument("Expected a nonempty uint8 mask and a border offset between -6 and 6");
+                if (offset == 0)
+                    return PyTensor(input);
+                nb::gil_scoped_release release;
+                const auto shape = input.shape();
+                const auto binary = input.cuda().gt(0).to(core::DataType::Float32).reshape({1, 1, static_cast<int>(shape[0]), static_cast<int>(shape[1])});
+                const auto result = core::nn::offset_binary_disk(binary, offset);
+                return PyTensor(result.reshape(shape).mul(255).to(core::DataType::UInt8).cpu());
+            },
+            nb::arg("mask"), nb::arg("offset"),
+            "Expand or contract a CPU uint8 masked-pixel tensor by a signed offset.");
 
         m.def(
             "mask_coverage",

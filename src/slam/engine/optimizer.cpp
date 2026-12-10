@@ -65,6 +65,68 @@ namespace lfs::slam::engine {
             return A_inv.allFinite();
         }
 
+        // TBB-parallel right-looking blocked lower-triangular Cholesky factorization (A = L * L^T).
+        // Reads and overwrites only the lower triangle of A; deterministic because each parallel
+        // task updates a disjoint (rb, cb) lower-triangular tile with nested Eigen OpenMP disabled.
+        bool blockedCholeskyFactorize(Eigen::MatrixXd& A) {
+            const int n = static_cast<int>(A.rows());
+            if (n <= 0 || A.cols() != n)
+                return false;
+            struct EigenSingleThreadGuard {
+                int prev = Eigen::nbThreads();
+                EigenSingleThreadGuard() { Eigen::setNbThreads(1); }
+                ~EigenSingleThreadGuard() { Eigen::setNbThreads(prev); }
+            } single_thread_guard;
+
+            constexpr int kNb = 128;
+            std::vector<std::pair<int, int>> tiles;
+            for (int k = 0; k < n; k += kNb) {
+                const int b = std::min(kNb, n - k);
+                Eigen::LLT<Eigen::MatrixXd> diag_llt(A.block(k, k, b, b));
+                if (diag_llt.info() != Eigen::Success)
+                    return false;
+                A.block(k, k, b, b).triangularView<Eigen::Lower>() = diag_llt.matrixL();
+                const int next = k + b;
+                const int rem = n - next;
+                if (rem <= 0)
+                    break;
+
+                const int n_blks = (rem + kNb - 1) / kNb;
+                const auto L11 = A.block(k, k, b, b).triangularView<Eigen::Lower>();
+                tbb::parallel_for(tbb::blocked_range<int>(0, n_blks, 1), [&](const tbb::blocked_range<int>& r) {
+                    for (int rb = r.begin(); rb < r.end(); ++rb) {
+                        const int r0 = next + rb * kNb;
+                        const int bh = std::min(kNb, n - r0);
+                        Eigen::MatrixXd panel_t = A.block(r0, k, bh, b).transpose();
+                        L11.solveInPlace(panel_t);
+                        A.block(r0, k, bh, b) = panel_t.transpose();
+                    }
+                });
+
+                tiles.clear();
+                tiles.reserve(size_t(n_blks) * size_t(n_blks + 1) / 2);
+                for (int cb = 0; cb < n_blks; ++cb) {
+                    for (int rb = cb; rb < n_blks; ++rb)
+                        tiles.emplace_back(rb, cb);
+                }
+                const auto L21 = A.block(next, k, rem, b);
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, tiles.size(), 1),
+                                  [&](const tbb::blocked_range<size_t>& r) {
+                                      for (size_t ti = r.begin(); ti < r.end(); ++ti) {
+                                          const auto [rb, cb] = tiles[ti];
+                                          const int r0 = next + rb * kNb;
+                                          const int c0 = next + cb * kNb;
+                                          const int bh = std::min(kNb, n - r0);
+                                          const int bw = std::min(kNb, n - c0);
+                                          A.block(r0, c0, bh, bw).noalias() -=
+                                              L21.middleRows(r0 - next, bh) *
+                                              L21.middleRows(c0 - next, bw).transpose();
+                                      }
+                                  });
+            }
+            return true;
+        }
+
         Eigen::Matrix<double, 7, 7> adjointSim3(const Sim3& S) {
             Eigen::Matrix<double, 7, 7> Ad = Eigen::Matrix<double, 7, 7>::Zero();
             Ad.block<3, 3>(0, 0) = S.R;
@@ -556,7 +618,9 @@ namespace lfs::slam::engine {
                     const Eigen::Vector3d p_rig = P[e.pose_idx].pose_cw * X[e.point_idx].pos;
                     Eigen::Vector2d uv;
                     if (!cam.projectRig(e.sensor, p_rig, uv, false)) {
-                        sum += 25.0 * delta2;
+                        // Penalize out-of-domain projections strongly enough to keep points in front of the
+                        // camera without letting a single boundary crossing dominate intrinsics LM steps.
+                        sum += 100.0 * delta2;
                         continue;
                     }
                     const double e2 = e.inv_var * (uv - e.pixel).squaredNorm();
@@ -658,7 +722,7 @@ namespace lfs::slam::engine {
                     continue;
                 Eigen::Vector2d uv;
                 if (!active_cam.projectRig(e.sensor, poses[e.pose_idx].pose_cw * points[e.point_idx].pos, uv, false)) {
-                    c_vis += 25.0 * delta2;
+                    c_vis += std::max(1000.0 * delta2, 1e4);
                     continue;
                 }
                 double rho = 0.0, w = 1.0;
@@ -935,7 +999,17 @@ namespace lfs::slam::engine {
         }
 
         const bool has_inertial_chain = !rot_priors.empty() || !imu_triplets.empty();
-        const bool use_pcg = !use_dense && !opt_mono && n_var > 120;
+        const double block_density =
+            (!use_dense && n_var > 0)
+                ? (2.0 * double(block_keys.size())) / (double(n_var) * double(n_var))
+                : 0.0;
+        const bool use_blocked_dense_llt =
+            !use_dense && n_var <= 950 &&
+            (block_density >= 0.08 || (n_var <= 650 && block_keys.size() >= 6000));
+        const bool use_pcg = !use_dense && !use_blocked_dense_llt && !opt_mono && n_var > 120;
+        Eigen::MatrixXd S_dense_blocked;
+        if (use_blocked_dense_llt)
+            S_dense_blocked.resize(cam_dim, cam_dim);
         std::vector<Eigen::Matrix<double, 6, 6>> sparse_blocks(block_keys.size());
         std::vector<Eigen::Matrix<double, 6, 6>> cached_point_blocks(block_keys.size());
         Eigen::VectorXd cached_point_rhs = !use_dense ? Eigen::VectorXd::Zero(cam_dim) : Eigen::VectorXd();
@@ -1770,60 +1844,118 @@ namespace lfs::slam::engine {
                         }
 
                         if (!solved) {
-                            if (!ensure_sparse_ldlt()) {
-                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                reject_trial();
-                                continue;
-                            }
-                            // Scatter directly into the pre-analyzed CSC sparse value array (zero triplets/re-ordering).
-                            double* val_ptr = S_sparse.valuePtr();
-                            std::fill_n(val_ptr, S_sparse.nonZeros(), 0.0);
-                            for (size_t bi = 0; bi < sparse_blocks.size(); ++bi) {
-                                const auto& blk = sparse_blocks[bi];
-                                const auto& oa = block_off_a[bi];
-                                const auto& ob = block_off_b[bi];
-                                for (int r = 0; r < 6; ++r) {
-                                    for (int c = 0; c < 6; ++c) {
-                                        const int idx = r * 6 + c;
-                                        const int32_t pa = oa[idx];
-                                        if (pa < 0)
-                                            continue;
-                                        const double val = blk(r, c);
-                                        val_ptr[pa] = val;
-                                        const int32_t pb = ob[idx];
-                                        if (pb >= 0)
-                                            val_ptr[pb] = val;
+                            if (use_blocked_dense_llt) {
+                                // Populate lower triangle of S_dense_blocked in parallel (each block (vb, va) is disjoint).
+                                tbb::parallel_for(tbb::blocked_range<int>(0, cam_dim, 64),
+                                                  [&](const tbb::blocked_range<int>& r) {
+                                                      for (int c = r.begin(); c < r.end(); ++c)
+                                                          S_dense_blocked.col(c).tail(cam_dim - c).setZero();
+                                                  });
+                                tbb::parallel_for(tbb::blocked_range<size_t>(0, sparse_blocks.size(), 256),
+                                                  [&](const tbb::blocked_range<size_t>& r) {
+                                                      for (size_t bi = r.begin(); bi < r.end(); ++bi) {
+                                                          const int va = int(uint32_t(block_keys[bi] >> 32));
+                                                          const int vb = int(uint32_t(block_keys[bi]));
+                                                          const auto& blk = sparse_blocks[bi];
+                                                          if (va == vb) {
+                                                              S_dense_blocked.block<6, 6>(6 * va, 6 * va) =
+                                                                  0.5 * (blk + blk.transpose());
+                                                          } else {
+                                                              S_dense_blocked.block<6, 6>(6 * vb, 6 * va) =
+                                                                  blk.transpose();
+                                                          }
+                                                      }
+                                                  });
+                                if (!blockedCholeskyFactorize(S_dense_blocked)) {
+                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                    reject_trial();
+                                    continue;
+                                }
+                                const auto L_view = S_dense_blocked.triangularView<Eigen::Lower>();
+                                const auto Lt_view = S_dense_blocked.triangularView<Eigen::Lower>().transpose();
+                                if (opt_mono) {
+                                    Eigen::MatrixXd U = S_ci;
+                                    L_view.solveInPlace(U);
+                                    Lt_view.solveInPlace(U);
+                                    Eigen::VectorXd v = rhs;
+                                    L_view.solveInPlace(v);
+                                    Lt_view.solveInPlace(v);
+                                    if (!U.allFinite() || !v.allFinite()) {
+                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                        reject_trial();
+                                        continue;
+                                    }
+                                    const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
+                                    Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
+                                    if (m_ldlt.info() != Eigen::Success) {
+                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                        reject_trial();
+                                        continue;
+                                    }
+                                    delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
+                                    delta_c = v - U * delta_i;
+                                } else {
+                                    delta_c = rhs;
+                                    L_view.solveInPlace(delta_c);
+                                    Lt_view.solveInPlace(delta_c);
+                                }
+                                ++ldlt_solves;
+                            } else {
+                                if (!ensure_sparse_ldlt()) {
+                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                    reject_trial();
+                                    continue;
+                                }
+                                // Scatter directly into the pre-analyzed CSC sparse value array (zero triplets/re-ordering).
+                                double* val_ptr = S_sparse.valuePtr();
+                                std::fill_n(val_ptr, S_sparse.nonZeros(), 0.0);
+                                for (size_t bi = 0; bi < sparse_blocks.size(); ++bi) {
+                                    const auto& blk = sparse_blocks[bi];
+                                    const auto& oa = block_off_a[bi];
+                                    const auto& ob = block_off_b[bi];
+                                    for (int r = 0; r < 6; ++r) {
+                                        for (int c = 0; c < 6; ++c) {
+                                            const int idx = r * 6 + c;
+                                            const int32_t pa = oa[idx];
+                                            if (pa < 0)
+                                                continue;
+                                            const double val = blk(r, c);
+                                            val_ptr[pa] = val;
+                                            const int32_t pb = ob[idx];
+                                            if (pb >= 0)
+                                                val_ptr[pb] = val;
+                                        }
                                     }
                                 }
-                            }
-                            sparse_solver.factorize(S_sparse);
-                            if (sparse_solver.info() != Eigen::Success) {
-                                t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                reject_trial();
-                                continue;
-                            }
-                            if (opt_mono) {
-                                // Exact block Schur complement solve for 5 global intrinsics (zero sparse fill-in!).
-                                const Eigen::MatrixXd U = sparse_solver.solve(S_ci);
-                                const Eigen::VectorXd v = sparse_solver.solve(rhs);
-                                if (sparse_solver.info() != Eigen::Success || !U.allFinite() || !v.allFinite()) {
+                                sparse_solver.factorize(S_sparse);
+                                if (sparse_solver.info() != Eigen::Success) {
                                     t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
                                     reject_trial();
                                     continue;
                                 }
-                                const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
-                                Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
-                                if (m_ldlt.info() != Eigen::Success) {
-                                    t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
-                                    reject_trial();
-                                    continue;
+                                if (opt_mono) {
+                                    // Exact block Schur complement solve for 5 global intrinsics (zero sparse fill-in!).
+                                    const Eigen::MatrixXd U = sparse_solver.solve(S_ci);
+                                    const Eigen::VectorXd v = sparse_solver.solve(rhs);
+                                    if (sparse_solver.info() != Eigen::Success || !U.allFinite() || !v.allFinite()) {
+                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                        reject_trial();
+                                        continue;
+                                    }
+                                    const Eigen::Matrix<double, kIntrDim, kIntrDim> M = S_ii - S_ci.transpose() * U;
+                                    Eigen::LDLT<Eigen::Matrix<double, kIntrDim, kIntrDim>> m_ldlt(M);
+                                    if (m_ldlt.info() != Eigen::Success) {
+                                        t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
+                                        reject_trial();
+                                        continue;
+                                    }
+                                    delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
+                                    delta_c = v - U * delta_i;
+                                } else {
+                                    delta_c = sparse_solver.solve(rhs);
                                 }
-                                delta_i = m_ldlt.solve(rhs_i - S_ci.transpose() * v);
-                                delta_c = v - U * delta_i;
-                            } else {
-                                delta_c = sparse_solver.solve(rhs);
+                                ++ldlt_solves;
                             }
-                            ++ldlt_solves;
                         }
                         t_solve += std::chrono::duration<double>(std::chrono::steady_clock::now() - tsv0).count();
                     }
@@ -2007,12 +2139,31 @@ namespace lfs::slam::engine {
         const int total_dim = dof * n_var;
         double lambda = 1e-3;
 
+        // Normalize pose-graph translation residuals by the median edge translation length so
+        // rotation (rad) and translation stiffness stay consistent across arbitrary and metric map scales.
+        double median_edge_len = 1.0;
+        {
+            std::vector<double> lens;
+            lens.reserve(edges.size());
+            for (const auto& e : edges) {
+                const double len = e.S_ij_meas.t.norm();
+                if (std::isfinite(len) && len > 1e-4)
+                    lens.push_back(len);
+            }
+            if (!lens.empty()) {
+                const size_t mid = lens.size() / 2;
+                std::nth_element(lens.begin(), lens.begin() + ptrdiff_t(mid), lens.end());
+                median_edge_len = std::max(1e-3, lens[mid]);
+            }
+        }
+        const double inv_t_var = 1.0 / (median_edge_len * median_edge_len);
+
         auto eval_cost = [&](const std::vector<PoseGraphNode>& state) {
             double cost = 0.0;
             for (const auto& e : edges) {
                 const Sim3 err_S = e.S_ij_meas.inverse() * (state[e.idx_i].S_cw * state[e.idx_j].S_cw.inverse());
                 const Eigen::Matrix<double, 7, 1> r = logSim3(err_S);
-                cost += e.weight * r.head<6>().squaredNorm();
+                cost += e.weight * (r.head<3>().squaredNorm() + inv_t_var * r.segment<3>(3).squaredNorm());
                 if (!fix_scale) {
                     const double ws = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
                     cost += ws * r[6] * r[6];
@@ -2021,82 +2172,154 @@ namespace lfs::slam::engine {
             return cost;
         };
 
+        // Precompute the fixed block sparsity pattern and analyze the sparse Cholesky graph once.
+        auto key_of = [](int a, int b) -> uint64_t {
+            return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
+        };
+        std::vector<uint64_t> block_keys;
+        block_keys.reserve(size_t(n_var) + edges.size());
+        for (int v = 0; v < n_var; ++v)
+            block_keys.push_back(key_of(v, v));
+        for (const auto& e : edges) {
+            const int vi = node_to_var[e.idx_i];
+            const int vj = node_to_var[e.idx_j];
+            if (vi >= 0 && vj >= 0 && vi != vj)
+                block_keys.push_back(vi < vj ? key_of(vi, vj) : key_of(vj, vi));
+        }
+        std::sort(block_keys.begin(), block_keys.end());
+        block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+
+        std::unordered_map<uint64_t, size_t> block_lookup;
+        block_lookup.reserve(block_keys.size() * 2 + 16);
+        for (size_t bi = 0; bi < block_keys.size(); ++bi)
+            block_lookup.emplace(block_keys[bi], bi);
+
+        Eigen::SparseMatrix<double> H_sparse(total_dim, total_dim);
+        {
+            std::vector<Eigen::Triplet<double>> pat;
+            pat.reserve(block_keys.size() * size_t(dof * dof) * 2);
+            for (const uint64_t k : block_keys) {
+                const int va = int(uint32_t(k >> 32));
+                const int vb = int(uint32_t(k));
+                for (int r = 0; r < dof; ++r) {
+                    for (int c = 0; c < dof; ++c) {
+                        if (va == vb && c < r)
+                            continue;
+                        pat.emplace_back(dof * va + r, dof * vb + c, 1.0);
+                        if (va != vb || r != c)
+                            pat.emplace_back(dof * vb + c, dof * va + r, 1.0);
+                    }
+                }
+            }
+            H_sparse.setFromTriplets(pat.begin(), pat.end());
+            H_sparse.makeCompressed();
+        }
+
+        // Precompute direct value-array offsets for every block entry so numerical updates are O(nnz) with zero allocations.
+        struct BlockOffsets {
+            int va = 0;
+            int vb = 0;
+            std::array<int, 49> upper_idx{};
+            std::array<int, 49> lower_idx{};
+        };
+        std::vector<BlockOffsets> blk_offsets(block_keys.size());
+        auto find_sparse_offset = [&](int row, int col) -> int {
+            const int start = H_sparse.outerIndexPtr()[col];
+            const int end = H_sparse.outerIndexPtr()[col + 1];
+            const int* rows = H_sparse.innerIndexPtr();
+            const int* it = std::lower_bound(rows + start, rows + end, row);
+            return (it != rows + end && *it == row) ? int(it - rows) : -1;
+        };
+        for (size_t bi = 0; bi < block_keys.size(); ++bi) {
+            auto& bo = blk_offsets[bi];
+            bo.va = int(uint32_t(block_keys[bi] >> 32));
+            bo.vb = int(uint32_t(block_keys[bi]));
+            bo.upper_idx.fill(-1);
+            bo.lower_idx.fill(-1);
+            for (int r = 0; r < dof; ++r) {
+                for (int c = 0; c < dof; ++c) {
+                    if (bo.va == bo.vb && c < r)
+                        continue;
+                    bo.upper_idx[size_t(r * 7 + c)] = find_sparse_offset(dof * bo.va + r, dof * bo.vb + c);
+                    if (bo.va != bo.vb || r != c)
+                        bo.lower_idx[size_t(r * 7 + c)] = find_sparse_offset(dof * bo.vb + c, dof * bo.va + r);
+                }
+            }
+        }
+
+        Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+        solver.analyzePattern(H_sparse);
+
+        std::vector<Eigen::Matrix<double, 7, 7>> blocks(block_keys.size());
+        Eigen::VectorXd g(total_dim);
         double cur_cost = eval_cost(nodes);
         bool any_applied = false;
 
         for (int iter = 0; iter < max_iterations; ++iter) {
-            std::unordered_map<uint64_t, Eigen::MatrixXd> blocks;
-            blocks.reserve(edges.size() * 2 + size_t(n_var));
-            Eigen::VectorXd g = Eigen::VectorXd::Zero(total_dim);
-
-            auto key_of = [](int a, int b) -> uint64_t {
-                return (uint64_t(uint32_t(a)) << 32) | uint32_t(b);
-            };
-            auto add_blk = [&](int a, int b, const Eigen::MatrixXd& M) {
-                auto [it, ins] = blocks.emplace(key_of(a, b), Eigen::MatrixXd::Zero(dof, dof));
-                it->second.noalias() += M;
-            };
+            for (auto& blk : blocks)
+                blk.setZero();
+            g.setZero();
 
             for (const auto& e : edges) {
                 const Sim3 E = e.S_ij_meas.inverse() * (nodes[e.idx_i].S_cw * nodes[e.idx_j].S_cw.inverse());
                 const Eigen::Matrix<double, 7, 1> r7 = logSim3(E);
-                const Eigen::VectorXd r = r7.head(dof);
 
                 const Eigen::Matrix<double, 7, 7> Ji7 = adjointSim3(e.S_ij_meas.inverse());
                 const Eigen::Matrix<double, 7, 7> Jj7 = -adjointSim3(E);
-                const Eigen::MatrixXd Ji = Ji7.topLeftCorner(dof, dof);
-                const Eigen::MatrixXd Jj = Jj7.topLeftCorner(dof, dof);
-                Eigen::VectorXd w_diag(dof);
-                w_diag.head<6>().setConstant(e.weight);
+                Eigen::Matrix<double, 7, 1> w7 = Eigen::Matrix<double, 7, 1>::Zero();
+                w7.head<3>().setConstant(e.weight);
+                w7.segment<3>(3).setConstant(e.weight * inv_t_var);
                 if (!fix_scale)
-                    w_diag[6] = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
-                const auto W = w_diag.asDiagonal();
+                    w7[6] = (e.scale_weight > 0.0) ? e.scale_weight : e.weight;
+                const auto W = w7.asDiagonal();
 
                 const int vi = node_to_var[e.idx_i];
                 const int vj = node_to_var[e.idx_j];
                 if (vi >= 0) {
-                    add_blk(vi, vi, Ji.transpose() * W * Ji);
-                    g.segment(dof * vi, dof).noalias() += Ji.transpose() * (W * r);
+                    const size_t bii = block_lookup.at(key_of(vi, vi));
+                    blocks[bii].noalias() += Ji7.transpose() * W * Ji7;
+                    const Eigen::Matrix<double, 7, 1> gi = Ji7.transpose() * (W * r7);
+                    g.segment(dof * vi, dof).noalias() += gi.head(dof);
                 }
                 if (vj >= 0) {
-                    add_blk(vj, vj, Jj.transpose() * W * Jj);
-                    g.segment(dof * vj, dof).noalias() += Jj.transpose() * (W * r);
+                    const size_t bjj = block_lookup.at(key_of(vj, vj));
+                    blocks[bjj].noalias() += Jj7.transpose() * W * Jj7;
+                    const Eigen::Matrix<double, 7, 1> gj = Jj7.transpose() * (W * r7);
+                    g.segment(dof * vj, dof).noalias() += gj.head(dof);
                 }
                 if (vi >= 0 && vj >= 0 && vi != vj) {
-                    const Eigen::MatrixXd Hij = Ji.transpose() * W * Jj;
-                    if (vi < vj)
-                        add_blk(vi, vj, Hij);
-                    else
-                        add_blk(vj, vi, Hij.transpose());
+                    const Eigen::Matrix<double, 7, 7> Hij = Ji7.transpose() * W * Jj7;
+                    if (vi < vj) {
+                        blocks[block_lookup.at(key_of(vi, vj))].noalias() += Hij;
+                    } else {
+                        blocks[block_lookup.at(key_of(vj, vi))].noalias() += Hij.transpose();
+                    }
                 }
             }
 
             bool accepted = false;
+            double* h_vals = H_sparse.valuePtr();
             for (int trial = 0; trial < 6; ++trial) {
-                std::vector<Eigen::Triplet<double>> triplets;
-                triplets.reserve(blocks.size() * size_t(dof * dof));
-                for (const auto& [k, blk] : blocks) {
-                    const int va = int(uint32_t(k >> 32));
-                    const int vb = int(uint32_t(k));
+                for (size_t bi = 0; bi < blocks.size(); ++bi) {
+                    const auto& bo = blk_offsets[bi];
+                    const auto& blk = blocks[bi];
                     for (int r = 0; r < dof; ++r) {
                         for (int c = 0; c < dof; ++c) {
-                            if (va == vb && c < r)
+                            if (bo.va == bo.vb && c < r)
                                 continue;
                             double val = blk(r, c);
-                            if (va == vb && r == c)
+                            if (bo.va == bo.vb && r == c)
                                 val += lambda * std::max(1e-4, std::abs(val));
-                            if (val == 0.0)
-                                continue;
-                            triplets.emplace_back(dof * va + r, dof * vb + c, val);
-                            if (va != vb || r != c)
-                                triplets.emplace_back(dof * vb + c, dof * va + r, val);
+                            const int uo = bo.upper_idx[size_t(r * 7 + c)];
+                            if (uo >= 0)
+                                h_vals[uo] = val;
+                            const int lo = bo.lower_idx[size_t(r * 7 + c)];
+                            if (lo >= 0)
+                                h_vals[lo] = val;
                         }
                     }
                 }
-                Eigen::SparseMatrix<double> H_sparse(total_dim, total_dim);
-                H_sparse.setFromTriplets(triplets.begin(), triplets.end());
-                Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
-                solver.compute(H_sparse);
+                solver.factorize(H_sparse);
                 if (solver.info() != Eigen::Success) {
                     lambda *= 5.0;
                     continue;
@@ -2125,7 +2348,7 @@ namespace lfs::slam::engine {
                     lambda = std::max(1e-8, lambda * 0.35);
                     any_applied = true;
                     accepted = true;
-                    if (rel < 1e-6 && dx.norm() < 1e-5)
+                    if (rel < 1e-6 || (rel < 1e-5 && dx.norm() < 1e-4))
                         iter = max_iterations;
                     break;
                 }

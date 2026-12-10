@@ -141,7 +141,9 @@ namespace lfs::slam {
                 const double tr = double(r.timestamp_ns) * 1e-9;
                 const double t_end = std::min(tr, tb);
                 const double dt = t_end - t_cur;
-                if (dt > 0.0 && tr > tl && (tr - tl) < 0.05) {
+                if (dt > 0.0 && tr > tl) {
+                    if ((tr - tl) >= 0.05)
+                        return ImuPreint{};
                     const double u = std::clamp((0.5 * (t_cur + t_end) - tl) / (tr - tl), 0.0, 1.0);
                     const Eigen::Vector3d w = (1.0 - u) * to_vec3(l.gyro_radps) + u * to_vec3(r.gyro_radps) - bg;
                     const Eigen::Vector3d a = (1.0 - u) * to_vec3(l.accel_mps2) + u * to_vec3(r.accel_mps2);
@@ -161,7 +163,7 @@ namespace lfs::slam {
                 if (t_end >= tr - 1e-12)
                     ++it;
             }
-            out.valid = (out.dt > 0.5 * (tb - ta) && out.dt > 1e-4);
+            out.valid = (out.dt >= 0.95 * (tb - ta) && out.dt > 1e-4 && out.dp.allFinite() && out.dv.allFinite());
             return out;
         }
 
@@ -383,22 +385,36 @@ namespace lfs::slam {
         Eigen::Vector3d best_bg = Eigen::Vector3d::Zero();
         if (options.refine_timeshift) {
             const size_t stride = std::max<size_t>(1, N / 120);
-            double best_err = 1e9;
-            const double lo = options.initial_timeshift_s - options.timeshift_search_radius_s;
-            const double hi = options.initial_timeshift_s + options.timeshift_search_radius_s;
-            constexpr int kCoarse = 30;
-            for (int i = 0; i <= kCoarse; ++i) {
-                const double sh = lo + (hi - lo) * double(i) / double(kCoarse);
-                Eigen::Vector3d bg;
-                const double e = eval_timeshift_and_bg(keyframes, imu, R_c0_i, sh, bg, stride);
-                if (e < best_err) {
-                    best_err = e;
-                    best_shift = sh;
-                    best_bg = bg;
+            double radius = std::max(0.005, options.timeshift_search_radius_s);
+            constexpr double kMaxRadius = 0.120;
+            double lo = options.initial_timeshift_s - radius;
+            double hi = options.initial_timeshift_s + radius;
+            for (int expand = 0; expand < 3; ++expand) {
+                lo = options.initial_timeshift_s - radius;
+                hi = options.initial_timeshift_s + radius;
+                double best_err = 1e9;
+                int best_idx = -1;
+                constexpr int kCoarse = 30;
+                for (int i = 0; i <= kCoarse; ++i) {
+                    const double sh = lo + (hi - lo) * double(i) / double(kCoarse);
+                    Eigen::Vector3d bg;
+                    const double e = eval_timeshift_and_bg(keyframes, imu, R_c0_i, sh, bg, stride);
+                    if (e < best_err) {
+                        best_err = e;
+                        best_shift = sh;
+                        best_bg = bg;
+                        best_idx = i;
+                    }
                 }
+                if ((best_idx == 0 || best_idx == kCoarse) && radius < kMaxRadius - 1e-6) {
+                    radius = std::min(kMaxRadius, radius * 2.0);
+                    continue;
+                }
+                break;
             }
-            double a = std::max(lo, best_shift - 0.003);
-            double b = std::min(hi, best_shift + 0.003);
+            const double bracket = std::max(0.003, (hi - lo) / 20.0);
+            double a = std::max(lo, best_shift - bracket);
+            double b = std::min(hi, best_shift + bracket);
             constexpr double kPhi = 0.6180339887498949;
             double c = b - kPhi * (b - a);
             double d = a + kPhi * (b - a);
@@ -426,10 +442,88 @@ namespace lfs::slam {
         }
         double all_gyro_med_deg = 0.0;
         (void)eval_timeshift_and_bg(keyframes, imu, R_c0_i, best_shift, best_bg, 1, &all_gyro_med_deg);
+
+        // 1b. Joint 6-DOF (cam0<-IMU extrinsic rotation + gyro bias) refinement with prior toward factory R_c0_i.
+        // Solving jointly prevents gyro bias from absorbing constant-turn extrinsic misalignment.
+        Eigen::Matrix3d R_c0_i_use = R_c0_i;
+        {
+            struct RotObs {
+                Eigen::Vector3d phi_c;
+                Eigen::Vector3d phi_i;
+                double dt = 0.0;
+            };
+            std::vector<RotObs> rot_obs;
+            rot_obs.reserve(N);
+            for (size_t k = 0; k + 1 < N; ++k) {
+                const double t0 = double(keyframes[k].timestamp_ns) * 1e-9 + best_shift;
+                const double t1 = double(keyframes[k + 1].timestamp_ns) * 1e-9 + best_shift;
+                if (t1 - t0 < 0.04 || t1 - t0 > 1.5)
+                    continue;
+                const auto pre = preintegrate_interval(imu, t0, t1, best_bg);
+                if (!pre.valid)
+                    continue;
+                const Eigen::Matrix3d Rc0 = to_mat3(keyframes[k].R_w_c0);
+                const Eigen::Matrix3d Rc1 = to_mat3(keyframes[k + 1].R_w_c0);
+                const Eigen::Vector3d phi_c = so3_log(Rc0.transpose() * Rc1);
+                if (phi_c.norm() < 0.015)
+                    continue;
+                rot_obs.push_back({phi_c, so3_log(pre.dR), pre.dt});
+            }
+            if (rot_obs.size() >= 15) {
+                Eigen::Matrix3d R_ref = R_c0_i;
+                Eigen::Vector3d dbg_acc = Eigen::Vector3d::Zero();
+                constexpr double kPriorSigmaRad = 1.5 * std::numbers::pi / 180.0;
+                constexpr double kPriorInvVar = 1.0 / (kPriorSigmaRad * kPriorSigmaRad);
+                constexpr double kBgPriorInvVar = 1.0 / (0.05 * 0.05);
+                constexpr double kObsSigmaRad = 0.002;
+                constexpr double kObsInvVar = 1.0 / (kObsSigmaRad * kObsSigmaRad);
+                for (int it = 0; it < 8; ++it) {
+                    const Eigen::Vector3d r_prior = so3_log(R_c0_i.transpose() * R_ref);
+                    Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+                    Eigen::Matrix<double, 6, 1> rhs = Eigen::Matrix<double, 6, 1>::Zero();
+                    H.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity() * kPriorInvVar;
+                    rhs.head<3>() = -kPriorInvVar * r_prior;
+                    H.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity() * kBgPriorInvVar;
+                    rhs.tail<3>() = -kBgPriorInvVar * dbg_acc;
+                    for (const auto& ro : rot_obs) {
+                        const Eigen::Vector3d p = R_ref.transpose() * ro.phi_c;
+                        const Eigen::Vector3d res = (ro.phi_i - ro.dt * dbg_acc) - p;
+                        const double rnorm = res.norm();
+                        const double w = (rnorm <= kObsSigmaRad ? 1.0 : (kObsSigmaRad / rnorm)) * kObsInvVar;
+                        Eigen::Matrix<double, 3, 6> J;
+                        J.leftCols<3>() << 0.0, -p.z(), p.y(),
+                            p.z(), 0.0, -p.x(),
+                            -p.y(), p.x(), 0.0;
+                        J.rightCols<3>() = ro.dt * Eigen::Matrix3d::Identity();
+                        H.noalias() += w * (J.transpose() * J);
+                        rhs.noalias() += w * (J.transpose() * res);
+                    }
+                    H.diagonal().array() += 1e-9;
+                    const Eigen::Matrix<double, 6, 1> dx = H.ldlt().solve(rhs);
+                    if (!dx.allFinite())
+                        break;
+                    R_ref = R_ref * so3_exp(dx.head<3>());
+                    dbg_acc += dx.tail<3>();
+                    if (dx.norm() < 1e-6)
+                        break;
+                }
+                const double ext_delta_deg = so3_log(R_c0_i.transpose() * R_ref).norm() * 180.0 / std::numbers::pi;
+                if (std::isfinite(ext_delta_deg) && ext_delta_deg > 1e-4 && ext_delta_deg <= 2.5) {
+                    Eigen::Vector3d bg_ref = best_bg + dbg_acc;
+                    double ref_med_deg = all_gyro_med_deg;
+                    (void)eval_timeshift_and_bg(keyframes, imu, R_ref, best_shift, bg_ref, 1, &ref_med_deg);
+                    if (std::isfinite(ref_med_deg) && ref_med_deg <= all_gyro_med_deg) {
+                        R_c0_i_use = R_ref;
+                        best_bg = bg_ref;
+                        all_gyro_med_deg = ref_med_deg;
+                    }
+                }
+            }
+        }
         result.gyro_median_error_deg = all_gyro_med_deg;
         result.timeshift_cam_imu_s = best_shift;
         result.gyro_bias_radps = from_vec3(best_bg);
-        result.R_cam0_imu_refined = from_mat3(R_c0_i);
+        result.R_cam0_imu_refined = from_mat3(R_c0_i_use);
         result.has_refined_extrinsic = true;
 
         // 2. Velocity-eliminated on-manifold inverse-scale (mu = 1/s) IMU triplet solver.
@@ -445,6 +539,9 @@ namespace lfs::slam {
         struct TripletSolveResult {
             bool valid = false;
             double s_est = 1.0;
+            double eiv_spread = 1.0;
+            double scale_std_rel = 1.0;
+            double median_dt_s = 0.0;
             Eigen::Vector3d g_dir = Eigen::Vector3d::UnitZ();
             Eigen::Vector3d ba_est = Eigen::Vector3d::Zero();
             double median_res_mps = 1e9;
@@ -472,10 +569,13 @@ namespace lfs::slam {
                 std::vector<size_t> nodes;
                 nodes.reserve(N);
                 nodes.push_back(k_start);
+                // Allow a 20% tolerance around target_dt_s so ~3 Hz keyframes (0.30-0.34s) are
+                // used directly for a 0.35s target instead of aliasing to 2x spacing (0.60-0.68s).
+                const double min_step_s = 0.80 * target_dt_s;
                 for (size_t k = k_start + 1; k < N; ++k) {
                     const double dt =
                         double(keyframes[k].timestamp_ns - keyframes[nodes.back()].timestamp_ns) * 1e-9;
-                    if (target_dt_s <= 0.0 || dt >= target_dt_s)
+                    if (target_dt_s <= 0.0 || dt >= min_step_s)
                         nodes.push_back(k);
                 }
                 if (nodes.size() < 3)
@@ -498,8 +598,8 @@ namespace lfs::slam {
                     const Eigen::Matrix3d Rc0 = to_mat3(keyframes[k0].R_w_c0);
                     const Eigen::Matrix3d Rc1 = to_mat3(keyframes[k1].R_w_c0);
                     const Eigen::Matrix3d Rc2 = to_mat3(keyframes[k2].R_w_c0);
-                    const Eigen::Matrix3d Ri0 = Rc0 * R_c0_i;
-                    const Eigen::Matrix3d Ri1 = Rc1 * R_c0_i;
+                    const Eigen::Matrix3d Ri0 = Rc0 * R_c0_i_use;
+                    const Eigen::Matrix3d Ri1 = Rc1 * R_c0_i_use;
                     const Eigen::Vector3d pk0 = to_vec3(keyframes[k0].p_w_c0);
                     const Eigen::Vector3d pk1 = to_vec3(keyframes[k1].p_w_c0);
                     const Eigen::Vector3d pk2 = to_vec3(keyframes[k2].p_w_c0);
@@ -583,6 +683,7 @@ namespace lfs::slam {
             const int n_iters = std::max(8, options.irls_iterations);
             std::vector<double> r_list;
             r_list.reserve(triplets.size());
+            Eigen::Matrix<double, 6, 6> H6_last = Eigen::Matrix<double, 6, 6>::Zero();
             for (int it = 0; it < n_iters; ++it) {
                 const Eigen::Vector3d orth =
                     std::abs(g_dir.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
@@ -609,6 +710,7 @@ namespace lfs::slam {
                 for (int d = 0; d < 3; ++d)
                     H6(3 + d, 3 + d) += ba_w * ba_w;
                 H6.diagonal().array() += 1e-9;
+                H6_last = H6;
 
                 const Eigen::Matrix<double, 6, 1> x6 = H6.ldlt().solve(b6);
                 if (!x6.allFinite() || !(x6[0] > 1e-4 && x6[0] < 1e4))
@@ -632,10 +734,45 @@ namespace lfs::slam {
             if (!(s_est > 1e-4 && s_est < 1e4) || !std::isfinite(s_est) || r_list.empty())
                 return out;
             double r_sq = 0.0;
-            for (const double r : r_list)
-                r_sq += r * r;
+            double w_r_sq = 0.0;
+            for (size_t i = 0; i < r_list.size(); ++i) {
+                r_sq += r_list[i] * r_list[i];
+                const double wr = triplets[i].weight * kTripletRowWeight * r_list[i];
+                w_r_sq += wr * wr;
+            }
+            // Estimate relative scale standard deviation (std(s)/s = std(mu)/mu) from the 6x6 normal matrix.
+            double scale_std_rel = 1.0;
+            {
+                const int dof = std::max(1, int(3 * triplets.size()) - 6);
+                const double sigma2 = w_r_sq / double(dof);
+                const Eigen::Matrix<double, 6, 6> H6_inv =
+                    H6_last.ldlt().solve(Eigen::Matrix<double, 6, 6>::Identity());
+                if (H6_inv.allFinite() && H6_inv(0, 0) >= 0.0 && std::isfinite(sigma2)) {
+                    scale_std_rel = s_est * std::sqrt(sigma2 * H6_inv(0, 0));
+                }
+            }
+            // Measure forward-vs-inverse EIV discrepancy (1/R^2 - 1) at convergence to detect
+            // low-excitation / short-window noise inflation in inverse-scale regression.
+            double s_vv = 0.0, s_vu = 0.0, s_uu = 0.0;
+            const Eigen::Vector3d g_conv = g_dir * g_mag;
+            for (const auto& tr : triplets) {
+                const double w2 = tr.weight * tr.weight;
+                const Eigen::Vector3d y = tr.imu_dv + tr.g_coeff * g_conv + tr.ba_mat * ba_est;
+                s_vv += w2 * tr.vis_dv.squaredNorm();
+                s_vu += w2 * tr.vis_dv.dot(y);
+                s_uu += w2 * y.squaredNorm();
+            }
+            const double eiv_spread =
+                (s_vv > 1e-12 && s_vu > 1e-12 && s_uu > 1e-12) ? std::max(0.0, (s_vv * s_uu) / (s_vu * s_vu) - 1.0) : 1.0;
+            std::vector<double> dts;
+            dts.reserve(triplets.size());
+            for (const auto& tr : triplets)
+                dts.push_back(tr.g_coeff);
             out.valid = true;
             out.s_est = s_est;
+            out.eiv_spread = eiv_spread;
+            out.scale_std_rel = scale_std_rel;
+            out.median_dt_s = median_of(std::move(dts));
             out.g_dir = g_dir;
             out.ba_est = ba_est;
             out.median_res_mps = median_of(r_list);
@@ -644,28 +781,40 @@ namespace lfs::slam {
             return out;
         };
 
-        // Adaptive triplet window selection by minimum median velocity residual:
-        // - Consecutive triplets (target_dt=0) minimize gyro/turn integration error on crisp poses
-        //   when their median velocity residual is lower than 0.35s.
-        // - 0.35s is the default balance between position noise and IMU integration drift.
-        // - 0.75s suppresses visual position jitter only when 0.35s is substantially noisier (>3.2 cm/s).
-        TripletSolveResult best_sol = solve_triplet_scale(0.35);
+        // Adaptive triplet window selection by minimum median velocity residual with EIV-spread guard:
+        // - 0.35s (admitting >=0.28s steps) balances position noise against gyro/turn drift cleanly.
+        // - Consecutive triplets (target_dt=0) are preferred on crisp 3-5 Hz poses when their median
+        //   velocity residual and absolute EIV spread are both low (R^2 > 0.985).
+        // - 0.75s suppresses visual position jitter when 0.35s is substantially noisier (>3.2 cm/s).
+        const TripletSolveResult sol_035 = solve_triplet_scale(0.35);
+        TripletSolveResult best_sol = sol_035;
         const TripletSolveResult short_sol = solve_triplet_scale(0.0);
+        const char* chosen_tag = "0.35";
         if (!best_sol.valid || best_sol.count < 10) {
-            if (short_sol.valid && (!best_sol.valid || short_sol.count > best_sol.count))
+            if (short_sol.valid && (!best_sol.valid || short_sol.count > best_sol.count)) {
                 best_sol = short_sol;
+                chosen_tag = "0.0_fb";
+            }
         } else if (short_sol.valid && short_sol.count >= 12 &&
-                   result.gyro_median_error_deg < 0.12 &&
-                   short_sol.median_res_mps < 0.022 &&
-                   short_sol.median_res_mps <= 1.08 * best_sol.median_res_mps) {
+                   result.gyro_median_error_deg < 0.16 &&
+                   short_sol.median_res_mps < 0.025 &&
+                   short_sol.median_res_mps <= 1.08 * best_sol.median_res_mps &&
+                   short_sol.eiv_spread < 0.015) {
             best_sol = short_sol;
+            chosen_tag = "0.0";
         } else if (best_sol.count >= 12) {
             const TripletSolveResult wide_sol = solve_triplet_scale(0.75);
             if (wide_sol.valid && wide_sol.count >= 12 &&
                 best_sol.median_res_mps > 0.032 && wide_sol.median_res_mps < 0.85 * best_sol.median_res_mps) {
                 best_sol = wide_sol;
+                chosen_tag = "0.75";
             }
         }
+        LOG_DEBUG("VI triplet window (N={}, chosen={}): dt0[s={:.5f},dt={:.2f},med={:.4f},eiv={:.4f}] "
+                  "dt35[s={:.5f},dt={:.2f},med={:.4f},eiv={:.4f}]",
+                  N, chosen_tag,
+                  short_sol.s_est, short_sol.median_dt_s, short_sol.median_res_mps, short_sol.eiv_spread,
+                  sol_035.s_est, sol_035.median_dt_s, sol_035.median_res_mps, sol_035.eiv_spread);
         if (!best_sol.valid)
             return result;
 
@@ -703,7 +852,7 @@ namespace lfs::slam {
                     continue;
                 const Eigen::Matrix3d Rc0 = to_mat3(keyframes[k].R_w_c0);
                 const Eigen::Matrix3d Rc1 = to_mat3(keyframes[k + 1].R_w_c0);
-                const Eigen::Matrix3d Ri0 = Rc0 * R_c0_i;
+                const Eigen::Matrix3d Ri0 = Rc0 * R_c0_i_use;
                 const Eigen::Vector3d dp_vis = to_vec3(keyframes[k + 1].p_w_c0) - to_vec3(keyframes[k].p_w_c0);
                 const Eigen::Vector3d lev = (Rc1 - Rc0) * t_c0_i;
                 cedges.push_back({k, pre, Ri0, dp_vis, lev});
@@ -757,6 +906,8 @@ namespace lfs::slam {
         const Eigen::Matrix3d R_zup_w = shortest_arc_rotation(-g_dir, Eigen::Vector3d::UnitZ());
         result.valid = true;
         result.metres_per_unit = s_est;
+        result.eiv_spread = best_sol.eiv_spread;
+        result.scale_std_rel = best_sol.scale_std_rel;
         result.accel_bias_mps2 = from_vec3(ba_est);
         result.gravity_world = from_vec3(g_final);
         result.R_zup_world = from_mat3(R_zup_w);
@@ -1053,56 +1204,66 @@ namespace lfs::slam {
             double zmax = -1e9;
             int count = 0;
         };
-        std::unordered_map<int64_t, CellStat> cells;
-        const double cell_sz = std::max(0.04, options.wall_cell_size_m);
-        for (size_t i = 0; i < landmarks_zup.size(); ++i) {
-            if (i < landmark_track_lengths.size() && landmark_track_lengths[i] < options.min_landmark_track_length)
-                continue;
-            const auto& p = landmarks_zup[i];
-            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
-                continue;
-            const double dz = p[2] - z_cam_med;
-            if (dz < -1.8 || dz > 2.2)
-                continue;
-            const int gx = int(std::floor((p[0] - p_slam_init.x()) / cell_sz));
-            const int gy = int(std::floor((p[1] - p_slam_init.y()) / cell_sz));
-            if (std::abs(gx) > 3000 || std::abs(gy) > 3000)
-                continue;
-            const int64_t key = (int64_t(gx) << 32) ^ (int64_t(gy) & 0xFFFFFFFFLL);
-            auto& st = cells[key];
-            st.sx += p[0] - p_slam_init.x();
-            st.sy += p[1] - p_slam_init.y();
-            st.zmin = std::min(st.zmin, p[2]);
-            st.zmax = std::max(st.zmax, p[2]);
-            ++st.count;
-        }
-
         struct WallPt {
             double lx = 0.0;
             double ly = 0.0;
             double w = 1.0;
         };
-        std::vector<WallPt> walls;
-        walls.reserve(cells.size() / 4 + 16);
-        for (const auto& [key, st] : cells) {
-            (void)key;
-            if (st.count >= 3 && (st.zmax - st.zmin) >= options.min_vertical_span_m) {
-                const double w = std::min(3.0, std::sqrt(double(st.count) / 3.0));
-                walls.push_back({st.sx / double(st.count), st.sy / double(st.count), w});
+        const double cell_sz = std::max(0.04, options.wall_cell_size_m);
+        auto extract_wall_cells = [&](double min_span, int min_pts, int min_track) {
+            std::unordered_map<int64_t, CellStat> cells;
+            for (size_t i = 0; i < landmarks_zup.size(); ++i) {
+                if (i < landmark_track_lengths.size() && landmark_track_lengths[i] < min_track)
+                    continue;
+                const auto& p = landmarks_zup[i];
+                if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+                    continue;
+                // Restrict to structural wall height band (exclude floor clutter & ceiling fixtures).
+                const double dz = p[2] - z_cam_med;
+                if (dz < -0.65 || dz > 1.45)
+                    continue;
+                const int gx = int(std::floor((p[0] - p_slam_init.x()) / cell_sz));
+                const int gy = int(std::floor((p[1] - p_slam_init.y()) / cell_sz));
+                if (std::abs(gx) > 3000 || std::abs(gy) > 3000)
+                    continue;
+                const int64_t key = (int64_t(gx) << 32) ^ (int64_t(gy) & 0xFFFFFFFFLL);
+                auto& st = cells[key];
+                st.sx += p[0] - p_slam_init.x();
+                st.sy += p[1] - p_slam_init.y();
+                st.zmin = std::min(st.zmin, p[2]);
+                st.zmax = std::max(st.zmax, p[2]);
+                ++st.count;
             }
-        }
-        if (walls.size() < 200) {
-            walls.clear();
+            std::vector<WallPt> out;
+            out.reserve(cells.size() / 4 + 16);
             for (const auto& [key, st] : cells) {
                 (void)key;
-                if (st.count >= 2 && (st.zmax - st.zmin) >= 0.35)
-                    walls.push_back({st.sx / double(st.count), st.sy / double(st.count), 1.0});
+                if (st.count >= min_pts && (st.zmax - st.zmin) >= min_span)
+                    out.push_back({st.sx / double(st.count), st.sy / double(st.count), 1.0});
             }
+            return out;
+        };
+
+        std::vector<WallPt> walls =
+            extract_wall_cells(options.min_vertical_span_m, 3, options.min_landmark_track_length);
+        if (walls.size() < 200) {
+            walls = extract_wall_cells(0.35, 2, std::max(2, options.min_landmark_track_length - 1));
+        }
+        std::sort(walls.begin(), walls.end(), [](const WallPt& a, const WallPt& b) {
+            return (a.lx != b.lx) ? (a.lx < b.lx) : (a.ly < b.ly);
+        });
+        if (walls.size() > 8000) {
+            std::vector<WallPt> sub;
+            sub.reserve(8000);
+            const double step = double(walls.size()) / 8000.0;
+            for (size_t i = 0; i < 8000; ++i)
+                sub.push_back(walls[size_t(double(i) * step)]);
+            walls = std::move(sub);
         }
         result.wall_cells_used = walls.size();
 
         std::vector<Eigen::Vector2d> traj_local;
-        const size_t traj_stride = std::max<size_t>(1, metric_zup_poses.size() / 250);
+        const size_t traj_stride = std::max<size_t>(1, metric_zup_poses.size() / 150);
         for (size_t i = 0; i < metric_zup_poses.size(); i += traj_stride) {
             traj_local.emplace_back(metric_zup_poses[i].position[0] - p_slam_init.x(),
                                     metric_zup_poses[i].position[1] - p_slam_init.y());
@@ -1126,155 +1287,200 @@ namespace lfs::slam {
             return median_of(std::move(dists));
         };
         result.initial_wall_median_m = eval_wall_median(0.0, 0.0, 0.0, 0.0);
+        if (walls.size() < 30) {
+            // Insufficient architectural wall cells to verify or refine floorplan alignment.
+            return result;
+        }
 
-        if (walls.size() >= 30) {
-            auto score_candidate = [&](double d_x, double d_y, double d_yaw, double d_s) {
-                const double c = std::cos(yaw0 + d_yaw);
-                const double s = std::sin(yaw0 + d_yaw);
-                const double sc = 1.0 + d_s;
-                double cost = 0.0;
-                double gx = 0.0, gy = 0.0;
-                const size_t step = std::max<size_t>(1, walls.size() / 1500);
-                size_t cnt = 0;
-                constexpr double kInvSig2 = 1.0 / (0.15 * 0.15);
-                for (size_t i = 0; i < walls.size(); i += step) {
-                    const auto& wp = walls[i];
-                    const double wx = p_fp_init.x() + d_x + sc * (c * wp.lx - s * wp.ly);
-                    const double wy = p_fp_init.y() + d_y + sc * (s * wp.lx + c * wp.ly);
-                    const double dist = field.sample(wx, wy, gx, gy);
-                    cost += wp.w * std::log1p(dist * dist * kInvSig2);
-                    ++cnt;
-                }
-                cost /= double(std::max<size_t>(1, cnt));
-                for (const auto& pt : traj_local) {
-                    const double wx = p_fp_init.x() + d_x + sc * (c * pt.x() - s * pt.y());
-                    const double wy = p_fp_init.y() + d_y + sc * (s * pt.x() + c * pt.y());
-                    const int px = int(std::lround(wx / field.res_m));
-                    const int py = int(std::lround(double(field.height - 1) - wy / field.res_m));
-                    if (px < 0 || py < 0 || px >= field.width || py >= field.height ||
-                        field.wall_mask[size_t(py) * size_t(field.width) + size_t(px)]) {
-                        cost += 0.03;
-                    }
-                }
-                cost += 0.02 * ((d_x * d_x + d_y * d_y) / (0.5 * 0.5) + (d_yaw * d_yaw) / (0.10 * 0.10));
-                return cost;
-            };
+        const double max_wx = double(field.width - 1) * field.res_m;
+        const double max_wy = double(field.height - 1) * field.res_m;
+        const double n_eff = std::max(4.0, 0.015 * double(walls.size()));
+        const double w_xy = n_eff / (0.20 * 0.20);
+        const double w_yaw = n_eff / (0.045 * 0.045);
+        const double w_sc = n_eff / (0.025 * 0.025);
+        const double w_traj_cell =
+            (double(walls.size()) / double(std::max<size_t>(1, traj_local.size()))) * 25.0;
+        constexpr double kMaxWallDist = 1.5;
+        constexpr double kTrajClearance = 0.12;
 
-            double best_cost = score_candidate(0.0, 0.0, 0.0, 0.0);
-            for (int iy = -6; iy <= 6; ++iy) {
-                const double cand_yaw = double(iy) * 0.015;
-                for (int ix = -2; ix <= 2; ++ix) {
-                    const double cand_x = double(ix) * 0.12;
-                    for (int iz = -2; iz <= 2; ++iz) {
-                        const double cand_y = double(iz) * 0.12;
-                        const double cval = score_candidate(cand_x, cand_y, cand_yaw, 0.0);
-                        if (cval < best_cost) {
-                            best_cost = cval;
-                            dx = cand_x;
-                            dy = cand_y;
-                            dyaw = cand_yaw;
-                        }
+        // Unified objective shared verbatim between coarse search, LM normal equations, and step acceptance.
+        auto eval_unified_objective = [&](double d_x, double d_y, double d_yaw, double d_s,
+                                          double sigma, size_t wall_stride) -> double {
+            const double c = std::cos(yaw0 + d_yaw);
+            const double s = std::sin(yaw0 + d_yaw);
+            const double sc = 1.0 + d_s;
+            const double inv_sig2 = 1.0 / (sigma * sigma);
+            const double cap_cost = 0.5 * std::log1p(kMaxWallDist * kMaxWallDist * inv_sig2);
+            double wall_cost = 0.0;
+            size_t cnt = 0;
+            double gx = 0.0, gy = 0.0;
+            for (size_t i = 0; i < walls.size(); i += wall_stride) {
+                const auto& wp = walls[i];
+                const double wx = p_fp_init.x() + d_x + sc * (c * wp.lx - s * wp.ly);
+                const double wy = p_fp_init.y() + d_y + sc * (s * wp.lx + c * wp.ly);
+                if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy) {
+                    wall_cost += cap_cost;
+                } else {
+                    const double dist = std::min(kMaxWallDist, field.sample(wx, wy, gx, gy));
+                    wall_cost += 0.5 * std::log1p(dist * dist * inv_sig2);
+                }
+                ++cnt;
+            }
+            const double wall_scale = double(walls.size()) / double(std::max<size_t>(1, cnt));
+            double cost = wall_cost * wall_scale;
+            for (const auto& pt : traj_local) {
+                const double wx = p_fp_init.x() + d_x + sc * (c * pt.x() - s * pt.y());
+                const double wy = p_fp_init.y() + d_y + sc * (s * pt.x() + c * pt.y());
+                if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
+                    continue;
+                const double dist = field.sample(wx, wy, gx, gy);
+                if (dist < kTrajClearance) {
+                    const double pen = kTrajClearance - dist;
+                    cost += 0.5 * w_traj_cell * pen * pen;
+                }
+            }
+            cost += 0.5 * w_xy * (d_x * d_x + d_y * d_y);
+            cost += 0.5 * w_yaw * (d_yaw * d_yaw);
+            if (options.optimize_scale)
+                cost += 0.5 * w_sc * (d_s * d_s);
+            return cost;
+        };
+
+        const size_t coarse_stride = std::max<size_t>(1, walls.size() / 1500);
+        double best_cost = eval_unified_objective(0.0, 0.0, 0.0, 0.0, 0.25, coarse_stride);
+        for (int iy = -5; iy <= 5; ++iy) {
+            const double cand_yaw = double(iy) * (0.75 * std::numbers::pi / 180.0);
+            for (int ix = -3; ix <= 3; ++ix) {
+                const double cand_x = double(ix) * 0.12;
+                for (int iz = -3; iz <= 3; ++iz) {
+                    const double cand_y = double(iz) * 0.12;
+                    const double cval = eval_unified_objective(cand_x, cand_y, cand_yaw, 0.0, 0.25, coarse_stride);
+                    if (cval < best_cost) {
+                        best_cost = cval;
+                        dx = cand_x;
+                        dy = cand_y;
+                        dyaw = cand_yaw;
                     }
                 }
             }
+        }
 
-            const std::array<double, 2> stages = {std::max(0.12, options.wall_sigma_m * 2.5),
-                                                  std::max(0.03, options.wall_sigma_m)};
+        // Coarse-to-fine 3-stage Cauchy LM with matched objective and per-stage damping reset.
+        const std::array<double, 3> stages = {
+            std::max(0.30, options.wall_sigma_m * 5.0),
+            std::max(0.14, options.wall_sigma_m * 2.3),
+            std::max(0.03, options.wall_sigma_m)};
+
+        for (const double sigma : stages) {
             double lambda = 1e-2;
-            const double w_wall_norm = 1.0 / double(walls.size());
-            const double inv_init_p2 = 1.0 / (options.init_pos_prior_sigma_m * options.init_pos_prior_sigma_m);
-            const double inv_init_y2 = 1.0 / (options.init_yaw_prior_sigma_rad * options.init_yaw_prior_sigma_rad);
-            const double inv_s2 = 1.0 / (options.scale_prior_sigma * options.scale_prior_sigma);
+            const double inv_sig2 = 1.0 / (sigma * sigma);
+            double cur_obj = eval_unified_objective(dx, dy, dyaw, ds, sigma, 1);
+            for (int iter = 0; iter < 15; ++iter) {
+                const double c = std::cos(yaw0 + dyaw);
+                const double s = std::sin(yaw0 + dyaw);
+                const double sc = 1.0 + ds;
+                Eigen::Matrix4d H = Eigen::Matrix4d::Zero();
+                Eigen::Vector4d g = Eigen::Vector4d::Zero();
 
-            for (const double sigma : stages) {
-                const double inv_sig2 = 1.0 / (sigma * sigma);
-                for (int iter = 0; iter < 15; ++iter) {
-                    const double c = std::cos(yaw0 + dyaw);
-                    const double s = std::sin(yaw0 + dyaw);
-                    const double sc = 1.0 + ds;
-                    Eigen::Matrix4d H = Eigen::Matrix4d::Zero();
-                    Eigen::Vector4d g = Eigen::Vector4d::Zero();
-
-                    for (const auto& wp : walls) {
-                        const double rx = c * wp.lx - s * wp.ly;
-                        const double ry = s * wp.lx + c * wp.ly;
-                        const double wx = p_fp_init.x() + dx + sc * rx;
-                        const double wy = p_fp_init.y() + dy + sc * ry;
-                        double gx = 0.0, gy = 0.0;
-                        const double dist = field.sample(wx, wy, gx, gy);
-                        if (dist > 3.0)
-                            continue;
-                        const double w_cauchy = wp.w * w_wall_norm * inv_sig2 / (1.0 + dist * dist * inv_sig2);
-                        Eigen::Vector4d J;
-                        J[0] = gx;
-                        J[1] = gy;
-                        J[2] = sc * (-gx * ry + gy * rx);
-                        J[3] = options.optimize_scale ? (gx * rx + gy * ry) : 0.0;
-                        H.noalias() += w_cauchy * (J * J.transpose());
-                        g.noalias() += w_cauchy * dist * J;
-                    }
-
-                    const double w_free = 2.0 / double(std::max<size_t>(1, traj_local.size()));
-                    for (const auto& pt : traj_local) {
-                        const double rx = c * pt.x() - s * pt.y();
-                        const double ry = s * pt.x() + c * pt.y();
-                        const double wx = p_fp_init.x() + dx + sc * rx;
-                        const double wy = p_fp_init.y() + dy + sc * ry;
-                        double gx = 0.0, gy = 0.0;
-                        const double dist = field.sample(wx, wy, gx, gy);
-                        if (dist < 0.15) {
-                            const double pen = 0.15 - dist;
-                            Eigen::Vector4d J;
-                            J[0] = -gx;
-                            J[1] = -gy;
-                            J[2] = -sc * (-gx * ry + gy * rx);
-                            J[3] = options.optimize_scale ? -(gx * rx + gy * ry) : 0.0;
-                            H.noalias() += w_free * (J * J.transpose());
-                            g.noalias() += w_free * pen * J;
-                        }
-                    }
-
-                    const double prior_scale = 0.025;
-                    const double scale_prior_weight = 0.05;
-                    H(0, 0) += prior_scale * inv_init_p2;
-                    g[0] += prior_scale * inv_init_p2 * dx;
-                    H(1, 1) += prior_scale * inv_init_p2;
-                    g[1] += prior_scale * inv_init_p2 * dy;
-                    H(2, 2) += prior_scale * inv_init_y2;
-                    g[2] += prior_scale * inv_init_y2 * dyaw;
-                    if (options.optimize_scale) {
-                        H(3, 3) += scale_prior_weight * inv_s2;
-                        g[3] += scale_prior_weight * inv_s2 * ds;
-                    } else {
-                        H(3, 3) = 1.0;
-                        g[3] = 0.0;
-                    }
-
-                    for (int k = 0; k < 4; ++k)
-                        H(k, k) += lambda * std::max(1e-4, H(k, k));
-                    const Eigen::Vector4d step = H.ldlt().solve(-g);
-                    if (!step.allFinite())
-                        break;
-                    dx = std::clamp(dx + step[0], -0.45, 0.45);
-                    dy = std::clamp(dy + step[1], -0.45, 0.45);
-                    dyaw = std::clamp(dyaw + step[2], -0.07, 0.07);
-                    if (options.optimize_scale)
-                        ds = std::clamp(ds + step[3], -0.03, 0.03);
-                    if (step.norm() < 1e-6)
-                        break;
+                for (const auto& wp : walls) {
+                    const double rx = c * wp.lx - s * wp.ly;
+                    const double ry = s * wp.lx + c * wp.ly;
+                    const double wx = p_fp_init.x() + dx + sc * rx;
+                    const double wy = p_fp_init.y() + dy + sc * ry;
+                    if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
+                        continue;
+                    double gx = 0.0, gy = 0.0;
+                    const double dist = field.sample(wx, wy, gx, gy);
+                    if (dist >= kMaxWallDist)
+                        continue;
+                    const double w_cauchy = inv_sig2 / (1.0 + dist * dist * inv_sig2);
+                    Eigen::Vector4d J;
+                    J[0] = gx;
+                    J[1] = gy;
+                    J[2] = sc * (-gx * ry + gy * rx);
+                    J[3] = options.optimize_scale ? (gx * rx + gy * ry) : 0.0;
+                    H.noalias() += w_cauchy * (J * J.transpose());
+                    g.noalias() += w_cauchy * dist * J;
                 }
-            }
 
-            // Wall-lock quality gate: if the scene is dominated by unmapped clutter/temporary
-            // partitions (final median distance to drawn walls > 15 cm), reject large XY shifts
-            // (> 30 cm) away from the initial floorplan pose prior to prevent jumping across walls.
-            const double opt_wall_med = eval_wall_median(dx, dy, dyaw, ds);
-            if (opt_wall_med > 0.15 && std::hypot(dx, dy) > 0.30) {
-                dx = 0.0;
-                dy = 0.0;
-                dyaw = 0.0;
-                ds = 0.0;
+                for (const auto& pt : traj_local) {
+                    const double rx = c * pt.x() - s * pt.y();
+                    const double ry = s * pt.x() + c * pt.y();
+                    const double wx = p_fp_init.x() + dx + sc * rx;
+                    const double wy = p_fp_init.y() + dy + sc * ry;
+                    if (wx < 0.0 || wy < 0.0 || wx >= max_wx || wy >= max_wy)
+                        continue;
+                    double gx = 0.0, gy = 0.0;
+                    const double dist = field.sample(wx, wy, gx, gy);
+                    if (dist < kTrajClearance) {
+                        const double pen = kTrajClearance - dist;
+                        Eigen::Vector4d J;
+                        J[0] = -gx;
+                        J[1] = -gy;
+                        J[2] = -sc * (-gx * ry + gy * rx);
+                        J[3] = options.optimize_scale ? -(gx * rx + gy * ry) : 0.0;
+                        H.noalias() += w_traj_cell * (J * J.transpose());
+                        g.noalias() += w_traj_cell * pen * J;
+                    }
+                }
+
+                H(0, 0) += w_xy;
+                g[0] += w_xy * dx;
+                H(1, 1) += w_xy;
+                g[1] += w_xy * dy;
+                H(2, 2) += w_yaw;
+                g[2] += w_yaw * dyaw;
+                if (options.optimize_scale) {
+                    H(3, 3) += w_sc;
+                    g[3] += w_sc * ds;
+                } else {
+                    H(3, 3) = 1.0;
+                    g[3] = 0.0;
+                }
+
+                Eigen::Matrix4d H_damp = H;
+                for (int k = 0; k < 4; ++k)
+                    H_damp(k, k) += lambda * std::max(1.0, H(k, k));
+                const Eigen::Vector4d step = H_damp.ldlt().solve(-g);
+                if (!step.allFinite())
+                    break;
+                const double ndx = std::clamp(dx + step[0], -0.45, 0.45);
+                const double ndy = std::clamp(dy + step[1], -0.45, 0.45);
+                const double ndyaw = std::clamp(dyaw + step[2], -0.07, 0.07);
+                const double nds = options.optimize_scale ? std::clamp(ds + step[3], -0.04, 0.04) : 0.0;
+                const double cand_obj = eval_unified_objective(ndx, ndy, ndyaw, nds, sigma, 1);
+                if (cand_obj <= cur_obj + 1e-9) {
+                    dx = ndx;
+                    dy = ndy;
+                    dyaw = ndyaw;
+                    ds = nds;
+                    cur_obj = cand_obj;
+                    lambda = std::max(1e-4, lambda * 0.5);
+                } else {
+                    lambda = std::min(1e3, lambda * 4.0);
+                }
+                if (step.norm() < 1e-5)
+                    break;
             }
+        }
+
+        result.clamp_hit =
+            (std::abs(dx) >= 0.45 - 1e-6) || (std::abs(dy) >= 0.45 - 1e-6) ||
+            (std::abs(dyaw) >= 0.07 - 1e-6) || (options.optimize_scale && std::abs(ds) >= 0.04 - 1e-6);
+
+        // Wall-lock quality gate: on clutter-dominated scenes (final wall median > 15 cm,
+        // e.g. open garages where most 3D cells are unmapped vehicles/furniture while perimeter
+        // walls still constrain yaw cleanly via Cauchy loss), reject large XY shifts (> 30 cm)
+        // away from the initial pose prior to prevent jumping across walls.
+        const double opt_wall_med = eval_wall_median(dx, dy, dyaw, ds);
+        if (opt_wall_med > 0.15 && std::hypot(dx, dy) > 0.30) {
+            dx = 0.0;
+            dy = 0.0;
+            dyaw = 0.0;
+            ds = 0.0;
+            result.refinement_applied = false;
+        } else {
+            result.refinement_applied = !result.clamp_hit;
         }
 
         const double final_yaw = yaw0 + dyaw;

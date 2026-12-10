@@ -73,6 +73,12 @@ class CaptureRange:
     def density(self, arg: CaptureDensityMode, /) -> None: ...
 
     @property
+    def clip_density(self) -> list[tuple[int, CaptureDensityMode]]: ...
+
+    @clip_density.setter
+    def clip_density(self, arg: Sequence[tuple[int, CaptureDensityMode]], /) -> None: ...
+
+    @property
     def every_n(self) -> int: ...
 
     @every_n.setter
@@ -153,9 +159,7 @@ class CaptureMaskSpec:
         """
 
     def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
-        """
-        Load a static per-lens valid-pixel mask image from disk.
-        """
+        """Load a static per-lens valid-pixel mask image from disk."""
 
     def load_mask_directory(self, lens: int, dir_path: str) -> int:
         """
@@ -164,7 +168,9 @@ class CaptureMaskSpec:
 
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
-    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor) -> None:
+    def set_clip_mask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
+
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
         """
         Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
@@ -205,6 +211,8 @@ class CaptureMaskRangeJob:
 
     def mask_paths(self) -> dict: ...
 
+    def mask_count(self) -> int: ...
+
     def populate_mask_spec(self, spec: CaptureMaskSpec) -> None: ...
 
 class CaptureSource:
@@ -226,6 +234,16 @@ class CaptureSource:
 
     @property
     def clip_count(self) -> int: ...
+
+    def without_video(self, index: int) -> CaptureSource:
+        """
+        Rebuild a video source without the selected clip, reusing unchanged clip metadata.
+        """
+
+    def with_videos(self, paths: Sequence[str]) -> CaptureSource:
+        """
+        Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.
+        """
 
     @property
     def video_paths(self) -> list[str]: ...
@@ -270,11 +288,13 @@ class CaptureSource:
 
     def load_preview_point_cloud(self, keep_every: int = 1) -> object: ...
 
-    def compute_sharpness(self, lens: int = 0, max_dim: int = 364, stride: int = 1) -> list[float]: ...
+    def compute_sharpness(self, lens: int = 0, max_dim: int = 364, stride: int = 1, first: int = 0, stop: int = 18446744073709551615) -> list[float]: ...
+
+    def select_frames(self, range: CaptureRange, lens: int = 0) -> list[int]: ...
 
     def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95) -> dict: ...
 
-    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob: ...
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob: ...
 
 @overload
 def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
@@ -288,7 +308,7 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto') -> CaptureSource:
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '') -> CaptureMaskRangeJob:
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
     """
@@ -351,6 +371,9 @@ def combine_paint_masked_u8(h: int, w: int, static_masked: lichtfeld.Tensor | No
     """
     Combine static paint + frame add - frame erase into a single masked-pixel tensor (255=masked).
     """
+
+def offset_masked_boundary_u8(mask: lichtfeld.Tensor, offset: int) -> lichtfeld.Tensor:
+    """Expand or contract a CPU uint8 masked-pixel tensor by a signed offset."""
 
 def mask_coverage(h: int, w: int, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None) -> dict:
     """Compute per-layer masked fraction inside the valid lens area."""

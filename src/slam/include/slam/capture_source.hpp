@@ -54,6 +54,7 @@ namespace lfs::slam {
         double fps = 30.0;
         uint64_t size_bytes = 0;
         std::vector<int> stream_indices;
+        RecordingPreviewInfo preview;
     };
 
     struct CaptureOdometryData {
@@ -89,6 +90,7 @@ namespace lfs::slam {
         std::optional<std::pair<uint64_t, uint64_t>> frame_window;
         std::filesystem::path weights;
         int dilation_radius = 12;
+        std::optional<int> reviewed_border_offset;
         bool apply_lens_circle = true;
         double circle_radius_fraction = 0.455;
         preprocessing::VideoMaskDirection direction = preprocessing::VideoMaskDirection::Both;
@@ -149,6 +151,8 @@ namespace lfs::slam {
                                                    CameraVendor vendor = CameraVendor::Auto);
         static std::shared_ptr<CaptureSource> open(const std::vector<std::filesystem::path>& paths,
                                                    CameraVendor vendor = CameraVendor::Auto);
+        [[nodiscard]] std::shared_ptr<CaptureSource> withoutVideo(size_t index) const;
+        [[nodiscard]] std::shared_ptr<CaptureSource> withVideos(const std::vector<std::filesystem::path>& paths) const;
         ~CaptureSource();
         CaptureSource(const CaptureSource&) = delete;
         CaptureSource& operator=(const CaptureSource&) = delete;
@@ -189,11 +193,16 @@ namespace lfs::slam {
         [[nodiscard]] std::filesystem::path previewPointCloudPath() const noexcept;
         [[nodiscard]] std::pair<core::Tensor, core::Tensor> loadPreviewPointCloud(int keep_every = 1) const;
 
-        // Computes per-frame sharpness scores across a lens using lfs::io::computeSharpnessScore (non-sampled frames get NaN).
-        [[nodiscard]] std::vector<double> computeSharpness(size_t lens = 0, int max_dim = 364, int stride = 1) const;
+        // Scores frames in [first, stop) at the given stride; unsampled entries in that slice are NaN.
+        [[nodiscard]] std::vector<double> computeSharpness(size_t lens = 0, int max_dim = 364, int stride = 1,
+                                                           size_t first = 0, size_t stop = SIZE_MAX) const;
 
         // Estimates persistent near-black fisheye rim occluder masks for up to 2 lenses in a single pass.
         [[nodiscard]] std::array<core::Tensor, 2> estimateRimOccluders(int max_dim = 364, int num_samples = 20) const;
+
+        // Selects frames on the capture clock using the source's odometry when available.
+        [[nodiscard]] std::vector<size_t> selectFrames(const io::CaptureRange& range,
+                                                       size_t lens = 0) const;
 
         // Exports kept frames for the given CaptureRange into output_dir (zero re-encode for MCAP JPGs).
         [[nodiscard]] CaptureExportResult exportFrames(

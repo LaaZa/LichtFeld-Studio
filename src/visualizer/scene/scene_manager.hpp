@@ -249,6 +249,8 @@ namespace lfs::vis {
         [[nodiscard]] bool hasTemporalCapture() const;
         [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
+        void syncLearnedSkyboxNode();
+        [[nodiscard]] bool learnedSkyboxVisible() const;
 
         // For rendering - gets appropriate model
         const lfs::core::SplatData* getModelForRendering() const;
@@ -567,6 +569,7 @@ namespace lfs::vis {
             std::shared_ptr<core::PointCloud> merged;
             core::Tensor means_storage;
             core::Tensor colors_storage;
+            core::Tensor transform_indices_storage;
             std::shared_ptr<core::Tensor> transform_indices;
             std::vector<glm::mat4> transforms;
             std::vector<bool> visibility;
@@ -580,6 +583,7 @@ namespace lfs::vis {
                 merged.reset();
                 means_storage = {};
                 colors_storage = {};
+                transform_indices_storage = {};
                 transform_indices.reset();
                 transforms.clear();
                 visibility.clear();
@@ -604,6 +608,8 @@ namespace lfs::vis {
         mutable bool cached_render_metadata_only_ = false;
         lfs::io::MaskDiscoveryCache mask_discovery_cache_;
         mutable bool cached_render_use_combined_ = false;
+        const void* last_skybox_sync_trainer_ = nullptr;
+        std::uint64_t last_skybox_sync_revision_ = 0;
 
         lfs::event::ScopedHandler event_handlers_;
     };
