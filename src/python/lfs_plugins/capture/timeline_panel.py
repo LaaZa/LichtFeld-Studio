@@ -18,8 +18,8 @@ from . import lanes as lanes_mod
 from . import masks as mk
 
 MODEL = "capture_timeline"
-MATCH_ASPECT = 964.0 / 360.0
-LANE_IDS = ("film", "film2", "motion", "sharp", "mask", "range", "slam")
+MATCH_ASPECT = 1.0
+LANE_IDS = ("film", "film2", "slam_loops", "motion", "sharp", "mask", "range", "slam_fit")
 
 
 def _show_well_footer(studio):
@@ -71,6 +71,10 @@ class CaptureTimelinePanel(Panel):
         self._axis_key = None
         self._playhead_left = None
         self._inset_key = None
+        self._hover_text = ""
+        self._hover_active = False
+        self._lane_last_ts_paint: dict[str, float] = {}
+        self._fit_thresh_top: str | None = None
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
@@ -91,7 +95,40 @@ class CaptureTimelinePanel(Panel):
         b("can_panorama", lambda: self._can_panorama(st()))
         b("panorama_active", lambda: self._panorama_active)
         b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
-        b("show_second_well", lambda: st().lens_count > 1 or st().timeline_mode == "match")
+        b("match_mode", lambda: st().timeline_mode == "match")
+        b("hold_ref", lambda: bool(getattr(st(), "hold_ref", False)))
+        b("show_second_well", lambda: st().lens_count > 1)
+        b("match_badge0", lambda: self._match_badge(0))
+        b("match_badge1", lambda: self._match_badge(1))
+        b("lens0_inliers", lambda: self._lens_inlier_text(0)[0])
+        b("lens0_total", lambda: self._lens_inlier_text(0)[1])
+        b("lens0_degraded", lambda: self._lens_inlier_text(0)[2])
+        b("lens1_inliers", lambda: self._lens_inlier_text(1)[0])
+        b("lens1_total", lambda: self._lens_inlier_text(1)[1])
+        b("lens1_degraded", lambda: self._lens_inlier_text(1)[2])
+        b("match_clock", self._match_clock)
+        b("match_phase_sub", self._match_phase_sub)
+        b("loops_has_any", lambda: self._loops_summary()[0] > 0)
+        b("loops_now", lambda: str(self._loops_summary()[0]))
+        b("loops_sub", lambda: self._loops_summary()[1])
+        b("speed_now", lambda: self._speed_summary()[0])
+        b("speed_sub", lambda: self._speed_summary()[1])
+        b("fit_title", self._fit_title)
+        b("fit_now", lambda: self._fit_summary()[0])
+        b("fit_sub", lambda: self._fit_summary()[1])
+        b("fit_health", lambda: self._fit_summary()[2])
+        b("step0_active", lambda: st().slam_step_index() == 0)
+        b("step0_done", lambda: st().slam_step_index() > 0)
+        b("step1_active", lambda: st().slam_step_index() == 1)
+        b("step1_done", lambda: st().slam_step_index() > 1)
+        b("step2_active", lambda: st().slam_step_index() == 2)
+        b("step2_done", lambda: st().slam_step_index() > 2)
+        b("step3_active", lambda: st().slam_step_index() == 3)
+        b("step3_done", lambda: st().slam_step_index() > 3)
+        b("motion_scale_label", lambda: f"{lanes_mod.LaneRenderer.motion_scale_max(st()):.1f}")
+        b("fit_scale_label", self._fit_scale_label)
+        b("fit_thresh_label", self._fit_thresh_label)
+        b("hover_text", lambda: self._hover_text)
         b("empty_text", lambda: "Indexing capture frames…" if st().capture_path else "Open a capture in the Capture tab")
         b("lens0_label", lambda: self._lens_label(0))
         b("lens1_label", lambda: self._lens_label(1))
@@ -164,12 +201,20 @@ class CaptureTimelinePanel(Panel):
         s.timeline_doc = doc
         s.timeline_handle = self._handle
         doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
+        doc.add_event_listener("keyup", lambda ev: controller_mod.get().on_rml_keyup(ev))
         self._layout_key = None
         self._lane_keys = {}
+        self._lane_last_ts_paint = {}
+        self._fit_thresh_top = None
         self._well_key = [None, None]
         media = doc.get_element_by_id("cs-media")
         if media is not None:
             media.add_event_listener("animationend", lambda _e: self._request_update())
+        hold_ref = doc.get_element_by_id("cs-hold-ref")
+        if hold_ref is not None:
+            hold_ref.add_event_listener("mousedown", lambda _e: controller_mod.get().set_hold_ref(True))
+            hold_ref.add_event_listener("mouseup", lambda _e: controller_mod.get().set_hold_ref(False))
+            hold_ref.add_event_listener("mouseout", lambda _e: controller_mod.get().set_hold_ref(False))
         panorama = doc.get_element_by_id("cs-panorama")
         if panorama is not None:
             panorama.add_event_listener("change", lambda _e: self._request_update())
@@ -177,6 +222,7 @@ class CaptureTimelinePanel(Panel):
         if hit is not None:
             hit.add_event_listener("mousedown", self._on_lane_down)
             hit.add_event_listener("mousemove", self._on_lane_hover)
+            hit.add_event_listener("mouseout", self._on_lane_out)
         dock = doc.get_element_by_id("cs-dock")
         if dock is not None:
             dock.add_event_listener("mousemove", self._on_move)
@@ -419,7 +465,7 @@ class CaptureTimelinePanel(Panel):
         W, H = dock.absolute_width, dock.absolute_height
         if W < 50 or H < 50:
             return
-        wells_n = 2 if (s.lens_count > 1 or s.timeline_mode == "match") else 1
+        wells_n = 2 if s.lens_count > 1 else 1
         aspects = tuple(
             float(frame.shape[1]) / max(1, int(frame.shape[0])) if frame is not None else 1.0
             for frame in s.displayed[1:1 + wells_n]
@@ -446,13 +492,15 @@ class CaptureTimelinePanel(Panel):
             width = min(W * 0.56, wells_n * max(aspects) * max(1.0, well_h - chrome_h) + gap)
             wells_h = well_h
         else:
-            lanes_w = 340 * scale
-            media_min = 360 * scale
-            available = W - 10 * scale
-            # Share a narrow dock in the same proportion as the preferred widths.
-            width = max(available - lanes_w, available * media_min / (media_min + lanes_w))
-            well_w = max(0.0, width - gap) / wells_n
-            wells_h = min(well_h, well_w / MATCH_ASPECT + chrome_h)
+            # Variant B: compact vertically stacked flow column (~21% width) giving ~79% to hero timeline.
+            available = max(0.0, W - 10 * scale)
+            if wells_n == 2:
+                preferred = min(available * 0.22, max(150.0 * scale, (H - 6.0 * scale) * 0.60))
+                width = min(available * 0.36, max(120.0 * scale, preferred))
+            else:
+                preferred = min(available * 0.26, max(150.0 * scale, H * 0.92))
+                width = min(available * 0.36, max(120.0 * scale, preferred))
+            wells_h = None
         width_px = f"{width:.0f}px"
         if first:
             media.set_property("width", width_px)
@@ -465,7 +513,10 @@ class CaptureTimelinePanel(Panel):
         for lens in range(2):
             well = doc.get_element_by_id(f"cs-well-{lens}")
             if well is not None:
-                well.set_property("height", f"{wells_h:.0f}px" if s.timeline_mode == "match" else "100%")
+                if s.timeline_mode == "match":
+                    well.remove_property("height")
+                else:
+                    well.set_property("height", "100%")
         self._lane_keys = {}
         self._request_update()
 
@@ -491,8 +542,16 @@ class CaptureTimelinePanel(Panel):
     def _well_image(self, s, lens: int):
         mode = s.timeline_mode
         if mode == "match":
-            img = s.match_images[lens]
-            return ("match", s.match_rev, lens), img, MATCH_ASPECT
+            show_ref = bool(getattr(s, "hold_ref", False))
+            ref_imgs = getattr(s, "match_ref_images", None)
+            use_ref = bool(show_ref and ref_imgs and lens < len(ref_imgs) and ref_imgs[lens] is not None)
+            img = ref_imgs[lens] if use_ref else s.match_images[lens]
+            aspect = (float(img.shape[1]) / max(1.0, float(img.shape[0]))
+                      if (img is not None and hasattr(img, "shape") and len(img.shape) >= 2) else MATCH_ASPECT)
+            # Per-lens revision avoids re-uploading lens B when only lens A received a new frame.
+            revs = getattr(s, "match_ref_rev" if use_ref else "match_lens_rev", None)
+            rev = int(revs[lens]) if (revs and lens < len(revs)) else int(s.match_rev)
+            return ("match", rev, lens, use_ref), img, aspect
         scrub_active = self._drag == ("scrub",) and self._scrub_is_dragging and not self._awaiting_exact
         snapshot = self._transport_snapshot if self._playing or scrub_active else None
         if self._awaiting_exact or (self._drag == ("scrub",) and not scrub_active):
@@ -603,6 +662,14 @@ class CaptureTimelinePanel(Panel):
             if src != self._well_src[lens]:
                 el.set_property("decorator", f"image({src} contain center)")
                 self._well_src[lens] = src
+
+        if s.timeline_mode == "match":
+            for lens in range(2):
+                meter = doc.get_element_by_id(f"cs-meter-{lens}")
+                if meter is not None:
+                    inl, tot = self._lens_counts(s, lens)
+                    pct = 100.0 * min(1.0, max(0.0, float(inl) / float(max(1, tot)))) if tot > 0 else 0.0
+                    meter.set_property("width", f"{pct:.1f}%")
 
         panorama = (self.expanded_preview.panorama() if self.expanded_preview is not None
                     else doc.get_element_by_id("cs-panorama"))
@@ -835,6 +902,8 @@ class CaptureTimelinePanel(Panel):
                 el.remove_property("decorator")
         self._tex_src.clear()
         self._lane_keys.clear()
+        self._lane_last_ts_paint.clear()
+        self._fit_thresh_top = None
         self._inset_key = None
         if self._axis_key is not None:
             axis = doc.get_element_by_id("cs-axis")
@@ -859,13 +928,23 @@ class CaptureTimelinePanel(Panel):
         film_rows = None
         film_slots = []
         view = self._view(s)
+        get_scale = getattr(getattr(lf, "ui", None), "get_ui_scale", None)
+        dp_scale = max(0.75, float((get_scale() if callable(get_scale) else 1.0) or 1.0))
+        now_mono = time.monotonic()
         for lane in LANE_IDS:
             el = doc.get_element_by_id(f"cs-tex-{lane}")
-            if el is None or el.parent().get_property("display") == "none":
+            if el is None:
+                continue
+            p1 = el.parent()
+            p2 = p1.parent() if p1 is not None else None
+            if (p1 is not None and p1.get_property("display") == "none") or (
+                p2 is not None and p2.get_property("display") == "none"
+            ):
                 continue
             w, h = int(el.absolute_width), int(el.absolute_height)
             if w < 8 or h < 4:
                 continue
+            structural_key = None
             if lane in ("film", "film2"):
                 lens = int(lane == "film2")
                 if lens == 0:
@@ -876,32 +955,65 @@ class CaptureTimelinePanel(Panel):
                 row = film_rows[lens] if film_rows and lens < len(film_rows) else []
                 key = (w, h, s.range_rev, self._film_revision, s.stage)
             elif lane == "motion":
-                key = (w, h, s.range_rev, s.odometry is not None, s.stage)
+                if s.timeline_mode == "match":
+                    ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
+                    structural_key = (w, h, "match", s.odometry is not None, s.slam_phase)
+                    key = (*structural_key, ts)
+                else:
+                    key = (w, h, s.range_rev, s.odometry is not None, s.stage)
             elif lane == "sharp":
                 key = (w, h, s.range_rev, s.lanes_rev)
             elif lane == "mask":
                 key = (w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), len(s.mask_range_coverage_entries()))
             elif lane == "range":
                 key = (w, h, s.range_rev, s.timeline_mode)
+            elif lane == "slam_loops":
+                ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
+                arcs_n = len(getattr(s, "loop_arcs", ()) or ())
+                structural_key = (w, h, len(s.kf_marks), len(s.loop_marks), arcs_n, s.slam_phase)
+                key = (*structural_key, ts)
             else:
                 ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
-                key = (w, h, ts, len(s.kf_marks), len(s.loop_marks), s.slam_phase)
-            key = (view, key)
-            if key == self._lane_keys.get(lane):
+                fit_n = len(getattr(s, "fit_trace", ()) or ())
+                structural_key = (w, h, fit_n, getattr(s, "fit_unit", "cm"), s.slam_phase)
+                key = (*structural_key, ts)
+            full_key = (view, key)
+            prev_full = self._lane_keys.get(lane)
+            if full_key == prev_full:
                 continue
-            self._lane_keys[lane] = key
+            # Wall-clock throttle pure-timestamp repaints during fast SLAM replay while updating
+            # immediately on any structural change (resize, new KF, new loop arc, new fit point).
+            if (structural_key is not None and prev_full is not None
+                    and prev_full[0] == view and prev_full[1][:-1] == structural_key
+                    and (now_mono - self._lane_last_ts_paint.get(lane, 0.0)) < 0.065):
+                continue
+            self._lane_keys[lane] = full_key
+            self._lane_last_ts_paint[lane] = now_mono
             if lane in ("film", "film2"):
                 tensor = R.filmstrip(s, w, h, [row[i] for i in film_slots] if row else [], lens, view)
             elif lane == "motion":
-                tensor = R.motion(s, w, h, view)
+                tensor = R.slam_motion_lane(s, w, h, dp_scale) if s.timeline_mode == "match" else R.motion(s, w, h, view)
             elif lane == "sharp":
                 tensor = R.sharpness(s, w, h, view)
             elif lane == "mask":
                 tensor = R.mask_lane(s, w, h, view)
             elif lane == "range":
                 tensor = R.range_lane(s, w, h, show_handles=(s.timeline_mode == "range"), view=view)
+            elif lane == "slam_loops":
+                tensor = R.slam_loops_lane(s, w, h, dp_scale)
             else:
-                tensor = R.slam_lane(s, w, h)
+                tensor = R.slam_fit_lane(s, w, h, dp_scale)
+                # Keep the threshold pill pixel-aligned with the dashed threshold line.
+                pill = doc.get_element_by_id("cs-fit-thresh")
+                if pill is not None and s.timeline_mode == "match":
+                    ymax, thresh, _unit = R.fit_scale_and_threshold(s)
+                    y_px = R.fit_threshold_y_px(h, ymax, thresh, dp_scale)
+                    pill_h = 16.0 * dp_scale
+                    top_px = max(2.0, min(float(h) - pill_h - 2.0, float(y_px) - 0.5 * pill_h))
+                    top_str = f"{top_px:.1f}px"
+                    if top_str != self._fit_thresh_top:
+                        pill.set_property("top", top_str)
+                        self._fit_thresh_top = top_str
             self._set_tex(doc, lane, f"cs-tex-{lane}", tensor)
             changed = True
         if film_pending != (self._film_job is not None) and self._handle is not None:
@@ -942,25 +1054,45 @@ class CaptureTimelinePanel(Panel):
             return
         start, end = self._view(s)
         duration = max(0.0, end - start)
-        key = (w, duration)
+        is_match = s.timeline_mode == "match"
+        ts_sec = (
+            int(round(float(s.snap.get("timestamp", 0.0) or 0.0)))
+            if (is_match and s.session is not None)
+            else -1
+        )
+        get_scale = getattr(getattr(lf, "ui", None), "get_ui_scale", None)
+        dp_scale = max(0.75, float((get_scale() if callable(get_scale) else 1.0) or 1.0))
+        key = (w, duration, is_match, ts_sec, round(dp_scale, 2))
         if key == self._axis_key:
             return
         self._axis_key = key
         span_px = w
-        min_label_px = 58.0
-        step = 1800.0
-        for cand in (1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0):
-            if (cand / max(1e-6, duration)) * span_px >= min_label_px:
-                step = cand
-                break
+        step = lanes_mod.timeline_tick_step(duration, float(span_px), (72.0 if is_match else 58.0) * dp_scale)
+        chip_x = int(round(max(0.0, min(1.0, float(ts_sec) / max(1e-6, duration))) * span_px)) if (is_match and ts_sec >= 0) else -9999
+        end_x = span_px
+        chip_guard = int(round(52.0 * dp_scale))
+        end_guard = int(round(62.0 * dp_scale))
+        end_chip_guard = int(round(54.0 * dp_scale))
+        chip_w = int(round(48.0 * dp_scale))
+        chip_half = int(round(22.0 * dp_scale))
+        pad_px = max(2, int(round(4.0 * dp_scale)))
         html = []
         t = 0.0
         while t <= duration:
             frac = min(1.0, t / max(1e-6, duration))
             x = int(round(frac * span_px))
             html.append(f'<span class="cs-tick" style="left:{x}px;"></span>')
-            html.append(f'<span class="cs-tick-l" style="left:{x + 3}px;">{controller_mod.fmt_clock(t, False)}</span>')
+            suppress = is_match and (abs(x - chip_x) < chip_guard or (x > 0 and abs(x - end_x) < end_guard))
+            if not suppress:
+                html.append(f'<span class="cs-tick-l" style="left:{x + pad_px}px;">{controller_mod.fmt_clock(t, False)}</span>')
             t += step
+        if is_match:
+            if abs(end_x - chip_x) >= end_chip_guard:
+                html.append(f'<span class="cs-tick" style="left:{max(0, span_px - 1)}px;"></span>')
+                html.append(f'<span class="cs-tick-l" style="right:{pad_px}px;">{controller_mod.fmt_clock(duration, False)}</span>')
+            if ts_sec >= 0:
+                chip_left = max(0, min(span_px - chip_w, chip_x - chip_half))
+                html.append(f'<span class="cs-axis-chip" style="left:{chip_left}px;">{controller_mod.fmt_clock(float(ts_sec), False)}</span>')
         axis.set_inner_rml("".join(html))
 
     def _update_playhead(self, doc, s):
@@ -1044,12 +1176,74 @@ class CaptureTimelinePanel(Panel):
         hit = self._doc.get_element_by_id("cs-hit") if self._doc else None
         if hit is None:
             return
+        if s.timeline_mode == "match":
+            if hit.get_property("cursor") != "crosshair":
+                hit.set_property("cursor", "crosshair")
+                self._hit_cursor = "crosshair"
+            self._update_match_hover(s, event)
+            return
+        self._hide_match_hover()
         dragging_range = self._drag is not None and self._drag[0] in ("in", "out")
         handle = not s.loading and self._range_handle_at(s, *self._lane_time(event))
         cursor = "ew-resize" if dragging_range or handle else "pointer"
         if cursor != self._hit_cursor:
             hit.set_property("cursor", cursor)
             self._hit_cursor = cursor
+
+    def _on_lane_out(self, _event):
+        self._hide_match_hover()
+
+    def _hide_match_hover(self):
+        if not self._hover_active or self._doc is None:
+            return
+        self._hover_active = False
+        for el_id in ("cs-hover-line", "cs-hover-chip"):
+            el = self._doc.get_element_by_id(el_id)
+            if el is not None:
+                el.set_property("display", "none")
+
+    def _update_match_hover(self, s, event):
+        if self._doc is None or s.duration <= 0.0:
+            return
+        t, _y, width = self._lane_time(event)
+        frac = max(0.0, min(1.0, t / max(1e-6, s.duration)))
+        px = frac * width
+        parts = [controller_mod.fmt_clock(t, False)]
+        odo = getattr(s, "odometry", None)
+        if odo and odo.get("times_s"):
+            sp = lanes_mod._interp1d(odo["times_s"], odo["speeds_mps"], t)
+            parts.append(f"{sp:.2f} m/s")
+        trace = getattr(s, "fit_trace", ()) or ()
+        if trace and t <= trace[-1][0] + 0.5:
+            xs = [pt[0] for pt in trace]
+            fit_v = lanes_mod._interp1d(xs, [pt[1] for pt in trace], t)
+            unit = getattr(s, "fit_unit", "cm") or "cm"
+            parts.append(f"{fit_v:.1f} {unit}")
+        kf_marks = getattr(s, "kf_marks", ()) or ()
+        if kf_marks:
+            last_t = float(kf_marks[-1][0]) if isinstance(kf_marks[-1], (tuple, list)) else float(kf_marks[-1])
+            if t <= last_t + 1.0:
+                best_idx, best_item = min(
+                    enumerate(kf_marks),
+                    key=lambda pair: abs((float(pair[1][0]) if isinstance(pair[1], (tuple, list)) else float(pair[1])) - t),
+                )
+                nearest_kf = int(best_item[1]) if (isinstance(best_item, (tuple, list)) and len(best_item) > 1) else (best_idx + 1)
+                parts.append(f"KF {nearest_kf}")
+        text = " · ".join(parts)
+        if text != self._hover_text:
+            self._hover_text = text
+            if self._handle is not None:
+                self._handle.dirty("hover_text")
+        line = self._doc.get_element_by_id("cs-hover-line")
+        chip = self._doc.get_element_by_id("cs-hover-chip")
+        if line is not None:
+            line.set_property("display", "block")
+            line.set_property("left", f"{px:.1f}px")
+        if chip is not None:
+            chip.set_property("display", "block")
+            chip_left = px + 8.0 if px < width - 190.0 else max(4.0, px - 184.0)
+            chip.set_property("left", f"{chip_left:.1f}px")
+        self._hover_active = True
 
     def _on_lane_down(self, event):
         s = controller_mod.get()
@@ -1441,6 +1635,140 @@ class CaptureTimelinePanel(Panel):
         s.touch(rail=False)
 
     # ------------------------------------------------------------------ Text helpers
+    @staticmethod
+    def _lens_counts(s, lens: int) -> tuple[int, int]:
+        counts = getattr(s, "match_counts", None)
+        if counts and lens < len(counts):
+            inl, tot = counts[lens]
+            if inl > 0 or tot > 0:
+                return int(inl), int(tot)
+        snap = getattr(s, "snap", None) or {}
+        li = snap.get("lens_inliers") or ()
+        lf_ = snap.get("lens_features") or ()
+        inl = int(li[lens]) if lens < len(li) else 0
+        tot = int(lf_[lens]) if lens < len(lf_) else 0
+        return inl, tot
+
+    @staticmethod
+    def _tr(key: str, fallback: str) -> str:
+        tr_fn = getattr(getattr(lf, "ui", None), "tr", None)
+        if callable(tr_fn):
+            val = tr_fn(key)
+            if val and val != key:
+                return val
+        return fallback
+
+    @classmethod
+    def _match_badge(cls, lens: int) -> str:
+        s = controller_mod.get()
+        if getattr(s, "hold_ref", False):
+            return f"LENS {lens + 1} · REF"
+        return f"LENS {lens + 1}"
+
+    @classmethod
+    def _lens_inlier_text(cls, lens: int) -> tuple[str, str, bool]:
+        s = controller_mod.get()
+        inl, tot = cls._lens_counts(s, lens)
+        if tot <= 0 and inl <= 0:
+            return ("—", "", False)
+        degraded = tot >= 20 and (float(inl) / float(max(1, tot))) < 0.20
+        matched_lbl = cls._tr("capture.matched_unit", "matched")
+        return (f"{inl}", f" / {tot} {matched_lbl}" if tot > 0 else "", degraded)
+
+    @staticmethod
+    def _match_clock() -> str:
+        s = controller_mod.get()
+        t = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
+        return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
+
+    @classmethod
+    def _match_phase_sub(cls) -> str:
+        s = controller_mod.get()
+        if s.slam_phase == "done":
+            return cls._tr("capture.phase_done", "Ready for dataset selection & training")
+        step = s.slam_step_index()
+        if step == 0:
+            if getattr(s, "fit_unit", "cm") == "cm":
+                return cls._tr("capture.phase_tracking_lidar", "Estimating pose from LiDAR + IMU")
+            return cls._tr("capture.phase_tracking_visual", "Tracking visual features & camera poses")
+        if step == 1:
+            return cls._tr("capture.phase_loops", "Closing loops & optimizing pose graph")
+        if step == 2:
+            return cls._tr("capture.phase_refine", "Bundle-adjusting camera poses")
+        return cls._tr("capture.phase_color", "Colorizing dense point cloud")
+
+    @staticmethod
+    def _loops_summary() -> tuple[int, str]:
+        s = controller_mod.get()
+        snap = getattr(s, "snap", None) or {}
+        loops = max(int(snap.get("loop_closures", 0) or 0), len(getattr(s, "loop_arcs", ()) or ()))
+        kf = int(snap.get("keyframes", 0) or 0)
+        return loops, f"{kf} keyframes"
+
+    @staticmethod
+    def _speed_summary() -> tuple[str, str]:
+        s = controller_mod.get()
+        ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
+        cur, peak = lanes_mod.LaneRenderer.speed_at_and_peak(s, ts)
+        if cur is None:
+            return "—", ""
+        return f"{cur:.1f} m/s", f"peak {peak:.1f} m/s"
+
+    @classmethod
+    def _fit_title(cls) -> str:
+        unit = getattr(controller_mod.get(), "fit_unit", "cm") or "cm"
+        if unit == "cm":
+            return cls._tr("capture.lane_lidar_fit", "LiDAR Fit")
+        return cls._tr("capture.lane_reproj", "Reproj Error")
+
+    @classmethod
+    def _fit_summary(cls) -> tuple[str, str, int]:
+        s = controller_mod.get()
+        ymax, thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(s)
+        _ = ymax
+        snap = getattr(s, "snap", None) or {}
+        trace = getattr(s, "fit_trace", ()) or ()
+        val = None
+        if unit == "cm":
+            lidar_m = float(snap.get("lidar_rmse_m", 0.0) or 0.0)
+            if lidar_m > 0.0:
+                val = lidar_m * 100.0
+        else:
+            reproj = float(snap.get("reprojection_median_px", 0.0) or snap.get("rmse", 0.0) or 0.0)
+            if reproj > 0.0:
+                val = reproj
+        if val is None and trace:
+            val = float(trace[-1][1])
+        lim_str = f"{thresh:.0f} {unit}" if unit == "cm" else f"{thresh:.1f} {unit}"
+        if val is None:
+            return "—", f"≤ {lim_str}", -1
+        watch_lo = thresh * (2.0 / 3.0)
+        if val > thresh:
+            health = 2
+            word = cls._tr("capture.fit_poor", "Poor")
+            sub = f"{word} · > {lim_str}"
+        elif val > watch_lo:
+            health = 1
+            word = cls._tr("capture.fit_watch", "Watch")
+            sub = f"{word} · ≤ {lim_str}"
+        else:
+            health = 0
+            word = cls._tr("capture.fit_good", "Good")
+            sub = f"{word} · ≤ {lim_str}"
+        return f"{val:.1f} {unit}", sub, health
+
+    @staticmethod
+    def _fit_scale_label() -> str:
+        ymax, _thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(controller_mod.get())
+        return f"{ymax:.0f}" if unit == "cm" else f"{ymax:.1f}"
+
+    @classmethod
+    def _fit_thresh_label(cls) -> str:
+        _ymax, thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(controller_mod.get())
+        lim = cls._tr("capture.fit_limit", "limit")
+        val = f"{thresh:.0f} {unit}" if unit == "cm" else f"{thresh:.1f} {unit}"
+        return f"{lim} {val}"
+
     @staticmethod
     def _lens_label(lens: int) -> str:
         s = controller_mod.get()

@@ -363,7 +363,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
 
     // Defaults: overlays active, trajectory populated, sparse gap-fill visible, cyan wavefront active.
-    auto overlay = lfs::vis::getSlamLiveOverlayData();
+    auto overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_TRUE(overlay.options.show_overlays);
     EXPECT_FALSE(overlay.trajectory_segments.empty());
@@ -390,7 +390,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     opts.show_scan_beam = false;
     opts.show_sighting_rays = false;
     publisher.setVisualOptions(opts);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_TRUE(overlay.trajectory_segments.empty());
     EXPECT_FALSE(overlay.options.show_scan_beam);
@@ -400,7 +400,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     // Master overlay switch clears live overlay data immediately.
     opts.show_overlays = false;
     publisher.setVisualOptions(opts);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_FALSE(overlay.active);
 
     // Turning sparse gap-fill off hides the sparse cloud when dense surface exists, and back on restores it.
@@ -413,9 +413,76 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     opts.show_trajectory_ribbon = true;
     publisher.setVisualOptions(opts);
     EXPECT_TRUE(sparse_node->visible);
-    overlay = lfs::vis::getSlamLiveOverlayData();
+    overlay = lfs::vis::getSlamLiveOverlayData(scene);
     EXPECT_TRUE(overlay.active);
     EXPECT_FALSE(overlay.trajectory_segments.empty());
+}
+
+TEST(SlamScenePublisherTest, FinishedTrajectoryFollowsSceneScale) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    auto opts = publisher.visualOptions();
+    opts.scan_wavefront = false;
+    publisher.setVisualOptions(opts);
+
+    auto snapshot = makeSnapshot(1, 1, {}, 0);
+    snapshot->running = false;
+    lfs::slam::CameraSample cam0;
+    cam0.id = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    lfs::slam::CameraSample cam1;
+    cam1.id = UINT32_MAX;
+    cam1.center = {0.0, 0.0, 0.5};
+    const double diagonal = std::sqrt(0.5);
+    cam1.rotation = glm::dmat3(diagonal, 0.0, -diagonal,
+                               0.0, 1.0, 0.0,
+                               diagonal, 0.0, diagonal);
+    snapshot->trajectory = {cam0, cam1};
+    snapshot->cameras = {cam1};
+    publisher.publishSnapshot(snapshot, scene, true);
+
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    const auto original_transform = scene.getNodeTransform(root->id);
+    const auto before = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(before.trajectory_segments.size(), 1);
+    ASSERT_EQ(before.trajectory_segments.front().size(), 2);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    auto scaled_transform = original_transform;
+    scaled_transform[1] *= 8.0f;
+    scaled_transform[2] *= 4.0f;
+    scene.setNodeTransform(root->id, scaled_transform);
+    const auto after = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(after.trajectory_segments.size(), 1);
+    ASSERT_EQ(after.trajectory_segments.front().size(), 2);
+    const auto& original = before.trajectory_segments.front();
+    const auto& scaled = after.trajectory_segments.front();
+    EXPECT_NEAR(glm::distance(scaled[0], scaled[1]), 4.0f * glm::distance(original[0], original[1]), 1e-5f);
+    EXPECT_GT(after.scale_unit, before.scale_unit);
+    ASSERT_EQ(before.live_frustums.size(), 1);
+    ASSERT_EQ(after.live_frustums.size(), 1);
+    const auto& frustum = after.live_frustums.front();
+    EXPECT_NEAR(glm::distance(frustum.center, scaled.back()), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.right, frustum.forward), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.down, frustum.forward), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::dot(frustum.right, frustum.down), 0.0f, 1e-5f);
+    EXPECT_NEAR(glm::length(frustum.forward), 1.0f, 1e-5f);
+
+    scene.setNodeVisibility(root->id, false);
+    EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).active);
+    scene.setNodeVisibility(root->id, true);
+    EXPECT_TRUE(lfs::vis::getSlamLiveOverlayData(scene).active);
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    scene.setNodeTransform(root->id, original_transform);
+    const auto restored = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(restored.trajectory_segments.size(), 1);
+    ASSERT_EQ(restored.trajectory_segments.front().size(), original.size());
+    const auto& restored_points = restored.trajectory_segments.front();
+    for (size_t i = 0; i < original.size(); ++i)
+        EXPECT_NEAR(glm::distance(restored_points[i], original[i]), 0.0f, 1e-5f);
+    EXPECT_FALSE(publisher.tickVisuals());
 }
 
 TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVisibility) {
@@ -508,7 +575,7 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
     EXPECT_EQ(cam_node_1->camera->camera_model_type(), lfs::core::CameraModelType::FISHEYE);
 
     // Verify live overlay frustums preserve per-lens model types and true angular FOVs.
-    const auto overlay = lfs::vis::getSlamLiveOverlayData();
+    const auto overlay = lfs::vis::getSlamLiveOverlayData(scene);
     ASSERT_EQ(overlay.live_frustums.size(), 2u);
     EXPECT_EQ(overlay.live_frustums[0].model_type, lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
     EXPECT_EQ(overlay.live_frustums[1].model_type, lfs::core::CameraModelType::FISHEYE);
@@ -517,8 +584,7 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
 
     // All 3 landmarks (front, wide side past 90 deg, and rear seen by lens 1) must be visible.
     EXPECT_EQ(overlay.active_landmarks.size(), 3u);
-    EXPECT_EQ(overlay.sighting_ray_targets.size(), 3u);
-    EXPECT_EQ(overlay.sighting_ray_origins.size(), 3u);
+    EXPECT_EQ(overlay.sighting_rays.size(), 3u);
 }
 
 TEST(SlamScenePublisherTest, AutoIndoorCeilingCutawayStaysOffForOutdoorTreeCanopy) {
@@ -985,4 +1051,120 @@ TEST(SlamScenePublisherTest, IncrementalAppendRecordsDirtyTailAndOrdersDepthBefo
     ASSERT_TRUE(dirty_after_append.has_value());
     EXPECT_EQ(*dirty_after_append, 500u);
     EXPECT_EQ(depth_node->point_cloud->render_cache_revision, rev1 + 1u);
+}
+
+TEST(SlamScenePublisherTest, ColorModeSwitchingMarksFullDirtyAndUpdatesHeightVsRgbCleanly) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    constexpr size_t kN = 128;
+    std::vector<float> pts(kN * 3, 0.0f);
+    std::vector<float> cols(kN * 3, 0.0f);
+    std::vector<float> nrms(kN * 3, 0.0f);
+    for (size_t i = 0; i < kN; ++i) {
+        pts[3 * i + 0] = float(i % 16) * 0.2f;
+        pts[3 * i + 1] = float(i) * 0.1f - 6.0f; // wide elevation span for distinct Turbo height colors
+        pts[3 * i + 2] = 3.0f;
+        cols[3 * i + 0] = 0.65f;
+        cols[3 * i + 1] = 0.55f;
+        cols[3 * i + 2] = 0.40f;
+        nrms[3 * i + 1] = -1.0f;
+    }
+
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = true;
+    s->depth_colors = lfs::core::Tensor::from_vector(cols, {kN, 3}, lfs::core::Device::CUDA);
+    s->depth_normals = lfs::core::Tensor::from_vector(nrms, {kN, 3}, lfs::core::Device::CUDA);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    const uint64_t rev_live = depth_node->point_cloud->render_cache_revision;
+
+    // Switch LiveRgb -> LidarHeight: must bump revision, clear partial dirty tail (full upload), and emit Turbo height ramp.
+    publisher.setColorMode(lfs::vis::SlamColorMode::LidarHeight);
+    const uint64_t rev_height = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_height, rev_live);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_live).has_value());
+    const auto cols_h = depth_node->point_cloud->colors.cpu().contiguous();
+    // Lowest vs highest elevation point must differ significantly in Turbo color (unlike flat warm RGB).
+    const float diff_height =
+        std::abs(cols_h.ptr<float>()[0] - cols_h.ptr<float>()[(kN - 1) * 3 + 0]) +
+        std::abs(cols_h.ptr<float>()[2] - cols_h.ptr<float>()[(kN - 1) * 3 + 2]);
+    EXPECT_GT(diff_height, 0.35f);
+
+    // Switch LidarHeight -> RawRgb: must clear partial dirty tail (full upload) and match source RGB identically.
+    publisher.setColorMode(lfs::vis::SlamColorMode::RawRgb);
+    const uint64_t rev_raw = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_raw, rev_height);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_height).has_value());
+    const auto cols_r = depth_node->point_cloud->colors.cpu().contiguous();
+    EXPECT_NEAR(cols_r.ptr<float>()[0], 0.65f, 1e-4f);
+    EXPECT_NEAR(cols_r.ptr<float>()[1], 0.55f, 1e-4f);
+    EXPECT_NEAR(cols_r.ptr<float>()[2], 0.40f, 1e-4f);
+
+    // Switch RawRgb -> LiveRgb: must clear partial dirty tail (full upload) and NOT leave cyan birth-time flashes.
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    const uint64_t rev_live2 = depth_node->point_cloud->render_cache_revision;
+    EXPECT_GT(rev_live2, rev_raw);
+    EXPECT_FALSE(depth_node->point_cloud->dirtyBeginSince(rev_raw).has_value());
+    const auto cols_l2 = depth_node->point_cloud->colors.cpu().contiguous();
+    // Warm source RGB (0.65, 0.55, 0.40) must remain warm (R > B) without cyan flash artifact.
+    EXPECT_GT(cols_l2.ptr<float>()[0], cols_l2.ptr<float>()[2] + 0.10f);
+}
+
+TEST(SlamScenePublisherTest, SyncProposedCamerasLiveUpdatesStandardColmapFrustums) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    constexpr size_t kN = 32;
+    std::vector<float> pts(kN * 3, 1.0f);
+    auto s = makeSnapshot(1, 1, lfs::core::Tensor::from_vector(pts, {kN, 3}, lfs::core::Device::CUDA), kN);
+    s->running = false;
+    s->image_width = 640;
+    s->image_height = 480;
+    s->fx = 500.0;
+    s->fy = 500.0;
+    s->cx = 320.0;
+    s->cy = 240.0;
+
+    // Include one live camera (UINT32_MAX) and 4 dataset keyframe cameras (ids 10..13).
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    s->cameras.push_back(live_cam);
+    for (uint32_t id = 10; id < 14; ++id) {
+        lfs::slam::CameraSample cam;
+        cam.id = id;
+        cam.lens_index = id % 2;
+        cam.center = glm::dvec3(double(id - 10) * 1.5, 0.0, 0.0);
+        cam.image_width = 640;
+        cam.image_height = 480;
+        cam.fx = 500.0;
+        cam.fy = 500.0;
+        cam.cx = 320.0;
+        cam.cy = 240.0;
+        s->cameras.push_back(cam);
+    }
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, true));
+
+    // 1. Sync a subset {10, 12}: only those 2 dataset frustums are visible & training-enabled.
+    const std::vector<uint32_t> subset1 = {10u, 12u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset1), 2u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 2u);
+    const auto* live_node = scene.getNode("Live camera lens 1");
+    ASSERT_NE(live_node, nullptr);
+    EXPECT_FALSE(live_node->visible);
+
+    // 2. Tweaking sliders to {11, 12, 13} live-updates visibility without recreating nodes.
+    const std::vector<uint32_t> subset2 = {11u, 12u, 13u};
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, subset2), 3u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 3u);
+
+    // 3. Clearing filter (std::nullopt) shows all 4 dataset frustums.
+    EXPECT_EQ(publisher.syncProposedCameras(s, scene, std::nullopt), 4u);
+    EXPECT_EQ(scene.getVisibleCamerasCached()->size(), 4u);
 }

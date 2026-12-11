@@ -1050,6 +1050,7 @@ namespace lfs::app {
                                  {"selection_outline_threshold", settings.selection_outline_threshold},
                                  {"selection_outline_holes", settings.selection_outline_holes},
                                  {"selection_outline_color", settings.selection_outline_color},
+                                 {vis::RenderSettingsProxy::ISOLATION_PROPERTY, settings.isolate_selected_gaussians},
                                  {"desaturate_unselected", settings.desaturate_unselected},
                                  {"desaturate_cropping", settings.desaturate_cropping},
                                  {"hide_outside_depth_box", settings.hide_outside_depth_box},
@@ -1299,6 +1300,7 @@ namespace lfs::app {
                 touched = true;
             }
 
+            set_bool(vis::RenderSettingsProxy::ISOLATION_PROPERTY, settings.isolate_selected_gaussians);
             set_bool("desaturate_unselected", settings.desaturate_unselected);
             set_bool("desaturate_cropping", settings.desaturate_cropping);
             set_bool("hide_outside_depth_box", settings.hide_outside_depth_box);
@@ -2089,47 +2091,20 @@ namespace lfs::app {
             const vis::SceneManager& scene_manager,
             const std::filesystem::path& source_path,
             const std::filesystem::path& output_sparse_path,
-            const io::ColmapWriteFormat format) {
-            const auto& scene = scene_manager.getScene();
-            auto cameras = scene.getAllCameras();
-            if (cameras.empty()) {
+            const io::ColmapWriteFormat format,
+            const vis::SceneManager::ColmapExportSource* source) {
+            const auto snapshot = scene_manager.captureColmapExportSnapshot(
+                source ? source->original_points : nullptr);
+            if (snapshot.cameras.empty())
                 return std::unexpected("Scene has no COLMAP cameras to export");
-            }
-
-            std::vector<io::ColmapCameraWriteData> camera_exports;
-            camera_exports.reserve(cameras.size());
-            for (const auto& camera : cameras) {
-                if (!camera)
-                    continue;
-                camera_exports.push_back(io::ColmapCameraWriteData{
-                    .camera = camera,
-                    .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
-                });
-            }
-
-            const core::PointCloud* point_cloud = nullptr;
-            glm::mat4 point_cloud_transform{1.0f};
-            if (const auto* node = scene.getDatasetPointCloudNode();
-                node && scene.isNodeEffectivelyVisible(node->id)) {
-                point_cloud = node->point_cloud.get();
-                point_cloud_transform = scene.getWorldTransform(node->id);
-            }
-            if (!point_cloud) {
-                for (const auto* node : scene.getNodes()) {
-                    if (node && node->type == core::NodeType::DATASET) {
-                        point_cloud_transform = scene.getWorldTransform(node->id);
-                        break;
-                    }
-                }
-            }
 
             auto result = io::write_colmap_reconstruction(
                 source_path,
                 output_sparse_path,
-                camera_exports,
-                point_cloud,
-                point_cloud_transform,
-                io::ColmapWriteOptions{.format = format});
+                snapshot.cameras,
+                snapshot.point_cloud.get(),
+                snapshot.point_cloud_transform,
+                io::ColmapWriteOptions{.format = format, .from_scene = source && source->from_scene});
             if (!result) {
                 return std::unexpected(result.error().message);
             }
@@ -3784,6 +3759,7 @@ namespace lfs::app {
                         {"show_camera_frustums", json{{"type", "boolean"}}},
                         {"hide_disabled_camera_frustums", json{{"type", "boolean"}}},
                         {"point_cloud_mode", json{{"type", "boolean"}}},
+                        {vis::RenderSettingsProxy::ISOLATION_PROPERTY, json{{"type", "boolean"}}},
                         {"selection_outline", json{{"type", "boolean"}}},
                         {"selection_outline_holes", json{{"type", "boolean"}}},
                         {"selection_outline_color", json{{"type", "array"}, {"items", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}}, {"minItems", 3}, {"maxItems", 3}}},
@@ -3811,7 +3787,8 @@ namespace lfs::app {
                     } catch (const std::invalid_argument& error) {
                         return mcp::invalid_argument_result(error.what(), "environment_map_path");
                     }
-                    viewer_impl->projectMarkSessionChapterCommitted("VIEW");
+                    if (args.size() != 1 || !vis::RenderSettingsProxy::isViewportOnly(args.begin().key()))
+                        viewer_impl->projectMarkSessionChapterCommitted("VIEW");
 
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     auto* const rendering_manager = viewer_impl->getRenderingManager();
@@ -4674,9 +4651,13 @@ namespace lfs::app {
                         return json{{"error", "Scene manager not initialized"}};
 
                     std::filesystem::path source_path;
+                    std::optional<vis::SceneManager::ColmapExportSource> source;
                     if (source_arg && !source_arg->empty()) {
                         source_path = *source_arg;
                     } else {
+                        source = scene_manager->getColmapExportSource();
+                        if (!source)
+                            return json{{"error", "Loaded scene has no COLMAP export source"}};
                         source_path = scene_manager->getDatasetPath();
                     }
                     if (source_path.empty()) {
@@ -4684,7 +4665,7 @@ namespace lfs::app {
                     }
 
                     if (auto result = export_colmap_reconstruction_from_scene(
-                            *scene_manager, source_path, path, format);
+                            *scene_manager, source_path, path, format, source ? &*source : nullptr);
                         !result) {
                         return json{{"error", result.error()}};
                     }

@@ -212,7 +212,7 @@ namespace lfs::slam {
         std::function<void()> on_update;
         Options last_options;
         Clock::time_point last_preview{};
-        static constexpr double preview_publish_interval = 0.05;
+        static constexpr double preview_publish_interval = 0.016;
 
         void cleanupOwnedTempStagingDir() noexcept {
             if (owned_temp_staging_dir.empty())
@@ -1273,6 +1273,8 @@ namespace lfs::slam {
             }
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
             state.reprojection_median_px = state.rmse;
             state.message = stop.stop_requested()
@@ -1733,10 +1735,16 @@ namespace lfs::slam {
                             return f.preview_rgb.cpu().contiguous();
                         return f.rgb.is_valid() ? f.rgb.cpu().contiguous() : core::Tensor{};
                     };
-                    if (n_cams >= 1)
+                    if (n_cams >= 1) {
                         state.preview = pick_preview(frames[0]);
-                    if (n_cams >= 2)
+                        if (state.preview.is_valid())
+                            ++state.preview_revision_left;
+                    }
+                    if (n_cams >= 2) {
                         state.preview_right = pick_preview(frames[1]);
+                        if (state.preview_right.is_valid())
+                            ++state.preview_revision_right;
+                    }
                 }
 
                 ++pair_idx;
@@ -1766,6 +1774,8 @@ namespace lfs::slam {
             export_rig_state(true);
             state.preview = {};
             state.preview_right = {};
+            state.preview_ref = {};
+            state.preview_ref_right = {};
             state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
             state.message = stop.stop_requested()
                                 ? "Rig tracking stopped"
@@ -2329,8 +2339,21 @@ namespace lfs::slam {
                     double preview_ms = 0;
                     if (encode_preview) {
                         const auto& preview = frame.preview_rgb.is_valid() ? frame.preview_rgb : frame.rgb;
-                        state.preview = renderSideBySideMatchPreview(
-                            preview, tracker.imagePoints(), tracker.matchPreviewInput(), state);
+                        const auto match_input = tracker.matchPreviewInput();
+                        const auto& pts = tracker.imagePoints();
+                        state.preview = renderLiveFlowPreview(preview, pts, match_input, state);
+                        if (state.preview.is_valid())
+                            ++state.preview_revision_left;
+                        state.preview_ref = match_input.ref_rgb.is_valid()
+                                                ? renderRefPreview(match_input.ref_rgb, state)
+                                                : renderRefPreview(preview, state);
+                        if (state.preview_ref.is_valid())
+                            ++state.preview_ref_revision_left;
+                        state.lens_features = {pts.size(), 0};
+                        if (state.lens_inliers.empty())
+                            state.lens_inliers = {state.inliers, 0};
+                        else
+                            state.lens_inliers[0] = state.inliers;
                         preview_ms = seconds(preview_begin) * 1000;
                         last_preview = Clock::now();
                     }
@@ -2438,6 +2461,8 @@ namespace lfs::slam {
                 state.required_drain_seconds = seconds(drain_begin);
                 state.preview = {};
                 state.preview_right = {};
+                state.preview_ref = {};
+                state.preview_ref_right = {};
                 state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
                 state.reprojection_median_px = state.rmse;
                 state.message = stop.stop_requested()
@@ -2451,6 +2476,8 @@ namespace lfs::slam {
                 if (!stop.stop_requested()) {
                     state.preview = {};
                     state.preview_right = {};
+                    state.preview_ref = {};
+                    state.preview_ref_right = {};
                     state.phase = SlamPhase::Error;
                     state.state = "Error";
                     state.error = error.what();
@@ -2906,6 +2933,13 @@ namespace lfs::slam {
                 impl_->sharpness_cache.emplace(k, v);
         }
         return proposal;
+    }
+    std::vector<CameraSample> Session::datasetCandidateCameras(
+        const bool use_tracked_trajectory) const {
+        const auto state = snapshot();
+        if (!state)
+            return {};
+        return collectDatasetCandidateCameras(*state, use_tracked_trajectory);
     }
     void Session::exportColmap(const std::filesystem::path& output_dir,
                                size_t max_points,

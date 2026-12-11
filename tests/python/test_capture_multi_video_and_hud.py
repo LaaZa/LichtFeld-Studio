@@ -1097,29 +1097,18 @@ def test_capture_reset_starts_analysis_for_replacement_before_stale_job_finishes
     assert ctrl._preview_analysis is None
 
 
-def test_capture_replacement_blocks_export_and_edits(capture_modules, monkeypatch):
+def test_capture_replacement_blocks_edits_and_omits_range_frame_export(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
     ctrl.capture_range = Mock()
     ctrl.loading = True
     ctrl.set_in(1.0)
     ctrl.clear_sam()
-    ctrl.export_frames("output")
 
     ctrl.capture_range.set_in.assert_not_called()
-    ctrl.source.export_frames.assert_not_called()
-    assert ctrl.export_frames_future is None
-
-    ctrl.loading = False
-    ctrl.pool = Mock()
-
-    def choose_folder():
-        ctrl.source = Mock()
-        return "output"
-
-    monkeypatch.setattr(capture_modules.lf.ui, "open_folder_dialog", choose_folder, raising=False)
-    ctrl.export_frames()
-    ctrl.pool.submit.assert_not_called()
+    assert not hasattr(ctrl, "export_frames")
+    rail_rml = (ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml").read_text(encoding="utf-8")
+    assert "export_frames" not in rail_rml
 
 
 def test_capture_discard_confirmation_is_bound_to_source(capture_modules, monkeypatch):
@@ -1250,6 +1239,46 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     assert ctrl.handoff_phase == "exporting"
     assert len(submitted) == 1
     assert submitted[0][1][0] == str(explicit_dir)
+
+
+def test_capture_clip_drag_previews_order_and_restores_it_on_cancel(capture_modules, monkeypatch):
+    state = SimpleNamespace(
+        source=object(),
+        clips=[{"path": path} for path in ("a.mov", "b.mov", "c.mov")],
+        can_reorder_videos=lambda: True,
+        move_video=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.rail.CaptureRailPanel()
+    container = Mock()
+    elements = {"cs-clip-slots": container}
+    for i, top in enumerate((100.0, 130.0, 160.0)):
+        elements[f"cs-clip-slot-{i}"] = SimpleNamespace(absolute_top=top)
+        elements[f"cs-clip-{i}"] = Mock(absolute_top=top)
+        elements[f"cs-clip-idx-{i}"] = Mock()
+    panel._doc = SimpleNamespace(get_element_by_id=elements.get)
+
+    start = SimpleNamespace(get_parameter={"mouse_y": "110"}.get)
+    move = SimpleNamespace(get_parameter={"mouse_y": "148"}.get)
+    panel._start_clip_drag(start, 0)
+    container.set_class.assert_called_with("is-reordering", True)
+    elements["cs-clip-0"].set_class.assert_called_with("is-dragged", True)
+
+    panel._move_clip_drag(move)
+    elements["cs-clip-0"].set_property.assert_called_with("top", "38px")
+    panel._preview_clip_drop(2)
+    for i, offset in enumerate(("38px", "-30px", "-30px")):
+        elements[f"cs-clip-{i}"].set_property.assert_called_with("top", offset)
+    for i, number in enumerate(("3", "1", "2")):
+        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(number)
+
+    panel._end_clip_drag(None)
+    container.set_class.assert_called_with("is-reordering", False)
+    for i in range(3):
+        elements[f"cs-clip-{i}"].remove_property.assert_called_with("top")
+        elements[f"cs-clip-{i}"].set_class.assert_called_with("is-dragged", False)
+        elements[f"cs-clip-idx-{i}"].set_inner_rml.assert_called_with(str(i + 1))
+    state.move_video.assert_not_called()
 
 
 def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(capture_modules, tmp_path, monkeypatch):

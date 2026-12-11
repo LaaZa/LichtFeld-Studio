@@ -213,65 +213,22 @@ namespace lfs::vis::gui {
         return plan;
     }
 
-    struct ColmapExportSnapshot {
+    struct ColmapExportRequest {
+        SceneManager::ColmapExportSnapshot snapshot;
         std::filesystem::path source_path;
-        std::vector<io::ColmapCameraWriteData> cameras;
-        std::shared_ptr<const core::PointCloud> point_cloud;
-        glm::mat4 point_cloud_transform{1.0f};
+        bool from_scene;
     };
 
-    [[nodiscard]] std::expected<ColmapExportSnapshot, std::string>
-    makeColmapExportSnapshot(const lfs::vis::SceneManager& scene_manager) {
-        if (!scene_manager.hasDataset()) {
+    std::expected<ColmapExportRequest, std::string> makeColmapExportSnapshot(const SceneManager& scene_manager) {
+        if (!scene_manager.hasDataset())
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_DATASET));
-        }
-
-        const auto source_path = scene_manager.getDatasetPath();
-        if (source_path.empty()) {
+        const auto source = scene_manager.getColmapExportSource();
+        if (!source)
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_SOURCE_PATH));
-        }
-
-        const auto& scene = scene_manager.getScene();
-        auto cameras = scene.getAllCameras();
-        if (cameras.empty()) {
+        auto snapshot = scene_manager.captureColmapExportSnapshot(source->original_points);
+        if (snapshot.cameras.empty())
             return std::unexpected(LOC(lichtfeld::Strings::Runtime::COLMAP_REQUIRES_CAMERAS));
-        }
-
-        ColmapExportSnapshot snapshot;
-        snapshot.source_path = source_path;
-        snapshot.cameras.reserve(cameras.size());
-        for (const auto& camera : cameras) {
-            if (!camera)
-                continue;
-            snapshot.cameras.push_back(io::ColmapCameraWriteData{
-                .camera = camera,
-                .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
-            });
-        }
-
-        if (const auto* node = scene.getDatasetPointCloudNode();
-            node && scene.isNodeEffectivelyVisible(node->id)) {
-            snapshot.point_cloud = node->point_cloud;
-            snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
-        }
-        // If no live POINTCLOUD node exists (e.g. the splat model replaced it
-        // once training started), the export will fall through to the source
-        // COLMAP points3D file. Those points are in the original COLMAP frame
-        // and the writer otherwise leaves them untransformed, which makes the
-        // exported cameras (which DO get a world transform) inconsistent with
-        // the points after the user reorients the scene. Anchor the point
-        // transform to the DATASET node so points and cameras share the same
-        // user-applied orientation.
-        if (!snapshot.point_cloud) {
-            for (const auto* node : scene.getNodes()) {
-                if (node && node->type == core::NodeType::DATASET) {
-                    snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
-                    break;
-                }
-            }
-        }
-
-        return snapshot;
+        return ColmapExportRequest{std::move(snapshot), scene_manager.getDatasetPath(), source->from_scene};
     }
 
     template <typename F>
@@ -2462,15 +2419,17 @@ namespace lfs::vis::gui {
                         auto result = io::write_colmap_reconstruction(
                             snapshot.source_path,
                             path,
-                            snapshot.cameras,
-                            snapshot.point_cloud.get(),
-                            snapshot.point_cloud_transform,
-                            io::ColmapWriteOptions{.format = io::ColmapWriteFormat::Auto});
+                            snapshot.snapshot.cameras,
+                            snapshot.snapshot.point_cloud.get(),
+                            snapshot.snapshot.point_cloud_transform,
+                            io::ColmapWriteOptions{.from_scene = snapshot.from_scene});
                         if (result) {
                             success = true;
                             update_stage(1.0f, LOC(lichtfeld::Strings::Runtime::TASK_COMPLETE));
                         } else {
-                            error_msg = result.error().message;
+                            error_msg = snapshot.from_scene && result.error().code == io::ErrorCode::PATH_NOT_WRITABLE
+                                            ? LOC("runtime.colmap_separate_export_folder")
+                                            : result.error().message;
                         }
                     }
                 } catch (const std::exception& e) {
@@ -4667,30 +4626,53 @@ namespace lfs::vis::gui {
                     return std::unexpected(LOC(lichtfeld::Strings::Runtime::NO_SCENE_MANAGER));
                 }
 
-                const auto* const node = scene_manager->getScene().getNode(source_name);
-                if (!node || node->type != core::NodeType::SPLAT || !node->model) {
-                    return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
+                const auto& scene = scene_manager->getScene();
+                const auto* node = scene.getNode(source_name);
+                if (node && node->type == core::NodeType::PLY_SEQUENCE) {
+                    const auto sequence_id = node->id;
+                    const auto visible = scene.getVisibleNodes();
+                    const auto frame = std::ranges::find_if(visible, [sequence_id](const core::SceneNode* candidate) {
+                        return candidate->type == core::NodeType::SPLAT && candidate->parent_id == sequence_id;
+                    });
+                    if (frame == visible.end())
+                        return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                    node = *frame;
                 }
+                if (!node || node->type != core::NodeType::SPLAT || !node->model)
+                    return std::unexpected(LOCF(lichtfeld::Strings::Runtime::NO_SPLAT_NODE_NAMED, source_name));
 
-                if (node->model->temporal_time_range.has_value())
-                    return std::unexpected(LOC("scene.temporal_operation_unavailable"));
+                const auto* parent = scene.getNodeById(node->parent_id);
+                if (parent && parent->type == core::NodeType::PLY_SEQUENCE && !scene.isNodeEffectivelyVisible(node->id))
+                    return std::unexpected(LOC("scene.simplify_sequence_frame_unavailable"));
+                if (node->model->temporal_time_range && !node->model->has_temporal_motion())
+                    return std::unexpected(LOC("scene.simplify_temporal_motion_unavailable"));
 
-                const auto input_count = static_cast<int64_t>(node->model->size());
+                const auto input_count = static_cast<int64_t>(node->model->visible_count());
                 const auto target_count = std::clamp<int64_t>(
                     static_cast<int64_t>(std::ceil(std::clamp(options.ratio, 0.0, 1.0) * static_cast<double>(input_count))),
                     int64_t{1},
                     std::max<int64_t>(int64_t{1}, input_count));
                 return SimplifyCapture{
                     .model = std::make_unique<lfs::core::SplatData>(node->model->clone()),
-                    .source_name = source_name,
+                    .source_name = node->name,
                     .source_uuid = node->uuid,
                     .scene_epoch = splat_simplify_scene_epoch_,
-                    .output_name = std::format("{}_{}", source_name, target_count),
+                    .output_name = std::format("{}_{}", node->name, target_count),
                 };
             });
 
         if (!capture) {
             LOG_ERROR("Splat simplify capture failed: {}", capture.error());
+            const auto stage = LOC(lichtfeld::Strings::Runtime::TASK_FAILED);
+            if (beginJob(splat_simplify_state_.job, JobType::SplatSimplify, stage)) {
+                {
+                    const std::lock_guard lock(splat_simplify_state_.mutex);
+                    splat_simplify_state_.source_name = source_name;
+                    splat_simplify_state_.output_name.clear();
+                }
+                jobs_.failed(splat_simplify_state_.job, capture.error(), stage);
+                publishSplatSimplifyState();
+            }
             return;
         }
 

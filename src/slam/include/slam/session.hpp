@@ -584,10 +584,19 @@ namespace lfs::slam {
         double fx = 0, fy = 0, cx = 0, cy = 0;
         core::Tensor preview; // Immutable CPU uint8 HWC RGB, owned by this snapshot.
         core::Tensor preview_right;
+        core::Tensor preview_ref;       // Clean Reference KF frame for hold-R blink (left / mono).
+        core::Tensor preview_ref_right; // Clean Reference KF frame for hold-R blink (right lens).
+        uint64_t preview_revision_left = 0;
+        uint64_t preview_revision_right = 0;
+        uint64_t preview_ref_revision_left = 0;
+        uint64_t preview_ref_revision_right = 0;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
         std::vector<size_t> lens_inliers{0, 0};
+        std::vector<size_t> lens_features{0, 0};
+        // Verified loop closures as (from_time_s, to_time_s).
+        std::vector<std::pair<double, double>> loop_arcs;
         std::vector<CameraSample> trajectory;            // Tracked camera history.
         std::vector<ObservationLink> observation_links;  // Auxiliary provenance, captured before fusion.
         std::vector<uint32_t> depth_admission_keyframes; // Monocular sequential endpoints, independent of the bounded row log.
@@ -678,6 +687,9 @@ namespace lfs::slam {
         void recordSurfaceConsumption(uint64_t depth_revision) const;
         [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
             const DatasetFrameSelectionOptions& options) const;
+        // Returns the eligible dataset candidate camera pool matching proposeDatasetKeyframes().
+        [[nodiscard]] std::vector<CameraSample> datasetCandidateCameras(
+            bool use_tracked_trajectory = true) const;
         void exportColmap(const std::filesystem::path& output_dir,
                           size_t max_points = 4000000,
                           const DatasetFrameSelectionOptions& frame_selection = {}) const;

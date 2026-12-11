@@ -663,7 +663,7 @@ namespace lfs::slam {
         std::unordered_set<uint64_t> clip_start_pair_indices;
         static constexpr size_t jpeg_queue_limit = 16;
         static constexpr double preview_retention_seconds = 4.0;
-        static constexpr double preview_publish_interval = 0.05;
+        static constexpr double preview_publish_interval = 0.016;
         static constexpr size_t tracking_only_preview_ring = 8;
         void openClipReader(size_t clip_idx, double time_offset) {
             const auto& entry = clip_entries.at(clip_idx);
@@ -2538,13 +2538,28 @@ namespace lfs::slam {
                 if (observation.calibration_valid)
                     display.push_back({{observation.pixel.x(), observation.pixel.y()}, false});
             const auto match_input = p.tracker ? p.tracker->matchPreviewInput(lens) : MatchPreviewInput{};
-            auto preview = match_input.ref_rgb.is_valid()
-                               ? renderSideBySideMatchPreview(frame.preview_rgb, display, match_input, state)
-                               : renderPreview(frame.preview_rgb, display, {}, state);
-            if (lens == 0)
+            if (state.lens_features.size() < 2)
+                state.lens_features.assign(2, 0);
+            state.lens_features[lens] = display.size();
+            auto preview = renderLiveFlowPreview(frame.preview_rgb, display, match_input, state);
+            auto ref_preview = match_input.ref_rgb.is_valid()
+                                   ? renderRefPreview(match_input.ref_rgb, state)
+                                   : renderRefPreview(frame.preview_rgb, state);
+            if (lens == 0) {
                 state.preview = std::move(preview);
-            else
+                if (state.preview.is_valid())
+                    ++state.preview_revision_left;
+                state.preview_ref = std::move(ref_preview);
+                if (state.preview_ref.is_valid())
+                    ++state.preview_ref_revision_left;
+            } else {
                 state.preview_right = std::move(preview);
+                if (state.preview_right.is_valid())
+                    ++state.preview_revision_right;
+                state.preview_ref_right = std::move(ref_preview);
+                if (state.preview_ref_right.is_valid())
+                    ++state.preview_ref_revision_right;
+            }
         }
         const double preview_ms = encode_preview ? elapsed(preview_begin) * 1000 : 0;
         if (encode_preview)

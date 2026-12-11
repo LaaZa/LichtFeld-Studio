@@ -14,6 +14,7 @@
 #include "core/services.hpp"
 #include "core/splat_data_mirror.hpp"
 #include "geometry/bounding_box.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/sidecar_discovery.hpp"
 #include "scene/scene_render_state.hpp"
@@ -81,6 +82,22 @@ namespace lfs::vis {
             return dataset_path_;
         }
 
+        struct ColmapExportSource {
+            std::filesystem::path folder;
+            bool from_scene = false;
+            bool binary = true;
+            std::shared_ptr<const core::PointCloud> original_points;
+        };
+
+        [[nodiscard]] std::optional<ColmapExportSource> getColmapExportSource() const;
+        struct ColmapExportSnapshot {
+            std::vector<io::ColmapCameraWriteData> cameras;
+            std::shared_ptr<const core::PointCloud> point_cloud;
+            glm::mat4 point_cloud_transform{1.0f};
+        };
+        [[nodiscard]] ColmapExportSnapshot captureColmapExportSnapshot(
+            std::shared_ptr<const core::PointCloud> original_points = {}) const;
+
         std::filesystem::path getColmapSparsePath() const {
             std::lock_guard<std::mutex> lock(state_mutex_);
             return colmap_sparse_path_;
@@ -99,7 +116,7 @@ namespace lfs::vis {
         void clearPlyPath(core::NodeId id);
         void clearPlyPath(std::string name);
         void clearPlyPath(const core::Uuid& uuid);
-        void setDatasetPath(const std::filesystem::path& path);
+        void setDatasetPath(const std::filesystem::path& path, bool colmap_from_scene = false);
 
         // Scene access
         core::Scene& getScene() { return scene_; }
@@ -413,7 +430,8 @@ namespace lfs::vis {
                                       const std::filesystem::path& scene_path,
                                       lfs::core::events::state::SceneLoaded::Type type,
                                       size_t num_gaussians,
-                                      int checkpoint_iteration = 0);
+                                      int checkpoint_iteration = 0,
+                                      bool colmap_from_scene = false);
         void syncDatasetCameraFrustumsToRenderSettings();
         void syncCropToolRenderSettings(const core::SceneNode* node);
         void loadPPISPCompanion(const std::filesystem::path& ppisp_path);
@@ -444,6 +462,7 @@ namespace lfs::vis {
         // resolve to UUID at the API boundary.
         std::unordered_map<core::Uuid, std::filesystem::path> splat_paths_;
         std::filesystem::path dataset_path_;
+        std::optional<ColmapExportSource> colmap_export_source_;
         std::filesystem::path colmap_sparse_path_;
         std::filesystem::path ppisp_path_;
 
