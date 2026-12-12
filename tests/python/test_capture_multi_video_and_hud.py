@@ -25,6 +25,7 @@ def capture_modules():
     package = ModuleType("_capture_mv_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     fake_lf = SimpleNamespace(
+        has_scene=lambda: False,
         ui=SimpleNamespace(
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
@@ -34,7 +35,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[])),
+        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
     )
     modules = {
         package.__name__: package,
@@ -53,7 +54,146 @@ def capture_modules():
             hud=hud_mod,
             rail=rail_mod,
             timeline=tl_mod,
+            legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_capture_source_prompts_before_preparation_in_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+    project_switch = Mock()
+    package = capture_modules.controller.__package__.rsplit(".", 1)[0]
+    monkeypatch.setitem(sys.modules, f"{package}.file_menu",
+                        SimpleNamespace(new_project_with_confirmation=project_switch))
+
+    ctrl.open("source.insv", auto_start=True)
+
+    ctrl._open_source.assert_not_called()
+    _, message, buttons, confirm = dialog.call_args.args
+    assert message == "capture.capture_requires_new_project"
+    assert buttons == ["menu.file.new_project", "common.cancel"]
+    confirm("common.cancel")
+    project_switch.assert_not_called()
+    confirm("menu.file.new_project")
+    project_switch.assert_called_once()
+    ctrl._open_source.assert_not_called()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    ctrl.open("source.insv", auto_start=True)
+    ctrl._open_source.assert_called_once()
+
+
+def test_extract_video_frames_can_prepare_an_occupied_project(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    dialog = Mock()
+    monkeypatch.setattr(lf.ui, "confirm_dialog", dialog, raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl._open_source = Mock()
+
+    ctrl.open("source.mp4", initial_stage=2)
+
+    dialog.assert_not_called()
+    ctrl._open_source.assert_called_once()
+
+
+def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    scene = SimpleNamespace(add_point_cloud=Mock(), remove_node=Mock())
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", Mock(), raising=False)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = SimpleNamespace(has_preview_point_cloud=True, load_preview_point_cloud=Mock())
+    ctrl._start_preview_analysis = Mock()
+    ctrl.frame_bounds = Mock()
+    ctrl._start_background_analysis()
+    ctrl._show_device_preview(object(), object(), ((0, 0, 0), (1, 1, 1)))
+
+    assert "cloud" not in ctrl._jobs
+    ctrl.source.load_preview_point_cloud.assert_not_called()
+    ctrl._start_preview_analysis.assert_called_once()
+    scene.add_point_cloud.assert_not_called()
+    scene.remove_node.assert_not_called()
+    lf.get_render_settings.assert_not_called()
+    ctrl.frame_bounds.assert_not_called()
+
+
+@pytest.fixture
+def legacy_tracking(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    native_session = SimpleNamespace(snapshot=lambda *_: None, start=Mock())
+    publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
+    monkeypatch.setattr(lf, "slam", SimpleNamespace(
+        Session=lambda: native_session, ScenePublisher=lambda: publisher,
+        RecordingPlayback=Mock, MOGE_PRODUCTION_TOKENS=1500,
+    ), raising=False)
+    panel = capture_modules.legacy.SlamPanel()
+    panel._video = "source.mp4"
+    panel._metadata = {"tracking_calibration_ready": True}
+    panel._update_viewport = lambda *_: False
+    panel._handle = SimpleNamespace(dirty_all=Mock())
+    return panel, native_session
+
+
+def test_legacy_tracking_rechecks_project_before_start_and_refreshes_when_closed(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    assert panel._tracking_unavailable_reason() == "capture.err_slam_project_open"
+    panel.on_update(None)
+    panel._handle.dirty_all.reset_mock()
+
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    assert panel.on_update(None)
+    panel._handle.dirty_all.assert_called_once()
+    assert panel._tracking_unavailable_reason() == ""
+    assert not panel.on_update(None)
+
+
+def test_legacy_tracking_restarts_only_with_its_own_subtree(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    root = SimpleNamespace(id=1, uuid="owned", parent_id=-1, children=[2])
+    camera_group = SimpleNamespace(id=2, children=[3])
+    camera = SimpleNamespace(id=3, children=[])
+    nodes = [root, camera_group, camera]
+    scene = SimpleNamespace(
+        get_node=lambda name: root if name == "Camera Tracking" else None,
+        get_nodes=lambda: nodes,
+        has_training_data=lambda: True,
+    )
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    monkeypatch.setattr(lf, "get_scene", lambda: scene, raising=False)
+    panel._published_root = ("Camera Tracking", "owned")
+
+    nodes.append(SimpleNamespace(id=4, children=[]))
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    nodes.pop()
+    root.uuid = "replacement"
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    root.uuid = "owned"
+    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_not_called()
+    monkeypatch.setattr(lf, "project_has_path", lambda: False)
+
+    capture_modules.legacy.start_tracking()
+
+    session.start.assert_called_once()
+    assert panel._state["running"]
 
 
 def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modules, monkeypatch, tmp_path):
@@ -306,17 +446,22 @@ def test_capture_source_edits_preserve_external_masks_indexed_by_frame(capture_m
                                        mask_paths=[static_mask], video_paths_only=True)
 
 
-def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch):
+@pytest.mark.parametrize("mode", ["range", "mask"])
+def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_modules, monkeypatch, mode):
     transport = Mock()
     transport.has_pending_seek.return_value = False
     transport.snapshot.return_value = SimpleNamespace(revision=0)
     capture_modules.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     state = SimpleNamespace(
-        source=object(),
+        source=SimpleNamespace(nearest_frame=lambda *_: 0),
         loading=False,
         source_kind="video",
-        timeline_mode="range",
-        stage=2,
+        timeline_mode=mode,
+        stage=3 if mode == "mask" else 2,
+        slam_phase="ready",
+        frame_times=[0.0, 1.9, 2.0, 3.0],
+        mask_review_span=lambda index=None: (0, 2) if index in (None, 0) else (2, 4),
+        mask_frame_is_kept=lambda _: True,
         playhead=0.5,
         range_in=0.0,
         range_out=3.0,
@@ -338,7 +483,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     transport.play.assert_called_once()
 
     transport.snapshot.return_value = SimpleNamespace(
-        error="", loading=False, lens_count=1, timestamp=1.9, finished=True, revision=1,
+        error="", loading=False, lens_count=1, timestamp=1.9, finished=mode == "range", revision=1,
     )
     panel._poll_transport(state)
     transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
@@ -617,6 +762,8 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     src_b = SimpleNamespace(read_preview=Mock(return_value=None))
     s = SimpleNamespace(
         source=src_a,
+        timeline_mode="range",
+        clips=[],
         source_kind="images",
         loading=False,
         lens_count=2,
@@ -641,6 +788,63 @@ def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_module
     assert "film" not in panel._lane_keys
     assert canceled.is_set()
     assert s.pool.submit.call_count == 2
+
+
+def test_mask_timeline_uses_kept_clip_bounds_for_clock_filmstrip_and_playback(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    ctrl.source = SimpleNamespace(nearest_frame=lambda _, time: round(time),
+                                  clip_index_for_frame=lambda frame: frame // 10,
+                                  select_frames=lambda rng: [i for i in range(20)
+                                                             if rng.in_time <= i <= rng.out_time
+                                                             and i not in rng.excluded_spans])
+    ctrl.frame_times = list(range(20))
+    ctrl.frame_count = 20
+    ctrl.duration = 20
+    ctrl.clips = [
+        {"path": "excluded.mp4", "start_frame": 0, "frame_count": 10},
+        {"path": "kept.mp4", "start_frame": 10, "frame_count": 10},
+    ]
+    ctrl.capture_range = SimpleNamespace(
+        in_time=12, out_time=16, excluded_spans=[14],
+        is_time_kept=lambda time: 12 <= time <= 16 and time != 14,
+    )
+    ctrl.request_frame_decode = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl.status[2] = ctrl.status[3] = "ready"
+    panel._film_clips = {"kept.mp4": "fingerprint"}
+
+    ctrl.open_stage(3)
+
+    assert ctrl.frame == 12
+    assert panel._view(ctrl) == (12, 16)
+    assert panel._time_text() == "00:00.0 / 00:04.0"
+    assert panel._clip_playback_window(ctrl, 0) is None
+    assert panel._clip_playback_window(ctrl, 1) == (12, 16, True)
+    first_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (12, 16)
+
+    ctrl.seek(14)
+    assert ctrl.frame == 13
+    panel._step_frame(1)
+    assert ctrl.frame == 15
+    panel._step_frame(-1)
+    assert ctrl.frame == 13
+    assert panel._mask_playback_time(ctrl, 14, 1) == 15
+    ctrl.frame = 14
+    ctrl.mask_tool = "sam"
+    ctrl.mask_click(0, 0.3, 0.4)
+    assert not ctrl.sam_points
+
+    ctrl.capture_range.in_time, ctrl.capture_range.out_time = 13, 17
+    ctrl.range_rev += 1
+    second_key, start, end = panel._film_sampling_view(ctrl)
+    assert (start, end) == (13, 17)
+    assert second_key != first_key
+
+    ctrl.open_stage(2)
+    assert panel._view(ctrl) == (10, 19)
 
 
 def test_timeline_filmstrip_reuses_surviving_clip_after_removal(capture_modules, tmp_path):
@@ -993,7 +1197,83 @@ def test_point_size_and_capture_locale_keys_present_in_all_locales():
         )
 
 
-def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules):
+@pytest.mark.parametrize("training, project, training_data, nodes", [
+    (True, False, False, ()),
+    (False, True, False, ()),
+    (False, False, False, ("Imported dataset",)),
+    (False, False, False, ("Capture preview", "Trained splat")),
+    (False, False, True, ("Capture preview",)),
+])
+def test_capture_blocks_start_in_an_occupied_project(capture_modules, training, project, training_data, nodes):
+    lf = capture_modules.lf
+    lf.is_training_active = lambda: training
+    lf.project_has_path = lambda: project
+    lf.has_scene = lambda: bool(nodes)
+    lf.get_scene = lambda: SimpleNamespace(
+        has_training_data=lambda: training_data,
+        get_nodes=lambda: [SimpleNamespace(name=name) for name in nodes],
+    )
+    lf.slam = SimpleNamespace(Session=Mock(), ScenePublisher=Mock())
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.preview_cloud = "Capture preview" in nodes
+    ctrl._stop_timeline_transport = Mock()
+
+    ctrl.start_slam()
+
+    assert ctrl.error == "capture.err_slam_prepared_project_open"
+    assert ctrl.session is None
+    ctrl._stop_timeline_transport.assert_not_called()
+    lf.slam.Session.assert_not_called()
+    lf.slam.ScenePublisher.assert_not_called()
+
+
+@pytest.mark.parametrize("phase, editable", [
+    ("ready", True), ("stopped", True), ("error", True),
+    ("starting", False), ("running", False), ("finishing", False), ("done", False),
+])
+def test_capture_source_removal_is_available_after_slam_stops(capture_modules, phase, editable):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.slam_phase = phase
+    ctrl.video_paths = ["first.mp4", "second.mp4"]
+    ctrl.open = Mock()
+
+    assert ctrl.can_remove_video(0) is editable
+    ctrl.remove_video(0)
+    if editable:
+        ctrl.open.assert_called_once_with("second.mp4", calibration_path="",
+                                         mask_paths=[], video_paths_only=True)
+    else:
+        ctrl.open.assert_not_called()
+
+
+@pytest.mark.parametrize("exclude_all", [False, True])
+def test_capture_does_not_start_slam_without_kept_frames_after_skipping_first_clip(
+    capture_modules, exclude_all,
+):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.video_paths = ["first.mp4", "second.mp4"]
+    ctrl.clips = [{"start_frame": i * 2, "frame_count": 2} for i in range(2)]
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5]
+    ctrl._excluded_clips = {0, 1} if exclude_all else {0}
+    ctrl.capture_range.is_time_kept = lambda _: False
+    ctrl._stop_timeline_transport = Mock()
+    capture_modules.lf.slam = SimpleNamespace(Session=Mock())
+
+    ctrl.start_slam()
+
+    assert ctrl.error == "capture.err_slam_empty_range"
+    assert ctrl.slam_phase == "ready"
+    ctrl._stop_timeline_transport.assert_not_called()
+    capture_modules.lf.slam.Session.assert_not_called()
+
+
+@pytest.mark.parametrize("excluded", [(), (1,), (0, 1)])
+@pytest.mark.parametrize("preview_only", [False, True])
+def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_modules, excluded, preview_only):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -1027,12 +1307,34 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     ctrl.resolved_slam_path = "/tmp/sample.insv"
     ctrl.source = object()
     ctrl.build_mask_spec = lambda: None
+    if preview_only:
+        preview = SimpleNamespace(name="Capture preview")
+        scene = SimpleNamespace(
+            has_training_data=lambda: False,
+            get_nodes=lambda: [preview],
+            get_node=lambda name: preview if name == preview.name else None,
+            remove_node=Mock(),
+        )
+        fake_lf.has_scene = lambda: True
+        fake_lf.get_scene = lambda: scene
+        ctrl.preview_cloud = True
+    ctrl.video_paths = ["/tmp/sample.insv", "/tmp/second.insv", "/tmp/third.insv"]
+    ctrl.clips = [{"start_frame": i * 2, "frame_count": 2} for i in range(3)]
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    ctrl._excluded_clips = set(excluded)
+    ctrl.capture_range.is_time_kept = lambda timestamp: timestamp != 2.0
     ctrl.start_slam()
+    if preview_only:
+        scene.remove_node.assert_called_once_with("Capture preview")
 
     assert len(started_calls) == 1
     target, kwargs = started_calls[0]
     assert target == "/tmp/sample.insv"
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
+    assert kwargs["videos"] == ctrl.video_paths
+    assert kwargs["capture_range"] is ctrl.capture_range
+    assert kwargs.get("auto_order_clips", True) is (not excluded)
+    assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
 
 
 def test_capture_mixed_drop_forwards_calibration_and_masks(capture_modules, tmp_path):
@@ -1186,6 +1488,42 @@ def test_capture_video_drop_and_recents_append_to_active_source(capture_modules,
     args = controller._open_source.call_args.args
     assert args[0] == (controller.video_paths[0], str(Path("single.mp4").resolve()))
     assert args[-2:] == (True, None)
+
+
+@pytest.mark.parametrize("from_recents", [False, True])
+def test_capture_can_add_videos_to_extraction_in_occupied_project(capture_modules, monkeypatch, from_recents):
+    from concurrent.futures import Future
+
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: True)
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = active = object()
+    ctrl.source_kind = "video"
+    ctrl.stage = 2
+    ctrl.video_paths = [str(Path("first.mp4").resolve())]
+    ctrl.mask_presets = ctrl._default_mask_presets(ctrl.is_fisheye)
+    ctrl._open_source = Mock()
+    capture = importlib.import_module(capture_modules.controller.__package__)
+    if from_recents:
+        classify = Mock()
+        monkeypatch.setattr(lf, "slam", SimpleNamespace(classify_capture_drop=classify), raising=False)
+        monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+        probe = Future()
+        ctrl.pool = Mock()
+        ctrl.pool.submit.return_value = probe
+        capture_modules.rail.CaptureRailPanel()._open_recent("second.mp4")
+        ctrl.pool.submit.assert_called_once_with(classify, ["second.mp4"])
+        probe.set_result(dict(videos=["second.mp4"], mcap=[], image_sequences=[], calibration="",
+                              masks=[], is_clean_slam_drop=True))
+        assert ctrl._poll_jobs()
+    else:
+        monkeypatch.setattr(capture, "pick_capture_paths", lambda: ["second.mp4"])
+        ctrl.add_videos()
+
+    ctrl._open_source.assert_called_once()
+    assert ctrl._open_source.call_args.args[0] == tuple(str(Path(p).resolve()) for p in ("first.mp4", "second.mp4"))
+    assert ctrl.source is active
+    assert not ctrl.error
 
 
 def test_capture_mixed_append_drop_reuses_classification(capture_modules, monkeypatch, tmp_path):

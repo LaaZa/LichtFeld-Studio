@@ -81,6 +81,7 @@ namespace lfs::vis::op {
         bool consolidated = false;
         std::size_t consolidated_extent = 0;
         bool scoped = false;
+        bool ignore_stream_residency = false;
 
         friend bool operator==(
             const SceneTopologyProof&,
@@ -477,6 +478,7 @@ namespace lfs::vis::op {
         // A missing allowlist preserves the legacy FULL capture behavior. An
         // engaged allowlist captures payloads only for these node UUIDs.
         std::optional<std::vector<lfs::core::Uuid>> payload_uuids = std::nullopt;
+        bool capture_splat_payload_on_cpu = false;
     };
 
     struct CameraMaskAssetSnapshot {
@@ -543,6 +545,9 @@ namespace lfs::vis::op {
         std::shared_ptr<lfs::core::Tensor> selection_slice;
         std::unique_ptr<lfs::core::SplatData> model;
         std::shared_ptr<const lfs::core::SplatData> shared_model;
+        // A mask-only snapshot borrows the other state's immutable model.
+        // An engaged invalid tensor represents the absence of a deleted mask.
+        std::optional<lfs::core::Tensor> deleted_mask_override;
         std::shared_ptr<lfs::core::PointCloud> point_cloud;
         std::shared_ptr<lfs::core::MeshData> mesh;
         std::shared_ptr<const lfs::core::CollisionVolume> collision;
@@ -654,6 +659,7 @@ namespace lfs::vis::op {
     private:
         void applyState(const SceneGraphStateSnapshot& desired,
                         const SceneGraphStateSnapshot& current);
+        void retainRemovedPlySources();
 
         SceneManager& scene_;
         std::string name_;
@@ -661,6 +667,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot after_;
         SceneTopologyProof expected_topology_;
         std::unordered_map<lfs::core::Uuid, PendingHydratedPayload> pending_hydration_nodes_;
+        std::vector<std::shared_ptr<const lfs::core::Uuid>> removed_ply_sources_;
     };
 
 } // namespace lfs::vis::op

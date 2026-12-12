@@ -32,9 +32,6 @@ PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
 
-DOCK_HEIGHT_RANGE = 260.0
-DOCK_HEIGHT_MATCH = 290.0
-
 
 class SlamHandoffMixin:
     """Mixin providing Stage 4 live SLAM monitoring and Stage 5 training handoff for CaptureController."""
@@ -45,6 +42,24 @@ class SlamHandoffMixin:
             return
         if self.loading or self.source is None or self._people_range is not None or self.handoff_phase == "exporting":
             return
+        if self._project_blocks_capture():
+            self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
+            self.touch()
+            return
+        start_time = None
+        if self.clip_is_excluded(0):
+            for index in range(1, len(self.clips)):
+                if self.clip_is_excluded(index):
+                    continue
+                span = self._clip_span(index)
+                kept = self.clip_kept_frames(span) if span is not None else None
+                if kept is not None:
+                    start_time = self.frame_times[kept[0]]
+                    break
+            if start_time is None:
+                self.error = lf.ui.tr("capture.err_slam_empty_range")
+                self.touch()
+                return
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
@@ -85,6 +100,11 @@ class SlamHandoffMixin:
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
             slam_target = vpaths[0]
+            if self._excluded_clips:
+                # The range and masks use Capture's original clip order.
+                start_kwargs["auto_order_clips"] = False
+            if start_time is not None:
+                start_kwargs["start_time"] = start_time
         self.session.start(slam_target, **start_kwargs)
         self.slam_phase = "starting"
         self.frame_proposal = None
@@ -471,9 +491,6 @@ class SlamHandoffMixin:
                 lf.ui.set_panel_enabled("lfs.capture_timeline", True)
                 lf.ui.set_bottom_dock_collapsed(False)
                 lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
-                target_h = DOCK_HEIGHT_MATCH if self.timeline_mode == "match" else DOCK_HEIGHT_RANGE
-                lf.ui.set_bottom_dock_height(target_h, 180)
-                self._applied_dock_height = target_h
             else:
                 lf.ui.set_bottom_dock_collapsed(True)
         except Exception as error:
