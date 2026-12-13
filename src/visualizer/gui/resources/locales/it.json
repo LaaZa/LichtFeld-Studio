@@ -3206,6 +3206,10 @@
     }
   },
   "ui": {
+    "bottom_dock_extend_left": "Estendi il dock inferiore a sinistra",
+    "bottom_dock_extend_right": "Estendi il dock inferiore a destra",
+    "bottom_dock_restore_left": "Estendi il dock sinistro verso il basso",
+    "bottom_dock_restore_right": "Estendi il dock destro verso il basso",
     "near": "Vicino",
     "far": "Lontano",
     "color": "Colore",
@@ -4502,6 +4506,10 @@
     "capture_requires_new_project": "Avvia un nuovo progetto prima di caricare una sorgente in Capture. Poi seleziona di nuovo la sorgente.",
     "err_slam_prepared_project_open": "Per avviare SLAM, usa File → Nuovo progetto. Se necessario, salva prima il progetto corrente. Un nuovo progetto azzera intervallo e maschere di Capture.",
     "err_slam_project_open": "Per avviare SLAM, usa File → Nuovo progetto. Se necessario, salva prima il progetto corrente.",
+    "slam_work_directory": "Cartella di lavoro SLAM",
+    "slam_work_directory_desc": "Contiene le immagini di lavoro e i file intermedi di ogni esecuzione SLAM.",
+    "err_slam_work_directory": "La cartella di lavoro SLAM deve esistere e avere un percorso assoluto: {}",
+    "err_slam_start_failed": "Impossibile avviare SLAM: {error}",
     "err_slam_empty_range": "Includi almeno un fotogramma nell’intervallo prima di avviare SLAM.",
     "err_activate_failed": "Acquisizione caricata, ma la preparazione non è riuscita: {error}",
     "err_frame_preview_unavailable": "Anteprima del fotogramma non disponibile. Prova con un altro fotogramma.",

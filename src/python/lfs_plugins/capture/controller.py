@@ -113,6 +113,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pass
 
     def reset(self) -> None:
+        pending_handoff = getattr(self, "handoff_future", None)
+        if pending_handoff is not None:
+            pending_handoff.cancel()
         export_cancel = getattr(self, "dataset_export_cancel", None)
         if export_cancel is not None:
             export_cancel.set()
@@ -220,6 +223,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.snap: dict[str, Any] = {}
         self.slam_fps: float = 30.0
         self.slam_phase = "ready"
+        self.slam_stop_future = None
+        self.slam_work_directory_override = ""
         self.slam_revision = -1
         self.next_publish = 0.0
         self.match_images: list[Any] = [None, None]
@@ -267,7 +272,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.handoff_phase = "locked"
         self.dataset_dir = ""
         self.export_future = None
+        self.handoff_future = None
+        self._handoff_frame_selection = None
+        self._handoff_scene_generation = None
         self.dataset_export_cancel = None
+        self.dataset_export_progress = None
+        self._shown_export_progress = None
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
         self.dataset_export_undistort = False
@@ -469,7 +479,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return {"circle": is_fisheye, "rim": is_fisheye, "operator": False}
 
     def source_change_blocked(self) -> bool:
-        return (self.loading or self._people_range is not None or self.slam_phase in ("starting", "running", "finishing")
+        return (self.loading or self._people_range is not None or self.slam_in_progress()
                 or self.handoff_phase in ("exporting", "loading", "settling"))
 
     def _confirm_source_change(self, action) -> None:
@@ -1222,15 +1232,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return lf.ui.tr("capture.no_source")
         return f"{self.stage}/5 · {self.stage_title()}"
 
+    def capture_stage_locked(self, stage: int) -> bool:
+        return self.status.get(stage) == "locked" or (stage in (1, 2, 3) and self.slam_in_progress())
+
     def open_stage(self, n: int) -> None:
         if self.loading:
             return
         n = int(n)
         if n != 3 and self._people_range is not None:
             return
-        if self.status.get(n) == "locked":
-            return
-        if self.slam_phase in ("starting", "running", "finishing") and n in (1, 2, 3):
+        if self.capture_stage_locked(n):
             return
         prev = self.stage
         if n != prev:
@@ -2498,10 +2509,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         self._last_tick = now
 
+        if self._handoff_scene_stale():
+            self._discard_stale_handoff()
+            return
+
         changed = self._poll_jobs()
         changed |= self._poll_frame_decode()
 
         changed |= self._poll_sam()
+        changed |= self._poll_slam_stop()
         if self.session is not None and self.slam_phase in ("starting", "running", "finishing", "done"):
             if self.slam_phase != "done" or now - self.finished_at < 6.0:
                 if self._poll_slam():

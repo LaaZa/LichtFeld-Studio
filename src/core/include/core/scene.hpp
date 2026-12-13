@@ -680,6 +680,9 @@ namespace lfs::core {
 
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> getVisibleSelectionIndices() const;
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> getVisibleSelectionMask() const;
+        // UI-thread identity of the installed node graph.
+        [[nodiscard]] uint64_t replacementEpoch() const noexcept { return collision_scene_epoch_; }
+
         [[nodiscard]] uint64_t renderGeneration() const noexcept {
             return render_generation_.load(std::memory_order_acquire);
         }
@@ -698,6 +701,7 @@ namespace lfs::core {
         enum class MergeStorageMode {
             Clone,
             BorrowSingleIdentity,
+            CloneGroupPlayback,
         };
 
         [[nodiscard]] static std::unique_ptr<lfs::core::SplatData> mergeSplatsWithTransforms(
