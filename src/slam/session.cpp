@@ -2,11 +2,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
 #include "colmap_export.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "image_sequence.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
 #include "rig_depth_schedule.hpp"
@@ -1441,6 +1443,7 @@ namespace lfs::slam {
                         cs.source_video_index = s;
                         cs.source_video_path = clip_paths[s];
                         cs.timestamp = kf->timestamp;
+                        cs.sharpness = kf->sharpness;
                         cs.is_slam_keyframe = true;
                         cs.spanning_root_id = kf->spanning_root;
                         cs.map_version = state.map_version;
@@ -1506,14 +1509,23 @@ namespace lfs::slam {
 
                 state.trajectory.clear();
                 state.trajectory.reserve(map.trajectory.size());
-                for (const auto& rec : map.trajectory) {
-                    const auto pose = map.resolvePose(rec);
+                const auto resolved_poses = map.resolveTrajectoryPoses();
+                bool pending_segment_break = false;
+                for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
+                    const auto& rec = map.trajectory[ti];
+                    if (rec.pruned) {
+                        pending_segment_break = pending_segment_break || rec.starts_segment;
+                        continue;
+                    }
+                    const auto& pose = resolved_poses[ti];
                     const Eigen::Matrix3d R_wc = pose.R.transpose();
                     const Eigen::Vector3d c = pose.center();
                     CameraSample tc;
                     tc.id = uint32_t(rec.frame_id);
                     tc.timestamp = rec.timestamp;
-                    tc.starts_segment = rec.starts_segment;
+                    tc.sharpness = rec.sharpness;
+                    tc.starts_segment = pending_segment_break || rec.starts_segment;
+                    pending_segment_break = false;
                     for (int col = 0; col < 3; ++col)
                         for (int row = 0; row < 3; ++row)
                             tc.rotation[col][row] = R_wc(row, col);
@@ -1521,6 +1533,34 @@ namespace lfs::slam {
                     state.trajectory.push_back(std::move(tc));
                 }
                 state.tracked_frames = state.trajectory.size();
+                if (force_publish) {
+                    std::vector<double> reproj_errs;
+                    reproj_errs.reserve(map.landmarks.size() * 2);
+                    for (const auto& [lid, lm] : map.landmarks) {
+                        (void)lid;
+                        if (!lm || lm->erased || !lm->position.allFinite())
+                            continue;
+                        for (const auto& [okf_id, oidx] : lm->observations) {
+                            const auto okf = map.getKeyframe(okf_id);
+                            if (!okf || okf->erased || oidx >= okf->observations.size())
+                                continue;
+                            const auto& obs = okf->observations[oidx];
+                            Eigen::Vector2d uv;
+                            if (cam_model.projectRig(obs.sensor, okf->pose_cw * lm->position, uv, false)) {
+                                const double e = (uv - obs.pixel).norm();
+                                if (std::isfinite(e) && e < 50.0)
+                                    reproj_errs.push_back(e);
+                            }
+                        }
+                    }
+                    if (!reproj_errs.empty()) {
+                        const size_t mid = reproj_errs.size() / 2;
+                        std::nth_element(reproj_errs.begin(), reproj_errs.begin() + mid, reproj_errs.end());
+                        state.rmse = reproj_errs[mid];
+                        state.reprojection_median_px = state.rmse;
+                        state.image_rmse = state.rmse;
+                    }
+                }
                 if (force_publish || !state.gravity_alignment.available) {
                     const auto visual_grav = estimateVisualGravityFromPoses(state.trajectorySamples());
                     if (visual_grav.available)
@@ -1576,6 +1616,8 @@ namespace lfs::slam {
                 std::vector<DescriptorMatrix> batch_descs;
                 sift.extractBatch(batch_imgs, batch_kps, batch_descs, true);
 
+                double sharp_sum = 0.0;
+                int sharp_count = 0;
                 for (unsigned s = 0; s < n_cams; ++s) {
                     if (!cam_model.usesSensor(s) || !batch_imgs[s])
                         continue;
@@ -1587,12 +1629,40 @@ namespace lfs::slam {
                         vf.preview_rgb.is_valid() ? vf.preview_rgb.cpu().contiguous()
                                                   : vf.rgb.cpu().contiguous();
                     const bool has_rgb = cpu_rgb.is_valid() && cpu_rgb.ndim() == 3 &&
-                                         cpu_rgb.dtype() == core::DataType::UInt8;
+                                         cpu_rgb.shape()[2] == 3 &&
+                                         cpu_rgb.dtype() == core::DataType::UInt8 &&
+                                         cpu_rgb.shape()[0] > 0 && cpu_rgb.shape()[1] > 0;
                     const int rw = has_rgb ? int(cpu_rgb.shape()[1]) : 0;
                     const int rh = has_rgb ? int(cpu_rgb.shape()[0]) : 0;
                     const uint8_t* rptr = has_rgb ? cpu_rgb.ptr<uint8_t>() : nullptr;
+                    {
+                        const core::Tensor& sharp_src =
+                            (vf.rgb.is_valid() && vf.rgb.ndim() == 3 && vf.rgb.shape()[2] == 3 &&
+                             vf.rgb.dtype() == core::DataType::UInt8 &&
+                             vf.rgb.shape()[1] >= 3 && vf.rgb.shape()[0] >= 3)
+                                ? vf.rgb
+                                : cpu_rgb;
+                        if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
+                            sharp_src.dtype() == core::DataType::UInt8 &&
+                            sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
+                            const core::Tensor sharp_cpu =
+                                (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
+                                    ? sharp_src
+                                    : sharp_src.cpu().contiguous();
+                            const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
+                            if (sptr) {
+                                const float score = computeOpticalSharpness(
+                                    sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
+                                if (std::isfinite(score) && score >= 0.0f) {
+                                    sharp_sum += double(score);
+                                    ++sharp_count;
+                                }
+                            }
+                        }
+                    }
                     const bool has_mask = vf.mask.is_valid() && vf.mask.ndim() == 2 &&
-                                          vf.mask.dtype() == core::DataType::UInt8;
+                                          vf.mask.dtype() == core::DataType::UInt8 &&
+                                          vf.mask.shape()[0] > 0 && vf.mask.shape()[1] > 0;
                     const int mw = has_mask ? int(vf.mask.shape()[1]) : 0;
                     const int mh = has_mask ? int(vf.mask.shape()[0]) : 0;
                     const uint8_t* mptr = has_mask ? vf.mask.ptr<uint8_t>() : nullptr;
@@ -1603,9 +1673,13 @@ namespace lfs::slam {
 
                     for (size_t i = 0; i < kps.size(); ++i) {
                         if (mptr && cal.width > 0 && cal.height > 0) {
-                            const int mx = std::clamp(int(kps[i].pt.x * mw / cal.width), 0, mw - 1);
-                            const int my = std::clamp(int(kps[i].pt.y * mh / cal.height), 0, mh - 1);
-                            if (mptr[size_t(my) * size_t(mw) + size_t(mx)] == 0)
+                            const int mx = std::clamp(
+                                int(std::lround((kps[i].pt.x + 0.5) * double(mw) / double(cal.width) - 0.5)),
+                                0, mw - 1);
+                            const int my = std::clamp(
+                                int(std::lround((kps[i].pt.y + 0.5) * double(mh) / double(cal.height) - 0.5)),
+                                0, mh - 1);
+                            if (!maskSquareClear(mptr, mw, mh, mx, my, 7))
                                 continue;
                         }
                         const auto b = cam_model.unprojectSensor(s, {kps[i].pt.x, kps[i].pt.y});
@@ -1637,6 +1711,8 @@ namespace lfs::slam {
                     }
                     fd.grids[s].build(fd.observations, s, cal.width, cal.height);
                 }
+                if (sharp_count > 0)
+                    fd.sharpness = float(sharp_sum / double(sharp_count));
 
                 // Cross-sensor stereo matching across active sensor pairs with non-zero metric baseline.
                 std::vector<DescriptorBatchItem> stereo_items;
@@ -1755,6 +1831,7 @@ namespace lfs::slam {
                 state.lens_inliers = tm.sensor_inliers;
                 state.rmse = tm.rmse_px;
                 state.reprojection_median_px = tm.rmse_px;
+                state.image_rmse = tm.rmse_px;
                 state.phase = tm.pose_valid ? SlamPhase::Tracking : SlamPhase::Initializing;
                 state.state = tm.pose_valid ? "Tracking" : "Initializing";
                 state.message = std::format("{}-camera rig: {} inliers across {} lenses", n_cams, tm.inliers, n_cams);
@@ -1781,7 +1858,7 @@ namespace lfs::slam {
                                 ? "Rig tracking stopped"
                                 : std::format("{}-camera rigid rig finished ({} keyframes)", n_cams, state.keyframes);
         }
-        void run(const Options& requested, const std::stop_token stop) {
+        void run(const Options& requested, const std::optional<MultiCameraRigOptions>& multi_rig, const std::stop_token stop) {
             Options options = requested;
             set_thread_name("lfs-tracking");
             const auto started = Clock::now();
@@ -1844,6 +1921,17 @@ namespace lfs::slam {
                     clip_paths.size() > 1
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop);
+                if (multi_rig) {
+                    if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||
+                        !metadata.report.contains("video_tracks") ||
+                        metadata.report.at("video_tracks").size() != 1)
+                        throw std::invalid_argument(LOC("capture.err_rig_source"));
+                    LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
+                             multi_rig->sensors.size(), multi_rig->source);
+                    runMultiCameraRig(options, clip_paths, *multi_rig, state, stop, started);
+                    finish_run();
+                    return;
+                }
                 if (metadata.report.value("input_kind", std::string{}) == "lidar_rig_mcap") {
                     runLidarInertialSession(
                         options, metadata, state, stop, started,
@@ -1857,19 +1945,6 @@ namespace lfs::slam {
                     runRig(options, metadata, state, stop, started);
                     finish_run();
                     return;
-                }
-                if (clip_paths.size() >= 2 && !options.calibration.empty() &&
-                    isMultiCameraRigCalibrationJson(options.calibration)) {
-                    const auto multi_rig = loadMultiCameraRigCalibration(options.calibration);
-                    if (multi_rig.sensors.size() == clip_paths.size()) {
-                        LOG_INFO("Running synchronized {}-camera rigid rig SLAM ({})",
-                                 multi_rig.sensors.size(), multi_rig.source);
-                        runMultiCameraRig(options, clip_paths, multi_rig, state, stop, started);
-                        finish_run();
-                        return;
-                    }
-                    LOG_WARN("Multi-camera rig calibration has {} sensors but {} videos were supplied; falling back to multi-video SLAM",
-                             multi_rig.sensors.size(), clip_paths.size());
                 }
                 options.resolveDepthDefaults();
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
@@ -2609,6 +2684,14 @@ namespace lfs::slam {
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
             throw std::invalid_argument("parallel_submap_workers must be between 0 (auto) and 4");
+        bool positional_rig = false;
+        auto multi_rig = resolveMultiCameraRigCalibration(
+            options.calibration, options.videos.empty() ? std::vector{options.video} : options.videos, &positional_rig);
+        if (multi_rig && (options.range.in_time > 0.0 || options.range.out_time >= 0.0 || !options.range.excluded_spans.empty()))
+            throw std::invalid_argument(LOC("capture.err_rig_range"));
+        if (positional_rig)
+            LOG_WARN("Rig camera names do not identify the videos. Pairing cameras and videos in input order ({})",
+                     multi_rig->source);
         applyTrackingSessionOptions(options);
         if (snapshot()->running)
             throw std::runtime_error("Stop the current tracking session first");
@@ -2648,7 +2731,7 @@ namespace lfs::slam {
         opening.phase = SlamPhase::Opening;
         opening.state = "Opening";
         impl_->publish(opening);
-        impl_->worker = std::jthread([this, options](std::stop_token token) { impl_->run(options, token); });
+        impl_->worker = std::jthread([this, options, multi_rig = std::move(multi_rig)](std::stop_token token) { impl_->run(options, multi_rig, token); });
     }
     void Session::pause(bool paused) {
         std::function<void()> on_update;

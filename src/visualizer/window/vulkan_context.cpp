@@ -95,6 +95,12 @@ namespace lfs::vis {
             return std::max({0, grow_x, grow_y});
         }
 
+        [[nodiscard]] bool hasResizeHeadroom(const int width, const int height, const VkExtent2D extent) {
+            return positiveResizeDelta(width, height, extent) == 0 &&
+                   (extent.width > static_cast<std::uint32_t>(width) ||
+                    extent.height > static_cast<std::uint32_t>(height));
+        }
+
         [[nodiscard]] std::uint32_t addResizeHeadroom(const std::uint32_t requested,
                                                       const std::uint32_t max_extent) {
             // Pad both axes during interactive resize so direction changes do not
@@ -987,10 +993,53 @@ namespace lfs::vis {
         return true;
     }
 
+    void VulkanContext::prepareManualFramebufferResize() {
+        if (!kUseResizeHeadroom || transparent_surface_ || !framebufferFitsSwapchainExtent()) {
+            return;
+        }
+        if (swapchain_present_scaling_enabled_) {
+            // A new drag supersedes a deferred return to the exact extent.
+            // Keep any immediate rebuild already required by acquire/present.
+            if (!framebuffer_resize_allow_headroom_) {
+                framebuffer_resize_deferred_ = false;
+                framebuffer_resize_requires_recreate_ = false;
+            }
+            framebuffer_resize_allow_headroom_ = true;
+            framebuffer_resize_exact_after_interactive_ = false;
+            return;
+        }
+
+        const auto support = querySwapchainSupport(physical_device_);
+        if (!chooseResizeSwapchainExtent(support.capabilities, choosePresentMode(support.present_modes),
+                                         framebuffer_width_, framebuffer_height_, true)
+                 .present_scaling) {
+            return;
+        }
+
+        // Geometry stays put until a frame with prepared padding has been presented.
+        // On a slow or unavailable presentation path, fall back to ordinary resizing.
+        manual_resize_prepare_until_ = std::chrono::steady_clock::now() + kSwapchainResizeGrowMaxLatency;
+        framebuffer_resize_allow_headroom_ = true;
+        framebuffer_resize_exact_after_interactive_ = false;
+        framebuffer_resize_deferred_ = false;
+        framebuffer_resize_requires_recreate_ = false;
+        framebuffer_resized_ = true;
+    }
+
+    bool VulkanContext::manualFramebufferResizePreparationPending() const {
+        return rendererTerminalState() == RendererTerminalState::Running &&
+               std::chrono::steady_clock::now() < manual_resize_prepare_until_;
+    }
+
     void VulkanContext::notifyFramebufferResized(const int width,
                                                  const int height,
                                                  const ResizeIntent intent) {
         const bool exact_resize = intent == ResizeIntent::Exact;
+        const bool manual_resize = intent == ResizeIntent::ManualInteractive;
+        if (exact_resize) {
+            manual_resize_prepare_until_ = {};
+            framebuffer_resize_allow_headroom_ = false;
+        }
         const bool exact_extent_mismatch =
             exact_resize &&
             swapchain_ != VK_NULL_HANDLE &&
@@ -1015,12 +1064,18 @@ namespace lfs::vis {
         }
 
         framebuffer_resize_exact_after_interactive_ =
-            !exact_resize &&
+            !exact_resize && !manual_resize &&
             (kRecreateExactAfterInteractiveResize ||
              (framebuffer_resize_allow_headroom_ && kRecreateExactAfterResizeHeadroom));
         const bool requires_recreate =
             framebufferResizeRequiresSwapchainRecreate() || exact_extent_mismatch;
-        if (requires_recreate) {
+        if (manual_resize && swapchain_present_scaling_enabled_ && !framebufferFitsSwapchainExtent()) {
+            // If the drag outgrows the reserved image, resume painting at the
+            // new extent without waiting for a quiet interval.
+            framebuffer_resize_deferred_ = false;
+            framebuffer_resize_requires_recreate_ = false;
+            framebuffer_resized_ = true;
+        } else if (requires_recreate) {
             deferSwapchainResizeRecreate(requires_recreate, framebuffer_resize_allow_headroom_);
         } else {
             framebuffer_resize_deferred_ = false;
@@ -1186,6 +1241,8 @@ namespace lfs::vis {
                 return false;
             }
         }
+
+        retireCaptureStaging(current_frame);
 
         uint32_t image_index = 0;
         bool acquire_suboptimal = false;
@@ -1388,7 +1445,9 @@ namespace lfs::vis {
         VkRenderingInfo rendering_info{};
         rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         rendering_info.renderArea.offset = {0, 0};
-        rendering_info.renderArea.extent = render_extent;
+        // The presented padding may become visible before the next layout frame.
+        // Both attachments cover the swapchain extent; GUI drawing still uses render_extent.
+        rendering_info.renderArea.extent = swapchain_present_scaling_enabled_ ? swapchain_extent_ : render_extent;
         rendering_info.layerCount = 1;
         rendering_info.colorAttachmentCount = 1;
         rendering_info.pColorAttachments = &color_attachment;
@@ -1755,7 +1814,16 @@ namespace lfs::vis {
                                 result);
         }
 
+        manual_resize_prepare_until_ = {};
         return true;
+    }
+
+    void VulkanContext::retireCaptureStaging(const std::size_t frame_slot) {
+        auto& pending = capture_waiting_for_fence_[frame_slot];
+        if (pending.buffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, pending.buffer, pending.allocation);
+            pending = {};
+        }
     }
 
     void VulkanContext::destroySceneCaptureStaging() {
@@ -1985,15 +2053,21 @@ namespace lfs::vis {
                                    &copy_region);
         }
 
+        const auto capture_slot = active_frame_index_;
+        const auto previous_submit = lastSuccessfulFrameSubmitSerial();
         if (!endFrame()) {
             const std::string error = last_error_.empty() ? "Vulkan frame submission failed during window capture"
                                                           : last_error_;
-            (void)deviceWaitIdle();
-            destroy_staging();
+            if (previous_submit == lastSuccessfulFrameSubmitSerial()) {
+                destroy_staging();
+            } else {
+                // Presentation can fail after the copy has been submitted.
+                capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
+            }
             return std::unexpected(error);
         }
         if (!waitForSubmittedFrames()) {
-            destroy_staging();
+            capture_waiting_for_fence_[capture_slot] = {staging_buffer, staging_allocation};
             return std::unexpected(last_error_.empty() ? "Timed out waiting for window capture readback"
                                                        : last_error_);
         }
@@ -3256,6 +3330,18 @@ namespace lfs::vis {
             return std::nullopt;
         }
         return scaling_capabilities;
+    }
+
+    VulkanContext::SwapchainExtentChoice VulkanContext::chooseResizeSwapchainExtent(
+        const VkSurfaceCapabilitiesKHR& capabilities, const VkPresentModeKHR present_mode,
+        const int width, const int height, const bool allow_headroom) const {
+        const auto scaling = allow_headroom ? queryPresentScalingCapabilities(present_mode) : std::nullopt;
+        const auto extent = chooseSwapchainExtent(capabilities, width, height, allow_headroom,
+                                                  scaling ? &*scaling : nullptr);
+        if (scaling && !hasResizeHeadroom(width, height, extent)) {
+            return {chooseSwapchainExtent(capabilities, width, height, false, nullptr), false};
+        }
+        return {extent, scaling.has_value()};
     }
 
     VkExtent2D VulkanContext::chooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
@@ -4686,16 +4772,8 @@ namespace lfs::vis {
         // away from the surface, which is the headroom path. Requesting it for an
         // exact-extent swapchain gains nothing and makes NVIDIA run a scaled-image setup
         // that fails ("Failed to initialize scaled swapchain images") on every recreate.
-        std::optional<VkSurfacePresentScalingCapabilitiesEXT> present_scaling_capabilities;
-        if (add_resize_headroom) {
-            present_scaling_capabilities = queryPresentScalingCapabilities(present_mode);
-        }
-        const bool use_present_scaling = present_scaling_capabilities.has_value();
-        const VkExtent2D extent = chooseSwapchainExtent(support.capabilities,
-                                                        framebuffer_width,
-                                                        framebuffer_height,
-                                                        add_resize_headroom,
-                                                        use_present_scaling ? &*present_scaling_capabilities : nullptr);
+        const auto [extent, use_present_scaling] = chooseResizeSwapchainExtent(
+            support.capabilities, present_mode, framebuffer_width, framebuffer_height, add_resize_headroom);
         if (extent.width == 0 || extent.height == 0) {
             // Surface reports zero extent (window minimized); skip creation and retry next frame.
             last_error_.clear();
@@ -5335,6 +5413,9 @@ namespace lfs::vis {
         }
 
         destroySceneCaptureStaging();
+        for (std::size_t slot = 0; slot < capture_waiting_for_fence_.size(); ++slot) {
+            retireCaptureStaging(slot);
+        }
 
         for (DepthStencilResource& resource : depth_stencil_resources_) {
             const auto resource_index = static_cast<std::size_t>(&resource - depth_stencil_resources_.data());

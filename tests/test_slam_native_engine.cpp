@@ -24,9 +24,11 @@
 #include "submap_merge.hpp"
 #include "vi_mcap.hpp"
 
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
 #include <core/slam_capture_path.hpp>
+#include <core/uuid.hpp>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <slam/capture_mask.hpp>
@@ -3689,6 +3691,47 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
 
     const auto rig_opts = loadMultiCameraRigCalibration(rig_json);
     ASSERT_EQ(rig_opts.sensors.size(), 4u);
+    const std::vector<std::filesystem::path> videos{"left.mp4", "front.mp4", "back.mp4", "right.mp4"};
+    bool positional = true;
+    const auto ordered_rig = resolveMultiCameraRigCalibration(rig_json, videos, &positional);
+    ASSERT_TRUE(ordered_rig);
+    EXPECT_FALSE(positional);
+    EXPECT_EQ(ordered_rig->sensors[0].name, "left");
+    EXPECT_EQ(ordered_rig->sensors[1].name, "front");
+    EXPECT_EQ(ordered_rig->sensors[3].name, "right");
+    EXPECT_NEAR(ordered_rig->sensors[1].t_sr.z(), -0.2, 1e-6);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4"}), std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"front.mp4", "front.mov", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(rig_json, {"left.mp4", "other.mp4", "back.mp4", "right.mp4"}),
+                 std::invalid_argument);
+
+    const auto positional_rig =
+        resolveMultiCameraRigCalibration(rig_json, {"a.mp4", "b.mp4", "c.mp4", "d.mp4"}, &positional);
+    ASSERT_TRUE(positional_rig);
+    EXPECT_TRUE(positional);
+    EXPECT_EQ(positional_rig->sensors.front().name, "front");
+
+    Options trimmed_options;
+    for (const auto& video : videos) {
+        const auto path = tmp / video;
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        ASSERT_TRUE(out);
+        trimmed_options.videos.push_back(path);
+    }
+    trimmed_options.calibration = rig_json;
+    trimmed_options.range.out_time = 1.0;
+    Session session;
+    const auto revision = session.snapshot()->revision;
+    try {
+        session.start(trimmed_options);
+        ADD_FAILURE() << "SLAM accepted a trimmed synchronized rig";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), LOC("capture.err_rig_range"));
+    }
+    EXPECT_FALSE(session.snapshot()->running);
+    EXPECT_EQ(session.snapshot()->revision, revision);
+
     const CameraModel cam = CameraModel::fromMultiCameraRig(rig_opts);
     EXPECT_EQ(cam.sensorCount(), 4u);
     EXPECT_NEAR(cam.sensorOriginInRig(0).z(), 0.2, 1e-6);
@@ -3712,6 +3755,31 @@ TEST(MultiCameraRig, LoadMultiCameraRigCalibrationJsonAndTrackFourLensFrames) {
         fd.grids[s].build(fd.observations, s, 1280, 720);
     for (unsigned s = 0; s < 4; ++s)
         EXPECT_EQ(fd.grids[s].indices.size(), 1u);
+}
+
+TEST(MultiCameraRig, SeparateVideoResolverLeavesOtherCalibrationFormatsToTheirLoaders) {
+    const auto temp = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs-rig-calibration-" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(temp);
+    const auto path = temp / "rig.json";
+    const auto check = [&](const char* json) {
+        {
+            std::ofstream out(lfs::core::native_fs::native_path(path));
+            out << json;
+        }
+        EXPECT_FALSE(isMultiCameraRigCalibrationJson(path));
+        EXPECT_FALSE(resolveMultiCameraRigCalibration(path, {"recording.insv"}));
+    };
+    check(R"({"schema":"lichtfeld-rig-v1","cameras":[{"width":1280,"height":720,"fx":760},{"width":1280,"height":720,"fx":760}],"provenance":{}})");
+    check(R"({"projection_model":"PINHOLE","width":1280,"height":720,"fx":760,"sensors":[{"type":"imu"}]})");
+    check(R"({"rig_type":42,"cameras":[{"width":1280,"height":720,"fx":760}]})");
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(path));
+        out << R"({"rig_type":"multi_camera","cameras":[{}]})";
+    }
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(path, {"a.mp4", "b.mp4"}), std::invalid_argument);
+    std::error_code error;
+    lfs::core::native_fs::remove_all(temp, error);
 }
 
 TEST(MultiCameraRig, ClassifyMixedMultiCameraDropAndCaptureMaskN) {
@@ -4277,4 +4345,1037 @@ TEST(NativeSlamEngine, StereoRigMultiLensTrackingIrregularDtAndUpdateCamera) {
     // Exercise updateCameraModel while async loop closer + mapper threads are active (must not deadlock).
     engine.updateCameraModel(cam);
     engine.stopWorkers();
+}
+
+TEST(MultiCameraRig, CalibrationJsonAcceptsModelAliasAlongsideProjectionModel) {
+    const auto tmp = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs-rig-model-alias-" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(tmp);
+    const auto rig_json = tmp / "rig.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(rig_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "model": "OPENCV_FISHEYE", "width": 1280, "height": 720,
+                 "fx": 500, "fy": 500, "cx": 640, "cy": 360, "k1": -0.02, "k2": 0.005,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0,0,0]},
+                {"name": "cam_b", "model": "OPENCV", "width": 1280, "height": 720,
+                 "fx": 700, "fy": 700, "cx": 640, "cy": 360, "k1": -0.1, "k2": 0.02, "p1": 0.001, "p2": -0.001,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0.5,0,0]}
+            ]
+        })";
+    }
+    bool positional = true;
+    const auto rig = resolveMultiCameraRigCalibration(rig_json, {"cam_b.mp4", "cam_a.mp4"}, &positional);
+    ASSERT_TRUE(rig);
+    EXPECT_FALSE(positional);
+    ASSERT_EQ(rig->sensors.size(), 2u);
+    EXPECT_EQ(rig->sensors[0].name, "cam_b");
+    EXPECT_EQ(rig->sensors[0].calibration.model, Calibration::Model::RadialTangential);
+    EXPECT_EQ(rig->sensors[1].name, "cam_a");
+    EXPECT_EQ(rig->sensors[1].calibration.model, Calibration::Model::Fisheye);
+    EXPECT_DOUBLE_EQ(rig->sensors[1].calibration.k[0], -0.02);
+
+    // Hardware metadata in "model" (without "projection_model") must still default to PINHOLE.
+    const auto hw_rig_json = tmp / "hw_rig.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(hw_rig_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "model": "ActionCam Mk2", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0,0,0]},
+                {"name": "cam_b", "model": "ActionCam Mk2", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360,
+                 "R_sr": [[1,0,0],[0,1,0],[0,0,1]], "t_sr": [0.4,0,0]}
+            ]
+        })";
+    }
+    const auto hw_rig = resolveMultiCameraRigCalibration(hw_rig_json, {"cam_a.mp4", "cam_b.mp4"});
+    ASSERT_TRUE(hw_rig);
+    ASSERT_EQ(hw_rig->sensors.size(), 2u);
+    EXPECT_EQ(hw_rig->sensors[0].calibration.model, Calibration::Model::Pinhole);
+    EXPECT_EQ(hw_rig->sensors[1].calibration.model, Calibration::Model::Pinhole);
+
+    // Non-string "projection_model" must throw instead of silently defaulting to PINHOLE.
+    const auto bad_type_json = tmp / "bad_type.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(bad_type_json));
+        out << R"({
+            "cameras": [
+                {"name": "cam_a", "projection_model": 42, "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360},
+                {"name": "cam_b", "projection_model": "PINHOLE", "width": 1280, "height": 720,
+                 "fx": 600, "fy": 600, "cx": 640, "cy": 360}
+            ]
+        })";
+    }
+    EXPECT_THROW((void)resolveMultiCameraRigCalibration(bad_type_json, {"cam_a.mp4", "cam_b.mp4"}), std::runtime_error);
+
+    // Single-camera loadCalibration also accepts "model" alias.
+    const auto single_json = tmp / "single_model.json";
+    {
+        std::ofstream out(lfs::core::native_fs::native_path(single_json));
+        out << R"({"model": "OPENCV", "width": 1280, "height": 720,
+                   "fx": 700, "fy": 700, "cx": 640, "cy": 360, "k1": -0.08, "k2": 0.015})";
+    }
+    EXPECT_TRUE(lfs::core::is_slam_calibration_json(single_json));
+    std::stop_source stop;
+    const auto single_cal = loadCalibration({}, single_json, 1280, 720, CameraVendor::Auto, stop.get_token());
+    EXPECT_EQ(single_cal.model, Calibration::Model::RadialTangential);
+    EXPECT_DOUBLE_EQ(single_cal.k[0], -0.08);
+    EXPECT_DOUBLE_EQ(single_cal.k[1], 0.015);
+
+    std::error_code ec;
+    lfs::core::native_fs::remove_all(tmp, ec);
+}
+
+namespace {
+    CameraModel makePoleRigCamera() {
+        MultiCameraRigOptions opts;
+        opts.source = "synthetic_pole_rig";
+        const std::array<Eigen::Vector3d, 3> origins = {
+            Eigen::Vector3d(0.0, 0.0, 0.0),
+            Eigen::Vector3d(0.0, -0.62, 0.0),
+            Eigen::Vector3d(0.0, -1.24, 0.0),
+        };
+        const std::array<double, 3> yaws_deg = {0.0, 12.0, -12.0};
+        for (unsigned s = 0; s < 3; ++s) {
+            MultiCameraRigSensor sensor;
+            sensor.name = "pole_cam" + std::to_string(s);
+            sensor.active = true;
+            sensor.calibration.model = Calibration::Model::Fisheye;
+            sensor.calibration.width = 960;
+            sensor.calibration.height = 540;
+            sensor.calibration.fx = 430.0;
+            sensor.calibration.fy = 430.0;
+            sensor.calibration.cx = 480.0;
+            sensor.calibration.cy = 270.0;
+            sensor.calibration.k = {-0.03, 0.01, -0.002, 0.0004};
+            const double yaw_rad = yaws_deg[s] * std::numbers::pi / 180.0;
+            sensor.R_sr = Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            sensor.t_sr = -(sensor.R_sr * origins[s]);
+            opts.sensors.push_back(std::move(sensor));
+        }
+        return CameraModel::fromMultiCameraRig(opts);
+    }
+
+    struct PoleRigScene {
+        CameraModel cam;
+        std::vector<Eigen::Vector3d> pts;
+        std::vector<QuantizedDesc> descs;
+    };
+
+    PoleRigScene makePoleRigScene() {
+        PoleRigScene sc;
+        sc.cam = makePoleRigCamera();
+        std::mt19937 rng(454501);
+        std::uniform_real_distribution<double> ux(-3.5, 5.5);
+        std::uniform_real_distribution<double> uy(-3.2, 2.0);
+        std::uniform_real_distribution<double> uz_near(2.5, 6.0);
+        std::uniform_real_distribution<double> uz_far(6.0, 9.5);
+        sc.pts.reserve(650);
+        for (int i = 0; i < 400; ++i)
+            sc.pts.emplace_back(ux(rng), uy(rng), uz_near(rng));
+        for (int i = 0; i < 250; ++i)
+            sc.pts.emplace_back(ux(rng), uy(rng), uz_far(rng));
+        sc.descs = makeDistinctDescriptors(sc.pts.size(), 454502);
+        return sc;
+    }
+
+    SE3 poleRigPoseAt(double t) {
+        const Eigen::Vector3d C(0.5 * t, 0.03 * std::sin(4.0 * t), 1.1 * t);
+        const double yaw = (3.0 * std::numbers::pi / 180.0) * std::sin(1.5 * t);
+        const double pitch = (1.5 * std::numbers::pi / 180.0) * std::sin(2.3 * t);
+        const Eigen::Matrix3d R_wc =
+            Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix() *
+            Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()).toRotationMatrix();
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return SE3(R_cw, -(R_cw * C));
+    }
+
+    FrameData buildPoleRigFrame(const PoleRigScene& sc, uint64_t fid, double t, const SE3& T_cw,
+                                double stereo_keep_frac, uint64_t rng_seed,
+                                std::vector<int>* obs_to_pt = nullptr) {
+        FrameData fd;
+        fd.frame_id = fid;
+        fd.timestamp = t;
+        const unsigned n_cams = sc.cam.sensorCount();
+        fd.ensureGridCount(n_cams);
+        std::vector<std::array<int32_t, 3>> pt_obs(sc.pts.size(), {-1, -1, -1});
+        if (obs_to_pt)
+            obs_to_pt->clear();
+
+        for (size_t i = 0; i < sc.pts.size(); ++i) {
+            const Eigen::Vector3d p_rig = T_cw * sc.pts[i];
+            for (unsigned s = 0; s < n_cams; ++s) {
+                Eigen::Vector2d uv;
+                if (!sc.cam.projectRig(s, p_rig, uv, true, 10.0))
+                    continue;
+                const auto b_sensor = sc.cam.unprojectSensor(s, uv);
+                const auto ray = sc.cam.unprojectRig(s, uv);
+                if (!b_sensor || !ray)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b_sensor;
+                obs.rig_origin = sc.cam.sensorOriginInRig(s);
+                obs.rig_dir = *ray;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                const int32_t idx = int32_t(fd.observations.size());
+                pt_obs[i][s] = idx;
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), sc.descs[i].begin(), sc.descs[i].end());
+                if (obs_to_pt)
+                    obs_to_pt->push_back(int(i));
+            }
+        }
+
+        // Link cross-sensor stereo partners using the same 2.5 px triangulation check as session.cpp.
+        std::mt19937 st_rng{static_cast<uint32_t>(rng_seed)};
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const SE3 id_pose;
+        const std::array<std::pair<unsigned, unsigned>, 3> pairs = {{{0, 1}, {1, 2}, {0, 2}}};
+        for (size_t i = 0; i < sc.pts.size(); ++i) {
+            if (stereo_keep_frac < 1.0 && u01(st_rng) > stereo_keep_frac)
+                continue;
+            for (const auto& [s1, s2] : pairs) {
+                const int32_t idx1 = pt_obs[i][s1];
+                const int32_t idx2 = pt_obs[i][s2];
+                if (idx1 < 0 || idx2 < 0)
+                    continue;
+                auto& o1 = fd.observations[size_t(idx1)];
+                auto& o2 = fd.observations[size_t(idx2)];
+                if (o1.stereo_partner >= 0 || o2.stereo_partner >= 0)
+                    continue;
+                const auto tri = triangulateRigObservations(
+                    id_pose, o1.rig_origin, o1.rig_dir, id_pose, o2.rig_origin, o2.rig_dir);
+                if (!tri.valid)
+                    continue;
+                Eigen::Vector2d uv1, uv2;
+                if (!sc.cam.projectRig(s1, tri.position, uv1, true) ||
+                    !sc.cam.projectRig(s2, tri.position, uv2, true))
+                    continue;
+                if ((uv1 - o1.pixel).squaredNorm() <= 6.25 && (uv2 - o2.pixel).squaredNorm() <= 6.25) {
+                    o1.stereo_partner = idx2;
+                    o2.stereo_partner = idx1;
+                }
+            }
+        }
+
+        fd.landmark_ids.assign(fd.observations.size(), 0);
+        for (unsigned s = 0; s < n_cams; ++s)
+            fd.grids[s].build(fd.observations, s, sc.cam.width(s), sc.cam.height(s));
+        return fd;
+    }
+} // namespace
+
+TEST(MultiCameraRig, PoleRigTwoViewInitRecoversMetricScaleFromCrossSensorStereo) {
+    const PoleRigScene sc = makePoleRigScene();
+    Initializer init(sc.cam);
+
+    InitResult res;
+    SE3 T_init_gt;
+    std::vector<int> obs_to_pt_ref;
+    for (int f = 0; f < 15; ++f) {
+        const double t = double(f) / 15.0;
+        const SE3 T_gt = poleRigPoseAt(t);
+        std::vector<int> o2p;
+        const FrameData fd = buildPoleRigFrame(sc, uint64_t(f + 1), t, T_gt, 1.0, 1000u + uint64_t(f), &o2p);
+        if (f == 0)
+            obs_to_pt_ref = o2p;
+        res = init.tryInitialize(fd);
+        if (res.initialized) {
+            T_init_gt = T_gt;
+            break;
+        }
+    }
+    ASSERT_TRUE(res.initialized);
+    ASSERT_TRUE(res.metric_scale);
+
+    const double est_travel = res.curr_pose_cw.center().norm();
+    const double gt_travel = T_init_gt.center().norm();
+    ASSERT_GT(gt_travel, 0.05);
+    EXPECT_NEAR(est_travel / gt_travel, 1.0, 0.02);
+
+    std::vector<double> rel_errs;
+    size_t with_partner = 0;
+    for (const auto& pt : res.points) {
+        if (pt.ref_partner_idx >= 0 || pt.curr_partner_idx >= 0)
+            ++with_partner;
+        ASSERT_LT(pt.ref_obs_idx, obs_to_pt_ref.size());
+        const Eigen::Vector3d& gt_X = sc.pts[size_t(obs_to_pt_ref[pt.ref_obs_idx])];
+        rel_errs.push_back((pt.world_pos - gt_X).norm() / std::max(0.1, gt_X.norm()));
+    }
+    std::nth_element(rel_errs.begin(), rel_errs.begin() + rel_errs.size() / 2, rel_errs.end());
+    EXPECT_LT(rel_errs[rel_errs.size() / 2], 0.02);
+    EXPECT_GE(with_partner * 3, res.points.size());
+}
+
+TEST(MultiCameraRig, PoleRigFirstSecondsTrackAtMetricScaleWithoutGiantCopy) {
+    const PoleRigScene sc = makePoleRigScene();
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 0.0;
+    std::stop_source stop;
+    SlamEngine engine(sc.cam, cfg, stop.get_token());
+
+    std::unordered_map<uint64_t, SE3> gt_by_fid;
+    std::unordered_map<uint64_t, std::vector<int>> o2p_by_fid;
+    for (int f = 0; f < 60; ++f) {
+        const double t = double(f) / 15.0;
+        const SE3 T_gt = poleRigPoseAt(t);
+        const uint64_t fid = uint64_t(f + 1);
+        gt_by_fid[fid] = T_gt;
+        std::vector<int> o2p;
+        FrameData fd = buildPoleRigFrame(sc, fid, t, T_gt, 1.0, 2000u + uint64_t(f), &o2p);
+        o2p_by_fid[fid] = std::move(o2p);
+        engine.processFrame(fd);
+    }
+
+    const auto& map = engine.map();
+    ASSERT_GE(map.keyframe_order.size(), 6u);
+    const auto kf1 = map.getKeyframe(1);
+    ASSERT_NE(kf1, nullptr);
+    const Eigen::Vector3d c1_est = kf1->pose_cw.center();
+    const Eigen::Vector3d c1_gt = gt_by_fid.at(kf1->frame_id).center();
+
+    size_t checked_kfs = 0;
+    for (const uint32_t kid : map.keyframe_order) {
+        const auto kf = map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        const double gt_dist = (gt_by_fid.at(kf->frame_id).center() - c1_gt).norm();
+        if (gt_dist > 0.10) {
+            const double est_dist = (kf->pose_cw.center() - c1_est).norm();
+            EXPECT_NEAR(est_dist / gt_dist, 1.0, 0.03) << "KF " << kid << " frame " << kf->frame_id;
+            ++checked_kfs;
+        }
+    }
+    EXPECT_GE(checked_kfs, 5u);
+
+    size_t lm_total = 0;
+    size_t lm_within_5pct = 0;
+    size_t lm_over_25pct = 0;
+    size_t kf12_lms = 0;
+    size_t kf12_cross_sensor = 0;
+    for (const auto& [lm_id, lm] : map.landmarks) {
+        if (!lm || lm->erased || lm->observations.empty())
+            continue;
+        const auto [okf_id, oidx] = lm->observations.front();
+        const auto okf = map.getKeyframe(okf_id);
+        if (!okf || oidx >= o2p_by_fid.at(okf->frame_id).size())
+            continue;
+        const Eigen::Vector3d& gt_X = sc.pts[size_t(o2p_by_fid.at(okf->frame_id)[oidx])];
+        const double rel_err = (lm->position - gt_X).norm() / std::max(0.1, gt_X.norm());
+        ++lm_total;
+        if (rel_err <= 0.05)
+            ++lm_within_5pct;
+        if (rel_err > 0.25)
+            ++lm_over_25pct;
+
+        bool in_kf12 = false;
+        uint8_t sensor_mask = 0;
+        for (const auto& [kid, oi] : lm->observations) {
+            if (kid == 1 || kid == 2) {
+                in_kf12 = true;
+                if (const auto k = map.getKeyframe(kid); k && oi < k->observations.size())
+                    sensor_mask |= uint8_t(1u << k->observations[oi].sensor);
+            }
+        }
+        if (in_kf12) {
+            ++kf12_lms;
+            if ((sensor_mask & (sensor_mask - 1)) != 0)
+                ++kf12_cross_sensor;
+        }
+    }
+    ASSERT_GT(lm_total, 100u);
+    EXPECT_GE(double(lm_within_5pct) / double(lm_total), 0.98);
+    EXPECT_EQ(lm_over_25pct, 0u);
+    ASSERT_GT(kf12_lms, 50u);
+    EXPECT_GE(double(kf12_cross_sensor) / double(kf12_lms), 0.30);
+    engine.stopWorkers();
+}
+
+TEST(MultiCameraRig, PoleRigSparseStereoInitIsRescaledBeforeWindowSlides) {
+    const PoleRigScene sc = makePoleRigScene();
+    EngineConfig cfg;
+    cfg.deterministic_ordered_mapping = true;
+    cfg.enable_loop_closure = false;
+    cfg.final_global_ba_budget_seconds = 0.0;
+    std::stop_source stop;
+    SlamEngine engine(sc.cam, cfg, stop.get_token());
+
+    std::unordered_map<uint64_t, SE3> gt_by_fid;
+    std::unordered_map<uint64_t, std::vector<int>> o2p_by_fid;
+    bool confirmed_fallback_init = false;
+    for (int f = 0; f < 60; ++f) {
+        const double t = double(f) / 15.0;
+        const SE3 T_gt = poleRigPoseAt(t);
+        const uint64_t fid = uint64_t(f + 1);
+        gt_by_fid[fid] = T_gt;
+        // Sparse 2% stereo (<30 pairs) for first 0.6s forces fallback 45x init; full stereo afterward triggers early rescale.
+        const double keep_frac = (t < 0.6) ? 0.02 : 1.0;
+        std::vector<int> o2p;
+        FrameData fd = buildPoleRigFrame(sc, fid, t, T_gt, keep_frac, 3000u + uint64_t(f), &o2p);
+        o2p_by_fid[fid] = std::move(o2p);
+        const auto m = engine.processFrame(fd);
+        if (!confirmed_fallback_init && m.inserted_keyframe && engine.map().numKeyframes() == 2) {
+            const auto kf2 = engine.map().getKeyframe(2);
+            ASSERT_NE(kf2, nullptr);
+            const double init_ratio = kf2->pose_cw.center().norm() / std::max(1e-4, T_gt.center().norm());
+            EXPECT_GT(init_ratio, 5.0);
+            confirmed_fallback_init = true;
+        }
+    }
+    ASSERT_TRUE(confirmed_fallback_init);
+
+    const auto& map = engine.map();
+    ASSERT_GE(map.keyframe_order.size(), 6u);
+    const auto kf1 = map.getKeyframe(1);
+    ASSERT_NE(kf1, nullptr);
+    const Eigen::Vector3d c1_est = kf1->pose_cw.center();
+    const Eigen::Vector3d c1_gt = gt_by_fid.at(kf1->frame_id).center();
+
+    // Every keyframe including KF2 must be rescaled cleanly to metric scale.
+    for (const uint32_t kid : map.keyframe_order) {
+        const auto kf = map.getKeyframe(kid);
+        ASSERT_NE(kf, nullptr);
+        const double gt_dist = (gt_by_fid.at(kf->frame_id).center() - c1_gt).norm();
+        if (gt_dist > 0.10) {
+            const double est_dist = (kf->pose_cw.center() - c1_est).norm();
+            EXPECT_NEAR(est_dist / gt_dist, 1.0, 0.04) << "KF " << kid << " frame " << kf->frame_id;
+        }
+    }
+
+    size_t lm_total = 0;
+    size_t lm_over_25pct = 0;
+    for (const auto& [lm_id, lm] : map.landmarks) {
+        if (!lm || lm->erased || lm->observations.empty())
+            continue;
+        const auto [okf_id, oidx] = lm->observations.front();
+        const auto okf = map.getKeyframe(okf_id);
+        if (!okf || oidx >= o2p_by_fid.at(okf->frame_id).size())
+            continue;
+        const Eigen::Vector3d& gt_X = sc.pts[size_t(o2p_by_fid.at(okf->frame_id)[oidx])];
+        const double rel_err = (lm->position - gt_X).norm() / std::max(0.1, gt_X.norm());
+        ++lm_total;
+        if (rel_err > 0.25)
+            ++lm_over_25pct;
+    }
+    ASSERT_GT(lm_total, 100u);
+    EXPECT_EQ(lm_over_25pct, 0u);
+    engine.stopWorkers();
+}
+
+class DualFisheyeLegacyGaugeTest : public ::testing::TestWithParam<double> {};
+
+TEST_P(DualFisheyeLegacyGaugeTest, DualFisheyeInitKeepsLegacyGauge) {
+    const double baseline = GetParam();
+    lfs::slam::rig::RigFrontendOptions rig_opts;
+    rig_opts.processing_width_per_camera = 960;
+    rig_opts.processing_height_per_camera = 960;
+    for (unsigned s = 0; s < 2; ++s) {
+        auto& c = rig_opts.cameras[s];
+        c.calibration.width = 960;
+        c.calibration.height = 960;
+        c.calibration.camera_matrix = Eigen::Matrix3d::Identity();
+        c.calibration.camera_matrix(0, 0) = 680.0;
+        c.calibration.camera_matrix(1, 1) = 680.0;
+        c.calibration.camera_matrix(0, 2) = 480.0;
+        c.calibration.camera_matrix(1, 2) = 480.0;
+        c.calibration.insta360_distortion = {0.0, 0.0, 0.0, 0.0, 0.0, 1.5};
+        c.image = lfs::slam::rig::ImageAffine{1.0, 1.0, 0.0, 0.0, 960, 960};
+        c.inverse_branch = lfs::slam::rig::InverseBranch::PlusRoot;
+    }
+    rig_opts.cameras[0].R_sr = Eigen::Matrix3d::Identity();
+    rig_opts.cameras[0].t_sr = Eigen::Vector3d::Zero();
+    rig_opts.cameras[1].R_sr = Eigen::DiagonalMatrix<double, 3>(-1.0, 1.0, -1.0).toDenseMatrix();
+    rig_opts.cameras[1].t_sr = Eigen::Vector3d(0.0, 0.0, -baseline);
+    const CameraModel cam = CameraModel::fromRig(rig_opts);
+
+    // Build 360-degree surrounding scene (at ~1.5-4m for 0.04/0.12m, or 30-60 units for b=1.0),
+    // including equatorial rim points seen by both back-to-back lenses.
+    const double r_min = (baseline >= 0.5) ? 30.0 : 1.5;
+    const double r_max = (baseline >= 0.5) ? 60.0 : 4.0;
+    std::mt19937 rng(991100u + uint32_t(baseline * 1000.0));
+    std::uniform_real_distribution<double> u_az(0.0, 2.0 * std::numbers::pi);
+    std::uniform_real_distribution<double> u_el(-0.6, 0.6);
+    std::uniform_real_distribution<double> u_r(r_min, r_max);
+    std::vector<Eigen::Vector3d> pts;
+    pts.reserve(450);
+    for (int i = 0; i < 300; ++i) {
+        const double az = u_az(rng);
+        const double el = u_el(rng);
+        const double r = u_r(rng);
+        pts.emplace_back(r * std::cos(el) * std::cos(az), r * std::sin(el), r * std::cos(el) * std::sin(az));
+    }
+    // Add 150 rim-overlap points near z ≈ 0 (angle ~90 deg from both +/-Z lens axes).
+    std::uniform_real_distribution<double> u_rim_z(-0.08 * r_min, 0.08 * r_min);
+    for (int i = 0; i < 150; ++i) {
+        const double ang = u_az(rng);
+        const double r = u_r(rng);
+        pts.emplace_back(r * std::cos(ang), r * std::sin(ang), u_rim_z(rng));
+    }
+    const auto descs = makeDistinctDescriptors(pts.size(), 991200u);
+
+    auto make_frame = [&](uint64_t fid, double t, const SE3& T_cw) {
+        FrameData fd;
+        fd.frame_id = fid;
+        fd.timestamp = t;
+        fd.ensureGridCount(2);
+        std::vector<std::array<int32_t, 2>> pt_obs(pts.size(), {-1, -1});
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const Eigen::Vector3d p_rig = T_cw * pts[i];
+            for (unsigned s = 0; s < 2; ++s) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(s, p_rig, uv, true, 8.0))
+                    continue;
+                const auto b_sensor = cam.unprojectSensor(s, uv);
+                const auto ray = cam.unprojectRig(s, uv);
+                if (!b_sensor || !ray)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b_sensor;
+                obs.rig_origin = cam.sensorOriginInRig(s);
+                obs.rig_dir = *ray;
+                obs.sigma_px = 1.0f;
+                obs.sensor = uint8_t(s);
+                pt_obs[i][s] = int32_t(fd.observations.size());
+                fd.observations.push_back(obs);
+                fd.descriptors.insert(fd.descriptors.end(), descs[i].begin(), descs[i].end());
+            }
+        }
+        for (size_t i = 0; i < pts.size(); ++i) {
+            if (pt_obs[i][0] >= 0 && pt_obs[i][1] >= 0) {
+                fd.observations[size_t(pt_obs[i][0])].stereo_partner = pt_obs[i][1];
+                fd.observations[size_t(pt_obs[i][1])].stereo_partner = pt_obs[i][0];
+            }
+        }
+        fd.landmark_ids.assign(fd.observations.size(), 0);
+        for (unsigned s = 0; s < 2; ++s)
+            fd.grids[s].build(fd.observations, s, cam.width(s), cam.height(s));
+        return fd;
+    };
+
+    Initializer init(cam);
+    InitResult res;
+    const double step_scale = (baseline >= 0.5) ? 1.5 : 0.12;
+    for (int f = 0; f < 15; ++f) {
+        const double t = double(f) / 15.0;
+        const Eigen::Matrix3d R_cw = Eigen::AngleAxisd(0.04 * t, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d C(step_scale * f, 0.05 * step_scale * std::sin(double(f)), 0.3 * step_scale * f);
+        const SE3 T_cw(R_cw, -(R_cw * C));
+        res = init.tryInitialize(make_frame(uint64_t(f + 1), t, T_cw));
+        if (res.initialized)
+            break;
+    }
+    ASSERT_TRUE(res.initialized);
+    EXPECT_FALSE(res.metric_scale);
+
+    std::vector<double> depths;
+    depths.reserve(res.points.size());
+    for (const auto& pt : res.points)
+        depths.push_back(pt.world_pos.norm());
+    const size_t mid = size_t(0.5 * double(depths.size() - 1));
+    std::nth_element(depths.begin(), depths.begin() + mid, depths.end());
+    EXPECT_NEAR(depths[mid], 45.0 * baseline, 45.0 * baseline * 1e-9);
+
+    if (baseline < 0.05) {
+        EngineConfig cfg;
+        cfg.deterministic_ordered_mapping = true;
+        cfg.enable_loop_closure = false;
+        cfg.final_global_ba_budget_seconds = 0.0;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+        for (int f = 0; f < 20; ++f) {
+            const double t = double(f) / 15.0;
+            const Eigen::Matrix3d R_cw = Eigen::AngleAxisd(0.04 * t, Eigen::Vector3d::UnitY()).toRotationMatrix();
+            const Eigen::Vector3d C(step_scale * f, 0.05 * step_scale * std::sin(double(f)), 0.3 * step_scale * f);
+            FrameData fd = make_frame(uint64_t(f + 1), t, SE3(R_cw, -(R_cw * C)));
+            engine.processFrame(fd);
+        }
+        EXPECT_EQ(engine.map().warp_epoch, 0u);
+        engine.stopWorkers();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Baselines, DualFisheyeLegacyGaugeTest, ::testing::Values(0.04, 0.12, 1.0));
+
+TEST(MultiCameraRig, BiasedStereoGuardRejectionRestoresNonMetricFivePointFallback) {
+    const PoleRigScene sc = makePoleRigScene();
+    // Inject a systematic along-baseline disparity bias (+4 px in v, which is along the vertical Y pole
+    // baseline so epipolar error stays < 1 px!) on ref_frame stereo partners ONLY while leaving curr_frame
+    // stereo partners exact. The wide-baseline metric stereo path passes RANSAC + PoseOnly at biased scale,
+    // then 2-view BA with conflicting ref vs curr stereo edges fails the post-BA scale guard (|st/ba - 1| > 0.03)
+    // and MUST cleanly restore the original 5-pt candidate at the 45 * maxPairwiseBaseline fallback gauge.
+    Initializer init(sc.cam);
+    InitResult res;
+    for (int f = 0; f < 15; ++f) {
+        const double t = double(f) / 15.0;
+        const SE3 T_gt = poleRigPoseAt(t);
+        FrameData fd = buildPoleRigFrame(sc, uint64_t(f + 1), t, T_gt, 1.0, 7700u + uint64_t(f));
+        if (f == 0) {
+            for (auto& o : fd.observations) {
+                if (o.sensor > 0 && o.stereo_partner >= 0) {
+                    o.pixel.y() += 4.0;
+                    if (const auto b_sensor = sc.cam.unprojectSensor(o.sensor, o.pixel)) {
+                        if (const auto ray = sc.cam.unprojectRig(o.sensor, o.pixel)) {
+                            o.bearing_sensor = *b_sensor;
+                            o.rig_dir = *ray;
+                        }
+                    }
+                }
+            }
+            for (unsigned s = 0; s < sc.cam.sensorCount(); ++s)
+                fd.grids[s].build(fd.observations, s, sc.cam.width(s), sc.cam.height(s));
+        }
+        res = init.tryInitialize(fd);
+        if (res.initialized)
+            break;
+    }
+    ASSERT_TRUE(res.initialized);
+    ASSERT_FALSE(res.metric_scale);
+    EXPECT_TRUE(res.curr_pose_cw.R.allFinite());
+    EXPECT_TRUE(res.curr_pose_cw.t.allFinite());
+    EXPECT_GE(res.points.size(), 45u);
+
+    std::vector<double> depths;
+    depths.reserve(res.points.size());
+    for (const auto& pt : res.points)
+        depths.push_back(pt.world_pos.norm());
+    const size_t mid = size_t(0.5 * double(depths.size() - 1));
+    std::nth_element(depths.begin(), depths.begin() + mid, depths.end());
+    const double expected = 45.0 * sc.cam.maxPairwiseBaseline();
+    EXPECT_NEAR(depths[mid], expected, expected * 1e-6);
+}
+
+TEST(SlamTrajectoryEpoch, CommitAfterWarpKeepsIntervalConsistent) {
+    SlamMap map;
+    auto kf1 = std::make_shared<Keyframe>();
+    kf1->frame_id = 1;
+    kf1->timestamp = 0.0;
+    kf1->pose_cw = SE3{};
+    auto a = map.addKeyframe(kf1);
+
+    const SE3 T_mid_onl(expSO3(Eigen::Vector3d(0.01, 0.04, -0.02)), Eigen::Vector3d(-0.4, 0.05, -0.1));
+    const SE3 T_b_onl(expSO3(Eigen::Vector3d(0.02, 0.08, -0.04)), Eigen::Vector3d(-0.9, 0.10, -0.2));
+
+    map.recordTrackedPose(1, 0.0, a->id, a->pose_cw, true);
+    map.recordTrackedPose(2, 0.1, a->id, T_mid_onl, false);
+
+    // Apply a global similarity warp W (scale + rotation + translation) AFTER frame 2 was recorded
+    // and BEFORE KF 2 (frame 3) arrives!
+    const double s = 1.65;
+    const Eigen::Matrix3d Rw = expSO3(Eigen::Vector3d(0.08, -0.12, 0.05));
+    const Eigen::Vector3d tw(1.2, -0.7, 0.4);
+    auto warp_pose = [&](const SE3& T) -> SE3 {
+        const Eigen::Matrix3d R_new = T.R * Rw.transpose();
+        const Eigen::Vector3d c_new = s * (Rw * T.center()) + tw;
+        return SE3(R_new, -(R_new * c_new));
+    };
+
+    a->pose_cw = warp_pose(a->pose_cw);
+    for (auto& rec : map.trajectory)
+        rec.rel_pose_from_ref.t *= s;
+    map.advanceWarpEpoch();
+
+    // Frame 3 arrives as KF 2 in the POST-warp coordinate frame!
+    const SE3 T_b_post = warp_pose(T_b_onl);
+    auto kf2 = std::make_shared<Keyframe>();
+    kf2->frame_id = 3;
+    kf2->timestamp = 0.2;
+    kf2->pose_cw = T_b_post;
+    kf2->spanning_parent = a->id;
+    auto b = map.addKeyframe(kf2);
+    map.recordTrackedPose(3, 0.2, b->id, b->pose_cw, false);
+
+    // Frame 4 arrives between KF 2 and KF 3 in the post-warp frame.
+    const SE3 T_mid_expected = warp_pose(T_mid_onl);
+    const auto resolved = map.resolveTrajectoryPoses();
+    ASSERT_EQ(resolved.size(), 3u);
+    EXPECT_LT(logSE3(resolved[1] * T_mid_expected.inverse()).norm(), 1e-9);
+    EXPECT_LT(logSE3(resolved[2] * T_b_post.inverse()).norm(), 1e-9);
+}
+
+TEST(SlamTrajectoryEpoch, EraseKeyframeKeepsCachedPoseAndInvalidateMarksPruned) {
+    SlamMap map;
+    auto make_kf = [&](uint64_t fid, double t, const SE3& pose, uint32_t parent) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = fid;
+        kf->timestamp = t;
+        kf->pose_cw = pose;
+        kf->spanning_parent = parent;
+        auto added = map.addKeyframe(kf);
+        if (parent != 0) {
+            if (auto pkf = map.getKeyframe(parent))
+                pkf->spanning_children.insert(added->id);
+        }
+        map.recordTrackedPose(fid, t, added->id, added->pose_cw, fid == 1);
+        return added;
+    };
+
+    auto k1 = make_kf(1, 0.0, SE3{}, 0);
+    auto k2 = make_kf(2, 0.1, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-1.0, 0.0, 0.0)), k1->id);
+    auto k3 = make_kf(3, 0.2, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-2.0, 0.0, 0.0)), k2->id);
+    const SE3 T_nonkf_onl(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-2.4, 0.1, 0.0));
+    map.recordTrackedPose(4, 0.25, k3->id, T_nonkf_onl, false);
+    auto k4 = make_kf(5, 0.3, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-3.0, 0.0, 0.0)), k3->id);
+
+    // Move k3 as if Global BA shifted it, then erase k3 normally (culling).
+    k3->pose_cw.t += Eigen::Vector3d(0.0, 0.5, 0.0);
+    const SE3 before_resolve = map.resolvePose(map.trajectory[3]);
+    const SE3 before_cached = map.trajectory[3].cached_pose_cw;
+
+    map.eraseKeyframe(k3->id, /*invalidate_trajectory=*/false);
+    EXPECT_FALSE(map.trajectory[2].pruned);
+    EXPECT_LT(logSE3(map.trajectory[3].cached_pose_cw * before_cached.inverse()).norm(), 1e-12);
+    EXPECT_LT(logSE3(map.resolvePose(map.trajectory[3]) * before_resolve.inverse()).norm(), 1e-12);
+
+    // Now prune k4 with invalidate_trajectory=true -> k4's own trajectory record is marked pruned.
+    map.eraseKeyframe(k4->id, /*invalidate_trajectory=*/true);
+    EXPECT_TRUE(map.trajectory[4].pruned);
+}
+
+TEST(SlamTrajectoryRefine, RecoversPoseAfterFocalChangeFollowsReplacementsRejectsOutliersAndFallsBack) {
+    // True camera has f = 1608; online tracking used wrong f = 1123 causing a 5 deg + translation error.
+    Calibration cal_true;
+    cal_true.model = Calibration::Model::Pinhole;
+    cal_true.width = 1280;
+    cal_true.height = 720;
+    cal_true.fx = 1608.0;
+    cal_true.fy = 1608.0;
+    cal_true.cx = 640.0;
+    cal_true.cy = 360.0;
+    const CameraModel cam = CameraModel::fromMono(cal_true);
+
+    SlamMap map;
+    auto kf1 = std::make_shared<Keyframe>();
+    kf1->frame_id = 1;
+    kf1->timestamp = 0.0;
+    kf1->pose_cw = SE3{};
+    auto k1 = map.addKeyframe(kf1);
+    map.recordTrackedPose(1, 0.0, k1->id, k1->pose_cw, true);
+
+    const SE3 T_mid_gt(expSO3(Eigen::Vector3d(0.02, 0.06, -0.01)), Eigen::Vector3d(-0.45, 0.04, -0.10));
+    const SE3 T_k2_gt(expSO3(Eigen::Vector3d(0.04, 0.12, -0.02)), Eigen::Vector3d(-0.90, 0.08, -0.20));
+
+    // Create 80 3D landmarks visible from T_mid_gt, plus a replacement chain A -> B -> C.
+    std::mt19937 rng(20261214);
+    std::uniform_real_distribution<double> ux(-2.2, 2.2);
+    std::uniform_real_distribution<double> uy(-1.2, 1.2);
+    std::uniform_real_distribution<double> uz(4.0, 9.0);
+    std::vector<uint32_t> lm_ids;
+    std::vector<TrackedPoseAnchor> clean_anchors;
+    for (int i = 0; i < 80; ++i) {
+        const Eigen::Vector3d X(ux(rng), uy(rng), uz(rng));
+        Eigen::Vector2d uv;
+        if (!cam.projectRig(0, T_mid_gt * X, uv, true, 16.0))
+            continue;
+        auto lm = map.createLandmark(X, k1->id, {0.5f, 0.5f, 0.5f});
+        lm_ids.push_back(lm->id);
+        clean_anchors.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+    }
+    ASSERT_GE(clean_anchors.size(), 50u);
+
+    // Build a 2-hop replacement chain on the first 10 anchors: fake_a -> fake_b -> real_c.
+    std::vector<TrackedPoseAnchor> chain_anchors = clean_anchors;
+    for (size_t i = 0; i < 10; ++i) {
+        const uint32_t real_id = chain_anchors[i].lm_id;
+        const uint32_t hop1 = 900000u + uint32_t(i);
+        const uint32_t hop2 = 910000u + uint32_t(i);
+        map.landmark_replacements[hop1] = hop2;
+        map.landmark_replacements[hop2] = real_id;
+        chain_anchors[i].lm_id = hop1;
+    }
+
+    // Corrupt 20% of anchors by 80 px for outlier-rejection test.
+    std::vector<TrackedPoseAnchor> outlier_anchors = clean_anchors;
+    for (size_t i = 0; i < outlier_anchors.size(); i += 5) {
+        outlier_anchors[i].u += 80.0f;
+        outlier_anchors[i].v -= 80.0f;
+    }
+
+    // Build an erased-anchor record (95% erased -> must fall back to smoothed pose).
+    std::vector<TrackedPoseAnchor> erased_anchors = clean_anchors;
+    for (size_t i = 2; i < erased_anchors.size(); ++i)
+        erased_anchors[i].lm_id = 888888u + uint32_t(i); // nonexistent / erased
+
+    // Perturb online pose by 5 deg rotation + 0.15 m translation (simulating f=1123 -> 1608 mismatch).
+    const SE3 T_pert = SE3(expSO3(Eigen::Vector3d(0.04, -0.07, 0.03)), Eigen::Vector3d(0.12, -0.08, 0.05)) * T_mid_gt;
+    map.recordTrackedPose(2, 0.05, k1->id, T_pert, false, 0, 0, nullptr, chain_anchors);
+    map.recordTrackedPose(3, 0.10, k1->id, T_pert, false, 0, 0, nullptr, outlier_anchors);
+    map.recordTrackedPose(4, 0.15, k1->id, T_pert, false, 0, 0, nullptr, erased_anchors);
+
+    auto kf2 = std::make_shared<Keyframe>();
+    kf2->frame_id = 5;
+    kf2->timestamp = 0.20;
+    kf2->pose_cw = T_k2_gt;
+    kf2->spanning_parent = k1->id;
+    auto k2 = map.addKeyframe(kf2);
+    map.recordTrackedPose(5, 0.20, k2->id, k2->pose_cw, false);
+
+    const auto smoothed_before = map.resolveTrajectoryPoses();
+    const auto stats = map.refineTrajectoryAgainstMap(cam);
+    EXPECT_EQ(stats.total_non_kf, 3u);
+    EXPECT_EQ(stats.refined, 2u);
+    EXPECT_EQ(stats.fallback, 1u);
+
+    const auto after = map.resolveTrajectoryPoses();
+    ASSERT_EQ(after.size(), 5u);
+
+    // Record 1 (chain_anchors): exact recovery < 1e-5 rad (float32 u,v quantization).
+    EXPECT_LT(logSO3(after[1].R * T_mid_gt.R.transpose()).norm(), 1e-4);
+    EXPECT_LT((after[1].center() - T_mid_gt.center()).norm(), 1e-3);
+
+    // Record 2 (20% 80-px outliers): still cleanly recovered!
+    EXPECT_LT(logSO3(after[2].R * T_mid_gt.R.transpose()).norm(), 1e-4);
+    EXPECT_LT((after[2].center() - T_mid_gt.center()).norm(), 1e-3);
+
+    // Record 3 (95% erased): stayed exactly at smoothed_before!
+    EXPECT_LT(logSE3(after[3] * smoothed_before[3].inverse()).norm(), 1e-12);
+
+    // All resolvers (resolvePose vs resolveTrajectoryPoses) agree within 1e-12 for EVERY record!
+    for (size_t i = 0; i < map.trajectory.size(); ++i) {
+        EXPECT_LT(logSE3(map.resolvePose(map.trajectory[i]) * after[i].inverse()).norm(), 1e-12)
+            << "Resolver drift at trajectory index " << i;
+    }
+}
+
+TEST(NativeSlamEngine, MetricMapLoopClosesNarrowConeWithSE3) {
+    const Calibration cal = makePinhole(1280, 720, 900.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Candidate KF B at origin; Current KF A offset 0.20 m + mild rotation.
+    const SE3 T_b_gt{};
+    const SE3 T_a_gt(expSO3(Eigen::Vector3d(0.01, -0.02, 0.005)), Eigen::Vector3d(-0.20, 0.04, -0.05));
+    // Rigid drift accumulated in KF A's local submap (s = 1.0, pure SE(3) drift).
+    const SE3 T_drift(expSO3(Eigen::Vector3d(0.02, -0.04, 0.015)), Eigen::Vector3d(0.32, -0.07, 0.14));
+    const SE3 T_a_est = T_a_gt * T_drift.inverse();
+    const Sim3 S_gt_a_from_b(1.0,
+                             (T_a_gt * T_b_gt.inverse()).R,
+                             (T_a_gt * T_b_gt.inverse()).t);
+
+    std::mt19937 rng(44001);
+    std::uniform_real_distribution<double> u_ang(-0.125, 0.125); // ~14.3 deg full cone
+    std::uniform_real_distribution<double> u_z(6.0, 14.0);
+    std::normal_distribution<double> px_noise(0.0, 0.5);
+    std::normal_distribution<double> d_noise(0.0, 0.02);
+
+    std::vector<Sim3Observation> narrow_obs;
+    narrow_obs.reserve(60);
+    for (int i = 0; i < 60; ++i) {
+        const double z = u_z(rng);
+        const Eigen::Vector3d X_b(u_ang(rng) * z, u_ang(rng) * z, z);
+        const Eigen::Vector3d X_a = T_drift * X_b; // same scene point expressed in A's drifted world frame
+        Eigen::Vector2d uv_a, uv_b;
+        if (!cam.projectRig(0, T_a_gt * X_b, uv_a, true) ||
+            !cam.projectRig(0, T_b_gt * X_b, uv_b, true))
+            continue;
+        uv_a += Eigen::Vector2d(px_noise(rng), px_noise(rng));
+        uv_b += Eigen::Vector2d(px_noise(rng), px_noise(rng));
+        // Slight depth noise on triangulated points along viewing rays.
+        const Eigen::Vector3d p_a_noisy = X_a * (1.0 + d_noise(rng));
+        const Eigen::Vector3d p_b_noisy = X_b * (1.0 + d_noise(rng));
+        narrow_obs.push_back({p_a_noisy, p_b_noisy, uv_a, uv_b, 0u, 0u});
+    }
+    ASSERT_GE(narrow_obs.size(), 50u);
+
+    auto ransac = solveSim3Ransac(cam, T_a_est, T_b_gt, narrow_obs, /*fix_scale=*/true, 4.5, 600, 0x4C4F4F50ULL);
+    ASSERT_TRUE(ransac.success);
+    ASSERT_GE(ransac.inlier_count, 40u);
+    Sim3 S_se3 = ransac.S_a_from_b;
+    S_se3.s = 1.0;
+    const size_t opt_inl =
+        optimizeSim3Bidirectional(cam, T_a_est, T_b_gt, S_se3, narrow_obs, ransac.inliers, /*fix_scale=*/true, 3.5, 15);
+    EXPECT_GE(opt_inl, 45u);
+    EXPECT_DOUBLE_EQ(S_se3.s, 1.0);
+    const double rot_err_deg =
+        Eigen::AngleAxisd(S_se3.R * S_gt_a_from_b.R.transpose()).angle() * (180.0 / std::numbers::pi);
+    const double trans_err_m = (S_se3.t - S_gt_a_from_b.t).norm();
+    EXPECT_LT(rot_err_deg, 1.0);
+    EXPECT_LT(trans_err_m, 0.08);
+
+    // Control: wide-cone scene with genuine scale drift s_gt = 0.85 recovers free scale cleanly.
+    const double s_gt = 0.85;
+    std::uniform_real_distribution<double> u_wide(-0.55, 0.55);
+    std::uniform_real_distribution<double> u_zw(3.5, 10.0);
+    std::vector<Sim3Observation> wide_obs;
+    wide_obs.reserve(70);
+    for (int i = 0; i < 70; ++i) {
+        const double z = u_zw(rng);
+        const Eigen::Vector3d X_b(u_wide(rng) * z, u_wide(rng) * z, z);
+        // Scale world coordinates in A by s_gt (so S_a_from_b has s = s_gt).
+        const Eigen::Vector3d X_a = s_gt * X_b;
+        const SE3 T_a_scaled(T_a_gt.R, s_gt * T_a_gt.t);
+        Eigen::Vector2d uv_a, uv_b;
+        if (!cam.projectRig(0, T_a_scaled * X_a, uv_a, true) ||
+            !cam.projectRig(0, T_b_gt * X_b, uv_b, true))
+            continue;
+        uv_a += Eigen::Vector2d(px_noise(rng), px_noise(rng));
+        uv_b += Eigen::Vector2d(px_noise(rng), px_noise(rng));
+        wide_obs.push_back({X_a, X_b, uv_a, uv_b, 0u, 0u});
+    }
+    ASSERT_GE(wide_obs.size(), 50u);
+    const SE3 T_a_scaled(T_a_gt.R, s_gt * T_a_gt.t);
+    auto sim_ransac = solveSim3Ransac(cam, T_a_scaled, T_b_gt, wide_obs, /*fix_scale=*/false, 4.5, 600, 0x53494D33ULL);
+    ASSERT_TRUE(sim_ransac.success);
+    Sim3 S_sim = sim_ransac.S_a_from_b;
+    const size_t sim_inl =
+        optimizeSim3Bidirectional(cam, T_a_scaled, T_b_gt, S_sim, wide_obs, sim_ransac.inliers, /*fix_scale=*/false, 3.5, 15);
+    EXPECT_GE(sim_inl, 45u);
+    EXPECT_NEAR(S_sim.s, s_gt, 0.02);
+}
+
+TEST(SubmapMerge, MergedSnapshotPopulatesHeterogeneousTrajectoryIntrinsicsSkipsPrunedAndComputesRmse) {
+    Calibration cal0 = makePinhole(1280, 720, 820.0);
+    Calibration cal1 = makePinhole(1920, 1080, 1450.0);
+    cal1.model = Calibration::Model::RadialTangential;
+    cal1.k = {-0.04, 0.01, -0.002, 0.0};
+    cal1.p1 = 0.0005;
+    cal1.p2 = -0.0003;
+
+    CameraModel merged_cam = CameraModel::fromMono(cal0);
+    const uint8_t cam1_idx = merged_cam.addMonoCalibration(cal1);
+    ASSERT_EQ(cam1_idx, 1u);
+
+    ParallelSubmapResult res;
+    res.merged_map = std::make_unique<SlamMap>();
+    res.merged_camera = merged_cam;
+    res.total_frames_processed = 4;
+
+    auto& map = *res.merged_map;
+    auto kf1 = std::make_shared<Keyframe>();
+    kf1->frame_id = 1;
+    kf1->clip_id = 0;
+    kf1->mono_camera_index = 0;
+    kf1->timestamp = 0.0;
+    kf1->pose_cw = SE3{};
+    const Eigen::Vector3d X_pt(0.4, -0.2, 5.0);
+    Eigen::Vector2d uv1;
+    ASSERT_TRUE(merged_cam.projectRig(0, X_pt, uv1, true));
+    Observation o1;
+    o1.pixel = uv1 + Eigen::Vector2d(0.6, 0.0); // 0.6 px residual
+    o1.sensor = 0;
+    kf1->observations.push_back(o1);
+    kf1->landmark_ids.push_back(0);
+    auto k1 = map.addKeyframe(kf1);
+
+    auto kf2 = std::make_shared<Keyframe>();
+    kf2->frame_id = 2;
+    kf2->clip_id = 1;
+    kf2->mono_camera_index = cam1_idx;
+    kf2->timestamp = 1.0;
+    kf2->pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.5, 0.0, 0.0));
+    Eigen::Vector2d uv2;
+    ASSERT_TRUE(merged_cam.projectRig(cam1_idx, kf2->pose_cw * X_pt, uv2, true));
+    Observation o2;
+    o2.pixel = uv2 + Eigen::Vector2d(0.0, 0.8); // 0.8 px residual
+    o2.sensor = 0;
+    kf2->observations.push_back(o2);
+    kf2->landmark_ids.push_back(0);
+    auto k2 = map.addKeyframe(kf2);
+
+    auto lm = map.createLandmark(X_pt, k1->id, {0.5f, 0.5f, 0.5f});
+    map.addObservation(k1->id, 0, lm->id);
+    map.addObservation(k2->id, 0, lm->id);
+
+    map.recordTrackedPose(1, 0.0, k1->id, k1->pose_cw, true, 0, 0);
+    map.recordTrackedPose(2, 1.0, k2->id, k2->pose_cw, true, 1, cam1_idx);
+    map.recordTrackedPose(3, 1.1, k2->id,
+                          SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.6, 0.0, 0.0)),
+                          false, 1, cam1_idx);
+    map.recordTrackedPose(4, 1.2, k2->id,
+                          SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.7, 0.0, 0.0)),
+                          false, 1, cam1_idx);
+    map.trajectory.back().pruned = true;
+
+    Snapshot snap;
+    populateSnapshotFromMergedMap(res, snap);
+
+    // Pruned record #4 must be omitted; 3 trajectory poses remain.
+    ASSERT_EQ(snap.trajectory.size(), 3u);
+    // Trajectory record for clip 1 non-KF must carry camera 1's FULL_OPENCV intrinsics (preserving k3).
+    EXPECT_DOUBLE_EQ(snap.trajectory[2].fx, 1450.0);
+    EXPECT_EQ(snap.trajectory[2].colmap_model_id, 6);
+    ASSERT_EQ(snap.trajectory[2].colmap_params.size(), 12u);
+    EXPECT_DOUBLE_EQ(snap.trajectory[2].colmap_params[8], -0.002);
+    EXPECT_DOUBLE_EQ(snap.trajectory[2].colmap_params[9], 0.0);
+    // Post-merge median reprojection RMSE must be populated (> 0.5 px, <= 0.85 px).
+    EXPECT_GE(snap.rmse, 0.55);
+    EXPECT_LE(snap.rmse, 0.85);
+    EXPECT_DOUBLE_EQ(snap.reprojection_median_px, snap.rmse);
+    EXPECT_DOUBLE_EQ(snap.image_rmse, snap.rmse);
+
+    // Empty-landmark merged map must reset stale snapshot RMSE instead of keeping old values.
+    ParallelSubmapResult empty_res;
+    empty_res.merged_map = std::make_unique<SlamMap>();
+    empty_res.merged_camera = merged_cam;
+    populateSnapshotFromMergedMap(empty_res, snap);
+    EXPECT_DOUBLE_EQ(snap.rmse, 0.0);
+    EXPECT_DOUBLE_EQ(snap.reprojection_median_px, 0.0);
+    EXPECT_DOUBLE_EQ(snap.image_rmse, 0.0);
+}
+
+TEST(SlamTrajectoryEpoch, DetachedOrphanNonFiniteEpochAndMultiClipEraseIsolation) {
+    SlamMap map;
+    auto make_kf = [&](uint64_t fid, uint32_t clip_id, double t, const SE3& pose, uint32_t parent) {
+        auto kf = std::make_shared<Keyframe>();
+        kf->frame_id = fid;
+        kf->clip_id = clip_id;
+        kf->timestamp = t;
+        kf->pose_cw = pose;
+        kf->spanning_parent = parent;
+        auto added = map.addKeyframe(kf);
+        if (parent != 0) {
+            if (auto pkf = map.getKeyframe(parent))
+                pkf->spanning_children.insert(added->id);
+        }
+        map.recordTrackedPose(fid, t, added->id, added->pose_cw, fid == 1 && clip_id == 0, clip_id);
+        return added;
+    };
+
+    auto k1 = make_kf(1, 0, 0.0, SE3{}, 0);
+    auto k2 = make_kf(2, 0, 0.1, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-1.0, 0.0, 0.0)), k1->id);
+    // Isolated KF k3 (no spanning parent / no covisibles) with a child non-KF record plus a cross-clip same-frame_id record.
+    auto k3 = make_kf(10, 0, 0.2, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-2.0, 0.0, 0.0)), 0);
+    const SE3 T_mid_onl(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-2.5, 0.0, 0.0));
+    map.recordTrackedPose(11, 0.25, k3->id, T_mid_onl, false, 0);
+    // Cross-clip record sharing frame_id=10 with k3, referencing k3->id.
+    const SE3 T_cross_clip(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-2.6, 0.1, 0.0));
+    map.recordTrackedPose(10, 0.26, k3->id, T_cross_clip, false, 1);
+    auto k4 = make_kf(12, 0, 0.3, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-3.0, 0.0, 0.0)), k2->id);
+
+    // Simulate Global BA shifting k3 and k4 by +1.0 m in Y (online cached_pose_cw stays at Y=0).
+    k3->pose_cw.t += Eigen::Vector3d(0.0, -1.0, 0.0); // center moves +1.0 in Y
+    k4->pose_cw.t += Eigen::Vector3d(0.0, -1.0, 0.0);
+
+    // Erase k3 with invalidate_trajectory=true:
+    //  1) k3's own record (clip 0, frame 10) must be marked pruned.
+    //  2) Cross-clip record (clip 1, frame 10) must NOT be pruned.
+    //  3) Orphan record (clip 0, frame 11) must be tagged detached (UINT64_MAX) so resolveTrajectoryPoses
+    //     does NOT double-apply the +1.0 m Y BA shift on top of its already post-BA cached_pose_cw!
+    map.eraseKeyframe(k3->id, /*invalidate_trajectory=*/true);
+    EXPECT_TRUE(map.trajectory[2].pruned);
+    EXPECT_FALSE(map.trajectory[3].pruned);
+    EXPECT_FALSE(map.trajectory[4].pruned);
+    EXPECT_EQ(map.trajectory[3].ref_kf_id, 0u);
+    EXPECT_EQ(map.trajectory[3].pose_epoch, std::numeric_limits<uint64_t>::max());
+
+    const auto resolved = map.resolveTrajectoryPoses();
+    ASSERT_EQ(resolved.size(), map.trajectory.size());
+    // Frame 11 (index 3) center must be at Y = +1.0 m (single BA shift), NOT +2.0 m (double shift)!
+    EXPECT_NEAR(resolved[3].center().y(), 1.0, 1e-9);
+
+    // Add a non-finite trajectory record and verify advanceWarpEpoch() does NOT stamp it with next_epoch.
+    SE3 bad_pose;
+    bad_pose.t = Eigen::Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0);
+    map.recordTrackedPose(99, 0.9, 0, bad_pose, false, 0);
+    const uint64_t old_epoch = map.trajectory.back().pose_epoch;
+    map.advanceWarpEpoch();
+    EXPECT_EQ(map.trajectory[3].pose_epoch, map.warp_epoch);
+    EXPECT_EQ(map.trajectory.back().pose_epoch, old_epoch);
+    EXPECT_NE(map.trajectory.back().pose_epoch, map.warp_epoch);
 }

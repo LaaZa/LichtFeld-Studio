@@ -70,6 +70,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--max-screen-share", "max_screen_share", Float},
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
+            OptimizationCliBinding{"--export-sky-shell", "export_sky_shell", Bool},
+            OptimizationCliBinding{"--no-export-sky-shell", "export_sky_shell", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
                                    "; values: solidcolor, modulation, image, random, skysphere", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
@@ -99,6 +101,7 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
             OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
             OptimizationCliBinding{"--max-flatness-ratio", "max_flatness_ratio", Float},
+            OptimizationCliBinding{"--max-elongation-ratio", "max_elongation_ratio", Float},
             OptimizationCliBinding{"--use-lidar-priors", "use_lidar_priors", Bool},
             OptimizationCliBinding{"--lidar-solid-field", "lidar_solid_field", Bool},
             OptimizationCliBinding{"--no-lidar-solid-field", "lidar_solid_field", Bool},
@@ -760,6 +763,7 @@ namespace {
                 "lichtfeld-studio -d ./data -o ./output\n"
                 "lichtfeld-studio --headless -d ./data -o ./output --export ply\n"
                 "lichtfeld-studio --slam -d ./capture -o ./colmap_out\n"
+                "lichtfeld-studio --slam -d ./rig_videos -o ./colmap_out --slam-calibration ./rig.json\n"
                 "lichtfeld-studio batch-train ./datasets/ -o ./outputs/ --strategy mrnf --iter 30000\n"
                 "lichtfeld-studio batch-train --manifest batch.json\n"
                 "lichtfeld-studio -v session.licht\n"
@@ -791,6 +795,7 @@ namespace {
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
             ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::ValueFlag<std::string> slam_calibration(mode_group, "path", "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)", {"slam-calibration"});
             ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
             ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
             ::args::Flag slam_sharp_spatial(mode_group, "slam-frame-select", "Enable sharp-only + spatially distinct pre-dataset keyframe selection on --slam export", {"slam-frame-select"});
@@ -879,6 +884,10 @@ namespace {
             ::args::Flag no_lidar_solid_field(training_group, "no_lidar_solid_field", lfs::core::args::optimization_cli_help("--no-lidar-solid-field"), {"no-lidar-solid-field"});
             ::args::ValueFlag<float> lidar_solid_opacity(training_group, "weight", lfs::core::args::optimization_cli_help("--lidar-solid-opacity"), {"lidar-solid-opacity"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::core::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
+            ::args::Flag export_sky_shell(training_group, "export-sky-shell",
+                                          lfs::core::args::optimization_cli_help("--export-sky-shell"), {"export-sky-shell"});
+            ::args::Flag no_export_sky_shell(training_group, "no-export-sky-shell",
+                                             lfs::core::args::optimization_cli_help("--no-export-sky-shell"), {"no-export-sky-shell"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::core::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
             ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image)", {"bg-image-path"});
@@ -967,6 +976,7 @@ namespace {
             ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::core::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
             ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::core::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
             ::args::ValueFlag<float> max_flatness_ratio(mask_group, "max_flatness_ratio", lfs::core::args::optimization_cli_help("--max-flatness-ratio"), {"max-flatness-ratio"});
+            ::args::ValueFlag<float> max_elongation_ratio(mask_group, "max_elongation_ratio", lfs::core::args::optimization_cli_help("--max-elongation-ratio"), {"max-elongation-ratio"});
             ::args::Flag use_lidar_priors(mask_group, "use_lidar_priors", lfs::core::args::optimization_cli_help("--use-lidar-priors"), {"use-lidar-priors"});
 
             // =============================================================================
@@ -1139,6 +1149,9 @@ namespace {
             if (keep_all_checkpoints && no_keep_all_checkpoints) {
                 return std::unexpected("--keep-all-checkpoints and --no-keep-all-checkpoints are mutually exclusive");
             }
+            if (export_sky_shell && no_export_sky_shell) {
+                return std::unexpected("--export-sky-shell and --no-export-sky-shell are mutually exclusive");
+            }
 
             if (cli_option_present({"-i", "--iter"}) && cli_option_present({"--steps-scaler"})) {
                 return std::unexpected("--iter and --steps-scaler are mutually exclusive: --iter sets the iteration count exactly, --steps-scaler rescales the default schedule");
@@ -1246,6 +1259,19 @@ namespace {
                     "ERROR: --mcp-port is not supported in headless mode; enable the GUI");
             }
 
+            constexpr std::string_view kSlamCalibrationCaptureError =
+                "ERROR: --slam-calibration requires a SLAM capture --data-path";
+
+            auto resolve_slam_calibration_arg = [&]() -> std::expected<std::filesystem::path, std::string> {
+                const auto calib_path = absolute_input_path(::args::get(slam_calibration));
+                if (!lfs::core::is_slam_calibration_json(calib_path)) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
+                        lfs::core::path_to_utf8(calib_path)));
+                }
+                return calib_path;
+            };
+
             if (slam_only) {
                 if (view_ply || render_camera_path || import_cameras || resume_checkpoint ||
                     temporal_training || init_path || tcp_connection) {
@@ -1277,6 +1303,12 @@ namespace {
                 }
                 if (slam_no_dense) {
                     params.slam_no_dense = true;
+                }
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(calib_path.error());
+                    params.slam_calibration = *calib_path;
                 }
                 if (slam_floorplan) {
                     params.slam_floorplan = lfs::core::utf8_to_path(::args::get(slam_floorplan));
@@ -1326,6 +1358,9 @@ namespace {
             // Viewer mode: file or directory. Bare positional paths are rewritten to
             // -v in parse_args_and_params so they share this branch.
             if (view_ply) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& view_path_str = ::args::get(view_ply);
                 if (!view_path_str.empty()) {
                     const auto applied = apply_view_path(params, view_path_str);
@@ -1353,6 +1388,9 @@ namespace {
 
             // Headless camera-path -> video render mode: no training, no window.
             if (render_camera_path) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& camera_path_str = ::args::get(render_camera_path);
                 const auto camera_path = lfs::core::utf8_to_path(camera_path_str);
                 if (!lfs::core::native_fs::exists(camera_path)) {
@@ -1395,6 +1433,9 @@ namespace {
 
             // Import COLMAP cameras only (no images required)
             if (import_cameras) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& import_path_str = ::args::get(import_cameras);
                 if (!import_path_str.empty()) {
                     const std::filesystem::path import_path = lfs::core::utf8_to_path(import_path_str);
@@ -1561,12 +1602,22 @@ namespace {
                     ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
                     : std::nullopt;
 
+            if (slam_calibration && !resolved_slam_capture) {
+                return std::unexpected(std::string(kSlamCalibrationCaptureError));
+            }
+
             // Training mode requires both data-path and output-path.
             // Exceptions: a .licht carries its own destination, a SLAM capture
             // opens directly in Camera Tracking (or exports to -o when given),
             // and resume mode can work without explicit paths (extracted from checkpoint).
             if (resolved_slam_capture) {
                 params.slam_capture_path = *resolved_slam_capture;
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(calib_path.error());
+                    params.slam_calibration = *calib_path;
+                }
                 if (has_output_path) {
                     params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
                     if (create_output_directory && !validate_only) {
@@ -1829,6 +1880,7 @@ namespace {
                                         flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
                                         flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
                                         max_flatness_ratio_val = cli_option_present({"--max-flatness-ratio"}) ? std::optional<float>(::args::get(max_flatness_ratio)) : std::optional<float>(),
+                                        max_elongation_ratio_val = cli_option_present({"--max-elongation-ratio"}) ? std::optional<float>(::args::get(max_elongation_ratio)) : std::optional<float>(),
                                         use_lidar_priors_flag = bool(use_lidar_priors),
                                         // Python scripts
                                         python_scripts_val = cli_option_present({"--python-script"}) ? std::optional<std::vector<std::string>>(::args::get(python_scripts)) : std::optional<std::vector<std::string>>(),
@@ -1871,6 +1923,8 @@ namespace {
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
                                         session_colors_flag = bool(session_colors),
+                                        export_shell = bool(export_sky_shell),
+                                        no_export_shell = bool(no_export_sky_shell),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -2087,6 +2141,10 @@ namespace {
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
                 setFlag(session_colors_flag, opt.session_colors);
+                if (export_shell)
+                    opt.export_sky_shell = true;
+                if (no_export_shell)
+                    opt.export_sky_shell = false;
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -2151,6 +2209,7 @@ namespace {
                 setVal(flat_init_ratio_val, opt.flat_init_ratio);
                 setVal(flat_init_tangent_scale_val, opt.flat_init_tangent_scale);
                 setVal(max_flatness_ratio_val, opt.max_flatness_ratio);
+                setVal(max_elongation_ratio_val, opt.max_elongation_ratio);
                 setFlag(use_lidar_priors_flag, opt.use_lidar_priors);
                 // Also propagate to dataset config for loading
                 ds.invert_masks = opt.invert_masks;
@@ -2226,6 +2285,7 @@ namespace {
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
                 note_opt("session_colors", session_colors_flag);
+                note_opt("export_sky_shell", export_shell || no_export_shell);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
@@ -2257,6 +2317,7 @@ namespace {
                 note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
                 note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
                 note_opt("max_flatness_ratio", max_flatness_ratio_val.has_value());
+                note_opt("max_elongation_ratio", max_elongation_ratio_val.has_value());
                 note_opt("use_lidar_priors", use_lidar_priors_flag);
                 note_opt("lidar_solid_field", lidar_solid_field_flag || no_lidar_solid_field_flag);
                 note_opt("lidar_solid_opacity", lidar_solid_opacity_val.has_value());

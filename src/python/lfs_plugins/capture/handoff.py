@@ -51,7 +51,7 @@ class SlamHandoffMixin:
         return self.session is not None and self.slam_in_progress() and self.slam_stop_future is None
 
     def can_start_slam(self) -> bool:
-        return (not self.slam_in_progress() and self.slam_phase == "ready"
+        return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
                 and self._people_range is None and self.handoff_phase != "exporting")
 
@@ -68,13 +68,46 @@ class SlamHandoffMixin:
             self.slam_work_directory_override = path
             self.touch()
 
-    def start_slam(self) -> None:
+    def start_slam(self, *, confirmed_rig_order=None) -> None:
         if not self.can_start_slam():
             return
-        if self._project_blocks_capture():
+        stopped_root = None
+        if self.slam_phase == "stopped" and self.publisher is not None and self.publisher.name:
+            stopped_root = (self.publisher.name, self.publisher.render_cache_stats()["root_uuid"])
+        if self._project_blocks_capture(publisher_root=stopped_root):
             self.error = lf.ui.tr("capture.err_slam_prepared_project_open")
             self.touch()
             return
+        if self.calibration_path:
+            self._refresh_calibration()
+            if self.calibration_error:
+                self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=self.calibration_error)
+                self.touch()
+                return
+            if self.calibration_info.get("cameras") and (
+                self._excluded_clips or self.excluded or self.range_in > 0.0 or self.range_out < self.duration
+            ):
+                self.error = lf.ui.tr("capture.err_rig_range")
+                self.touch()
+                return
+            if self.calibration_info.get("positional"):
+                rig_order = (self.source, self.calibration_path, tuple(self.video_paths),
+                             tuple(self.calibration_info["cameras"]))
+                if confirmed_rig_order != rig_order:
+                    tr = lf.ui.tr
+                    start_label = tr("capture.start_slam")
+
+                    def confirm(button):
+                        if button == start_label and self.source is rig_order[0]:
+                            self.start_slam(confirmed_rig_order=rig_order)
+
+                    lf.ui.confirm_dialog(
+                        tr("capture.pill_calibration"),
+                        tr("capture.rig_confirm_order").format(mapping=self.calibration_mapping()),
+                        [start_label, tr("common.cancel")],
+                        confirm,
+                    )
+                    return
         start_time = None
         if self.clip_is_excluded(0):
             for index in range(1, len(self.clips)):
@@ -98,10 +131,11 @@ class SlamHandoffMixin:
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": True,
-            "capture_range": self.capture_range,
             "capture_masks": mask_spec,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
+        if not self.calibration_info.get("cameras"):
+            start_kwargs["capture_range"] = self.capture_range
         if work_directory:
             start_kwargs["work_directory"] = work_directory
         if calib_path:
@@ -136,9 +170,19 @@ class SlamHandoffMixin:
                 if scene is not None and scene.get_node(name) is not None:
                     scene.remove_node(name)
             self.preview_cloud = False
+        started = False
         try:
             session.start(slam_target, **start_kwargs)
+            started = True
+            if stopped_root is not None:
+                scene = lf.get_scene()
+                name, uuid = stopped_root
+                root = scene.get_node(name) if scene is not None else None
+                if root is not None and root.uuid == uuid:
+                    scene.remove_node(name)
         except Exception as error:
+            if started:
+                self._queue_slam_stop(session)
             self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
             self.touch()
             return
@@ -198,9 +242,12 @@ class SlamHandoffMixin:
     def stop_slam(self) -> None:
         if not self.can_stop_slam():
             return
-        self.slam_stop_future = self.pool.submit(self.session.stop)
-        self.slam_stop_future.add_done_callback(lambda _future: lf.ui.request_redraw())
+        self._queue_slam_stop(self.session)
         self.touch()
+
+    def _queue_slam_stop(self, session) -> None:
+        self.slam_stop_future = self.pool.submit(session.stop)
+        self.slam_stop_future.add_done_callback(lambda _future: lf.ui.request_redraw())
 
     def _poll_slam_stop(self) -> bool:
         future = self.slam_stop_future
@@ -457,9 +504,16 @@ class SlamHandoffMixin:
             except Exception:
                 self.samples = []
             self.refresh_frame_proposal()
+        elif phase_str == "stopped":
+            self.slam_phase = "stopped"
+            self.status[4] = "ready"
+            self.collapse_state = "none"
+            if self.camera.mode == "chase":
+                self.camera.mode = "idle"
+            self.set_timeline_mode("range")
         else:
-            self.slam_phase = "stopped" if phase_str == "stopped" else "error"
-            self.status[4] = "error" if phase_str == "error" else "ready"
+            self.slam_phase = "error"
+            self.status[4] = "error"
             self.error = str(state.get("error") or state.get("message") or "")
         self.touch()
 

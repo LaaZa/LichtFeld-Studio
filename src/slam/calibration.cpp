@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "dji_wire.hpp"
 #include "recording_metadata.hpp"
 #include <Eigen/Geometry>
@@ -13,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
@@ -21,6 +23,32 @@
 namespace lfs::slam {
     namespace {
         using namespace dji;
+
+        bool isSupportedProjectionModel(const std::string_view model) {
+            return model == "OPENCV_FISHEYE" || model == "PINHOLE" || model == "OPENCV";
+        }
+
+        // Resolve "projection_model" (strictly validated if present) with fallback to
+        // "model" only when it holds a known projection model name so hardware metadata
+        // fields like {"model": "ActionCam"} never break default PINHOLE parsing.
+        std::string parseProjectionModelName(const nlohmann::json& j, const bool required) {
+            if (const auto it = j.find("projection_model"); it != j.end()) {
+                if (!it->is_string())
+                    throw std::runtime_error("Calibration 'projection_model' must be a string");
+                const auto model = it->get<std::string>();
+                if (!isSupportedProjectionModel(model))
+                    throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+                return model;
+            }
+            if (const auto it = j.find("model"); it != j.end() && it->is_string()) {
+                const auto model = it->get<std::string>();
+                if (isSupportedProjectionModel(model))
+                    return model;
+            }
+            if (required)
+                throw std::runtime_error("Calibration JSON requires 'projection_model' (or 'model' set to OPENCV_FISHEYE, PINHOLE, or OPENCV)");
+            return "PINHOLE";
+        }
 
         Calibration fromDji(std::string_view packet, int width, int height) {
             // DJI ProductMeta / ClipMeta wire field numbers, verified on Action 4.
@@ -93,9 +121,7 @@ namespace lfs::slam {
             if (!input)
                 throw std::runtime_error("Cannot open calibration JSON");
             const auto json = nlohmann::json::parse(input);
-            const auto model = json.at("projection_model").get<std::string>();
-            if (model != "OPENCV_FISHEYE" && model != "PINHOLE" && model != "OPENCV")
-                throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+            const auto model = parseProjectionModelName(json, /*required=*/true);
             c.model = model == "OPENCV_FISHEYE" ? Calibration::Model::Fisheye
                       : model == "OPENCV"       ? Calibration::Model::RadialTangential
                                                 : Calibration::Model::Pinhole;
@@ -205,9 +231,7 @@ namespace lfs::slam {
     namespace {
         Calibration parseSingleCalibrationJson(const nlohmann::json& j, const std::string& source_label) {
             Calibration c;
-            const auto model = j.value("projection_model", std::string("PINHOLE"));
-            if (model != "OPENCV_FISHEYE" && model != "PINHOLE" && model != "OPENCV")
-                throw std::runtime_error("Supported calibration models: OPENCV_FISHEYE, PINHOLE, OPENCV");
+            const auto model = parseProjectionModelName(j, /*required=*/false);
             c.model = model == "OPENCV_FISHEYE" ? Calibration::Model::Fisheye
                       : model == "OPENCV"       ? Calibration::Model::RadialTangential
                                                 : Calibration::Model::Pinhole;
@@ -232,6 +256,16 @@ namespace lfs::slam {
                     c.k[i] = j.value("k" + std::to_string(i + 1), 0.0);
                 c.p1 = j.value("p1", 0.0);
                 c.p2 = j.value("p2", 0.0);
+            } else if (!j.contains("projection_model")) {
+                const bool has_dist_fields =
+                    j.contains("distortion_coefficients_k1_k2_k3_k4") ||
+                    std::abs(j.value("k1", 0.0)) > 1e-12 || std::abs(j.value("k2", 0.0)) > 1e-12 ||
+                    std::abs(j.value("k3", 0.0)) > 1e-12 || std::abs(j.value("k4", 0.0)) > 1e-12 ||
+                    std::abs(j.value("p1", 0.0)) > 1e-12 || std::abs(j.value("p2", 0.0)) > 1e-12;
+                if (has_dist_fields) {
+                    LOG_WARN("Calibration '{}' defaulted to PINHOLE despite non-zero distortion fields; set \"projection_model\" to OPENCV or OPENCV_FISHEYE",
+                             source_label);
+                }
             }
             for (const double v : {c.fx, c.fy, c.cx, c.cy, c.k[0], c.k[1], c.k[2], c.k[3], c.p1, c.p2}) {
                 if (!std::isfinite(v))
@@ -330,28 +364,61 @@ namespace lfs::slam {
         }
     } // namespace
 
+    namespace {
+        bool declaresCalibrationType(const nlohmann::json& json, const char* key, const char* type) {
+            const auto field = json.find(key);
+            return field != json.end() && *field == type;
+        }
+
+        const nlohmann::json* rigSensors(const nlohmann::json& json) {
+            if (!json.is_object())
+                return nullptr;
+            for (const auto* key : {"cameras", "sensors"}) {
+                const auto it = json.find(key);
+                if (it != json.end() && it->is_array())
+                    return &*it;
+            }
+            return nullptr;
+        }
+
+        bool isRigCalibration(const nlohmann::json* sensors) {
+            if (!sensors || sensors->size() < 2)
+                return false;
+            const auto& first = sensors->front();
+            return first.is_object() && first.contains("fx") && first.contains("width") && first.contains("height");
+        }
+
+        MultiCameraRigOptions parseRigCalibration(const nlohmann::json& j,
+                                                  const nlohmann::json& sensors,
+                                                  const std::filesystem::path& path) {
+            MultiCameraRigOptions out;
+            out.source = "Rig calibration file: " + core::path_to_utf8(path.filename());
+            out.single_lens = j.value("single_lens", -1);
+            out.sensors.reserve(sensors.size());
+            for (size_t i = 0; i < sensors.size(); ++i) {
+                const auto& cj = sensors[i];
+                if (!cj.is_object())
+                    throw std::runtime_error("Each camera entry in rig calibration JSON must be an object");
+                MultiCameraRigSensor sensor;
+                sensor.name = cj.value("name", "cam" + std::to_string(i));
+                sensor.video_stream_index = cj.value("video_stream_index", int(i));
+                sensor.active = cj.value("active", true);
+                sensor.calibration = parseSingleCalibrationJson(cj, out.source + " [" + sensor.name + "]");
+                parseSensorExtrinsics(cj, sensor.R_sr, sensor.t_sr);
+                out.sensors.push_back(std::move(sensor));
+            }
+            return out;
+        }
+    } // namespace
+
     bool isMultiCameraRigCalibrationJson(const std::filesystem::path& path) {
-        if (path.empty())
-            return false;
-        std::error_code ec;
-        if (!lfs::core::native_fs::is_regular_file(path, ec))
-            return false;
         try {
             std::ifstream input(lfs::core::native_fs::native_path(path));
             if (!input)
                 return false;
-            const auto j = nlohmann::json::parse(input);
-            if (!j.is_object())
-                return false;
-            const nlohmann::json* arr = nullptr;
-            if (j.contains("cameras") && j.at("cameras").is_array())
-                arr = &j.at("cameras");
-            else if (j.contains("sensors") && j.at("sensors").is_array())
-                arr = &j.at("sensors");
-            if (!arr || arr->size() < 2)
-                return false;
-            const auto& first = (*arr)[0];
-            return first.is_object() && first.contains("fx") && first.contains("width") && first.contains("height");
+            const auto json = nlohmann::json::parse(input);
+            return !declaresCalibrationType(json, "schema", "lichtfeld-rig-v1") &&
+                   isRigCalibration(rigSensors(json));
         } catch (const std::exception& e) {
             LOG_DEBUG("JSON {} is not a multi-camera rig calibration: {}", core::path_to_utf8(path.filename()), e.what());
             return false;
@@ -362,33 +429,72 @@ namespace lfs::slam {
         std::ifstream input(lfs::core::native_fs::native_path(path));
         if (!input)
             throw std::runtime_error("Cannot open multi-camera rig calibration JSON");
-        const auto j = nlohmann::json::parse(input);
-        if (!j.is_object())
+        const auto json = nlohmann::json::parse(input);
+        if (!json.is_object())
             throw std::runtime_error("Multi-camera rig calibration JSON must be an object");
-        const nlohmann::json* arr = nullptr;
-        if (j.contains("cameras") && j.at("cameras").is_array())
-            arr = &j.at("cameras");
-        else if (j.contains("sensors") && j.at("sensors").is_array())
-            arr = &j.at("sensors");
-        if (!arr || arr->empty())
+        const auto* sensors = rigSensors(json);
+        if (!sensors || sensors->empty())
             throw std::runtime_error("Multi-camera rig calibration JSON must contain a non-empty 'cameras' or 'sensors' array");
+        return parseRigCalibration(json, *sensors, path);
+    }
 
-        MultiCameraRigOptions out;
-        out.source = "Rig calibration file: " + core::path_to_utf8(path.filename());
-        out.single_lens = j.value("single_lens", -1);
-        out.sensors.reserve(arr->size());
-        for (size_t i = 0; i < arr->size(); ++i) {
-            const auto& cj = (*arr)[i];
-            if (!cj.is_object())
-                throw std::runtime_error("Each camera entry in rig calibration JSON must be an object");
-            MultiCameraRigSensor sensor;
-            sensor.name = cj.value("name", "cam" + std::to_string(i));
-            sensor.video_stream_index = cj.value("video_stream_index", int(i));
-            sensor.active = cj.value("active", true);
-            sensor.calibration = parseSingleCalibrationJson(cj, out.source + " [" + sensor.name + "]");
-            parseSensorExtrinsics(cj, sensor.R_sr, sensor.t_sr);
-            out.sensors.push_back(std::move(sensor));
+    std::optional<MultiCameraRigOptions> resolveMultiCameraRigCalibration(
+        const std::filesystem::path& path, const std::vector<std::filesystem::path>& videos,
+        bool* positional) {
+        if (path.empty())
+            return std::nullopt;
+        std::ifstream input(lfs::core::native_fs::native_path(path));
+        if (!input)
+            throw std::runtime_error(LOCF("capture.err_rig_open", core::path_to_utf8(path)));
+        const auto json = nlohmann::json::parse(input);
+        // Dual-fisheye and embedded rigs have their own calibration loader.
+        if (declaresCalibrationType(json, "schema", "lichtfeld-rig-v1"))
+            return std::nullopt;
+        const auto* sensors = rigSensors(json);
+        if (!isRigCalibration(sensors)) {
+            if (declaresCalibrationType(json, "rig_type", "multi_camera"))
+                throw std::invalid_argument(LOC("capture.err_rig_invalid"));
+            return std::nullopt;
         }
-        return out;
+        auto rig = parseRigCalibration(json, *sensors, path);
+        if (rig.sensors.size() != videos.size())
+            throw std::invalid_argument(LOCF("capture.err_rig_count", rig.sensors.size(), videos.size()));
+
+        // Keep videos in Capture order so clip indices retain their meaning.
+        std::vector<size_t> clip_for_sensor;
+        clip_for_sensor.reserve(videos.size());
+        bool any_match = false;
+        for (size_t i = 0; i < rig.sensors.size(); ++i) {
+            const auto& name = rig.sensors[i].name;
+            size_t match = videos.size();
+            for (size_t clip = 0; clip < videos.size(); ++clip) {
+                if (name != core::path_to_utf8(videos[clip].filename()) &&
+                    name != core::path_to_utf8(videos[clip].stem()))
+                    continue;
+                if (match != videos.size())
+                    throw std::invalid_argument(LOCF("capture.err_rig_duplicate", name));
+                match = clip;
+                any_match = true;
+            }
+            clip_for_sensor.push_back(match);
+        }
+        const bool use_position = !any_match;
+        if (positional)
+            *positional = use_position;
+        if (use_position)
+            return rig;
+
+        auto ordered = rig;
+        std::vector<bool> assigned(videos.size(), false);
+        for (size_t i = 0; i < clip_for_sensor.size(); ++i) {
+            const size_t clip = clip_for_sensor[i];
+            if (clip == videos.size() || assigned[clip])
+                throw std::invalid_argument(LOCF("capture.err_rig_match", rig.sensors[i].name));
+            assigned[clip] = true;
+            ordered.sensors[clip] = std::move(rig.sensors[i]);
+            if (rig.single_lens == static_cast<int>(i))
+                ordered.single_lens = static_cast<int>(clip);
+        }
+        return ordered;
     }
 } // namespace lfs::slam
