@@ -14,6 +14,7 @@
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace lfs::slam::engine {
@@ -22,7 +23,8 @@ namespace lfs::slam::engine {
     // Supports:
     //  1. Monocular cameras (Pinhole, RadialTangential, or Fisheye), optionally multi-video with
     //     multiple distinct monocular calibrations.
-    //  2. Calibrated dual-fisheye rigs (fromRig, 2 sensors using rig::LensCalibration).
+    //  2. Calibrated dual-fisheye rigs (fromRig / fromRigBodies, 2 sensors per physical body
+    //     using rig::LensCalibration; body b owns sensors {2*b, 2*b + 1}).
     //  3. Arbitrary N-camera rigid rigs (fromMultiCameraRig, N >= 1 synchronized lenses with
     //     per-sensor intrinsics and rigid extrinsics p_sensor = R_sr * p_rig + t_sr) solving one
     //     joint rigid rig pose per timestamp.
@@ -68,12 +70,12 @@ namespace lfs::slam::engine {
             };
             auto matches = [&](const Calibration& existing) {
                 return existing.model == cal.model && existing.width == cal.width &&
-                       existing.height == cal.height && approx(existing.fx, cal.fx) &&
-                       approx(existing.fy, cal.fy) && approx(existing.cx, cal.cx) &&
-                       approx(existing.cy, cal.cy) && approx(existing.p1, cal.p1) &&
-                       approx(existing.p2, cal.p2) && approx(existing.k[0], cal.k[0]) &&
-                       approx(existing.k[1], cal.k[1]) && approx(existing.k[2], cal.k[2]) &&
-                       approx(existing.k[3], cal.k[3]);
+                       existing.height == cal.height && existing.device_serial == cal.device_serial &&
+                       approx(existing.fx, cal.fx) && approx(existing.fy, cal.fy) &&
+                       approx(existing.cx, cal.cx) && approx(existing.cy, cal.cy) &&
+                       approx(existing.p1, cal.p1) && approx(existing.p2, cal.p2) &&
+                       approx(existing.k[0], cal.k[0]) && approx(existing.k[1], cal.k[1]) &&
+                       approx(existing.k[2], cal.k[2]) && approx(existing.k[3], cal.k[3]);
             };
             const size_t count = mono_count_.load(std::memory_order_acquire);
             for (size_t i = 0; i < count; ++i) {
@@ -132,24 +134,40 @@ namespace lfs::slam::engine {
         }
 
         static CameraModel fromRig(const rig::RigFrontendOptions& rig_opts) {
+            return fromRigBodies({rig_opts});
+        }
+
+        // Constructs a multi-body dual-fisheye rig model where each physical body b owns
+        // sensors {2*b, 2*b + 1} with independent intrinsics and inter-lens extrinsics.
+        static CameraModel fromRigBodies(const std::vector<rig::RigFrontendOptions>& bodies) {
+            if (bodies.empty())
+                throw std::invalid_argument("Dual-fisheye rig requires at least one camera body");
+            if (bodies.size() > 127)
+                throw std::invalid_argument("Multi-body dual-fisheye rig supports at most 127 bodies");
             CameraModel m;
             m.is_rig_ = true;
             m.multi_camera_rig_ = false;
-            m.sensor_count_ = 2;
-            m.rig_ = rig_opts;
-            m.resizeSensorStorage(2);
-            for (unsigned s = 0; s < 2; ++s) {
-                const auto& cam = rig_opts.cameras[s];
-                m.width_[s] = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
-                m.height_[s] = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
-                const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
-                const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
-                m.focal_[s] = std::max(100.0, 0.5 * (fx + fy));
-                m.R_sr_[s] = cam.R_sr;
-                m.t_sr_[s] = cam.t_sr;
-                m.sensor_origin_in_rig_[s] = -cam.R_sr.transpose() * cam.t_sr;
-                m.sensor_active_[s] = rig_opts.uses_camera(s);
-                m.rig_valid_[s] = cam.calibration.valid() && cam.image.valid();
+            m.sensor_count_ = static_cast<unsigned>(bodies.size() * 2u);
+            m.rig_ = bodies[0];
+            m.rig_bodies_ = bodies;
+            m.rig_valid_.assign(m.sensor_count_, false);
+            m.resizeSensorStorage(m.sensor_count_);
+            for (size_t b = 0; b < bodies.size(); ++b) {
+                const auto& rig_opts = bodies[b];
+                for (unsigned lens = 0; lens < 2; ++lens) {
+                    const unsigned s = static_cast<unsigned>(b * 2u + lens);
+                    const auto& cam = rig_opts.cameras[lens];
+                    m.width_[s] = cam.image.output_width > 0 ? cam.image.output_width : rig_opts.processing_width_per_camera;
+                    m.height_[s] = cam.image.output_height > 0 ? cam.image.output_height : rig_opts.processing_height_per_camera;
+                    const double fx = std::abs(cam.calibration.camera_matrix(0, 0) * cam.image.scale_x);
+                    const double fy = std::abs(cam.calibration.camera_matrix(1, 1) * cam.image.scale_y);
+                    m.focal_[s] = std::max(100.0, 0.5 * (fx + fy));
+                    m.R_sr_[s] = cam.R_sr;
+                    m.t_sr_[s] = cam.t_sr;
+                    m.sensor_origin_in_rig_[s] = -cam.R_sr.transpose() * cam.t_sr;
+                    m.sensor_active_[s] = rig_opts.uses_camera(lens);
+                    m.rig_valid_[s] = cam.calibration.valid() && cam.image.valid();
+                }
             }
             return m;
         }
@@ -181,9 +199,120 @@ namespace lfs::slam::engine {
             return m;
         }
 
+        // Returns a copy of this multi-camera rig model whose per-sensor extrinsics are set to
+        // identity while preserving every sensor's intrinsics, bounds, and monotonic limits.
+        // Used when solving per-sensor poses T_cw(t, s) directly in soft-rig refinement.
+        [[nodiscard]] CameraModel withIdentityRigExtrinsics() const {
+            CameraModel m = *this;
+            for (unsigned s = 0; s < m.sensor_count_; ++s) {
+                m.R_sr_[s] = Eigen::Matrix3d::Identity();
+                m.t_sr_[s] = Eigen::Vector3d::Zero();
+                m.sensor_origin_in_rig_[s] = Eigen::Vector3d::Zero();
+                if (m.multi_camera_rig_ && s < m.multi_rig_.sensors.size()) {
+                    m.multi_rig_.sensors[s].R_sr = Eigen::Matrix3d::Identity();
+                    m.multi_rig_.sensors[s].t_sr = Eigen::Vector3d::Zero();
+                }
+            }
+            return m;
+        }
+
+        void setMultiCameraRigExtrinsics(const unsigned s, const Eigen::Matrix3d& R_sr, const Eigen::Vector3d& t_sr) {
+            if (!multi_camera_rig_ || s >= sensor_count_ || s >= multi_rig_.sensors.size())
+                return;
+            if (!R_sr.allFinite() || !t_sr.allFinite())
+                return;
+            R_sr_[s] = R_sr;
+            t_sr_[s] = t_sr;
+            sensor_origin_in_rig_[s] = -R_sr.transpose() * t_sr;
+            multi_rig_.sensors[s].R_sr = R_sr;
+            multi_rig_.sensors[s].t_sr = t_sr;
+        }
+
+        [[nodiscard]] const Calibration& multiCameraSensorCalibration(const unsigned s) const {
+            return multi_rig_.sensors.at(s).calibration;
+        }
+
+        void setMultiCameraSensorCalibration(const unsigned s, const Calibration& cal) {
+            if (!multi_camera_rig_ || s >= sensor_count_ || s >= multi_rig_.sensors.size())
+                return;
+            if (!std::isfinite(cal.fx) || !std::isfinite(cal.fy) || !(cal.fx > 10.0) || !(cal.fy > 10.0) ||
+                !std::isfinite(cal.cx) || !std::isfinite(cal.cy))
+                return;
+            multi_rig_.sensors[s].calibration = cal;
+            width_[s] = cal.width;
+            height_[s] = cal.height;
+            focal_[s] = std::max(100.0, 0.5 * (cal.fx + cal.fy));
+            if (s < multi_rig_limits_.size())
+                multi_rig_limits_[s] = computeMonotonicLimit(cal);
+        }
+
+        // Converts a multi-camera rig into a non-rig multi-camera model preserving exact 0..N-1
+        // sensor slots without deduplicating identical calibrations, enabling joint per-sensor
+        // pose + intrinsics BA in optimizeBundleAdjustment.
+        [[nodiscard]] CameraModel asPerSensorMonoModel() const {
+            if (!multi_camera_rig_ || sensor_count_ == 0 || multi_rig_.sensors.empty())
+                return withIdentityRigExtrinsics();
+            CameraModel m;
+            m.is_rig_ = false;
+            m.multi_camera_rig_ = false;
+            m.sensor_count_ = 1;
+            m.resizeSensorStorage(1);
+            const size_t n = std::min<size_t>(sensor_count_, kMaxMonoCameras);
+            m.mono_cameras_.resize(kMaxMonoCameras);
+            m.mono_initial_cameras_.resize(kMaxMonoCameras);
+            m.mono_limits_.resize(kMaxMonoCameras, 16.0);
+            for (size_t s = 0; s < n; ++s) {
+                const auto& cal = multi_rig_.sensors[s].calibration;
+                m.mono_cameras_[s] = cal;
+                m.mono_initial_cameras_[s] = cal;
+                m.mono_limits_[s] = computeMonotonicLimit(cal);
+            }
+            m.mono_ = m.mono_cameras_[0];
+            m.mono_limit_ = m.mono_limits_[0];
+            m.width_[0] = m.mono_.width;
+            m.height_[0] = m.mono_.height;
+            m.focal_[0] = std::max(100.0, 0.5 * (m.mono_.fx + m.mono_.fy));
+            m.mono_count_.store(n, std::memory_order_release);
+            return m;
+        }
+
         [[nodiscard]] bool isRig() const { return is_rig_; }
         [[nodiscard]] bool isMultiCameraRig() const { return is_rig_ && multi_camera_rig_; }
         [[nodiscard]] unsigned sensorCount() const { return sensor_count_; }
+        [[nodiscard]] size_t rigBodyCount() const { return (is_rig_ && !multi_camera_rig_) ? rig_bodies_.size() : 0u; }
+        [[nodiscard]] const rig::RigFrontendOptions& rigBodyOptions(const size_t body_index) const {
+            return rig_bodies_.at(body_index);
+        }
+        [[nodiscard]] size_t rigBodyIndex(const unsigned s) const {
+            return (is_rig_ && !multi_camera_rig_ && s < sensor_count_) ? (s / 2u) : 0u;
+        }
+        [[nodiscard]] bool sameRigidBody(const unsigned s1, const unsigned s2) const {
+            if (!is_rig_ || s1 >= sensor_count_ || s2 >= sensor_count_)
+                return false;
+            return multi_camera_rig_ || (s1 / 2u) == (s2 / 2u);
+        }
+        [[nodiscard]] std::pair<unsigned, unsigned> activeSensorRange(const uint8_t camera_or_body_index) const {
+            if (!is_rig_) {
+                const unsigned s = unsigned(camera_or_body_index);
+                return {s, s + 1u};
+            }
+            if (multi_camera_rig_ || rig_bodies_.size() <= 1)
+                return {0u, sensor_count_};
+            const size_t b = std::min<size_t>(camera_or_body_index, rig_bodies_.size() - 1);
+            const unsigned base = static_cast<unsigned>(b * 2u);
+            return {base, std::min(sensor_count_, base + 2u)};
+        }
+        [[nodiscard]] unsigned primarySensor(const uint8_t camera_or_body_index) const {
+            const auto [s_begin, s_end] = activeSensorRange(camera_or_body_index);
+            for (unsigned s = s_begin; s < s_end; ++s) {
+                if (usesSensor(s))
+                    return s;
+            }
+            return s_begin;
+        }
+        [[nodiscard]] unsigned effectiveSensor(unsigned obs_sensor, uint8_t mono_camera_index) const {
+            return is_rig_ ? obs_sensor : unsigned(mono_camera_index);
+        }
         [[nodiscard]] size_t monoCameraCount() const { return is_rig_ ? 0 : mono_count_.load(std::memory_order_acquire); }
         [[nodiscard]] bool usesSensor(unsigned s) const {
             return is_rig_ ? (s < sensor_count_ && s < sensor_active_.size() && sensor_active_[s])
@@ -207,7 +336,7 @@ namespace lfs::slam::engine {
             return sensor_origin_in_rig_[is_rig_ ? s : 0u];
         }
         [[nodiscard]] double baseline(unsigned s1, unsigned s2) const {
-            if (!is_rig_ || s1 >= sensor_count_ || s2 >= sensor_count_)
+            if (!sameRigidBody(s1, s2))
                 return 0.0;
             return (sensor_origin_in_rig_[s1] - sensor_origin_in_rig_[s2]).norm();
         }
@@ -219,18 +348,47 @@ namespace lfs::slam::engine {
                 if (!usesSensor(i))
                     continue;
                 for (unsigned j = i + 1; j < sensor_count_; ++j) {
-                    if (!usesSensor(j))
+                    if (!usesSensor(j) || !sameRigidBody(i, j))
                         continue;
                     best = std::max(best, (sensor_origin_in_rig_[i] - sensor_origin_in_rig_[j]).norm());
                 }
             }
             return best;
         }
+        // True when an N-camera rig has >= 2 active sensors on the same rigid body whose optical
+        // axes share an overlapping forward viewing hemisphere (dot(z_i, z_j) > 0.15, i.e. < ~81 deg),
+        // such as stereo pairs or fanned multi-camera rigs. Back-to-back 360 dual-fisheye
+        // rigs (~180 deg apart) return false even across multiple physical bodies so full-sphere
+        // cross-body descriptor matching is preserved.
+        [[nodiscard]] bool hasOverlappingRigSensors() const {
+            if (!is_rig_ || sensor_count_ < 2)
+                return false;
+            for (unsigned i = 0; i < sensor_count_; ++i) {
+                if (!usesSensor(i))
+                    continue;
+                const Eigen::Vector3d zi = R_sr_[i].row(2).transpose();
+                for (unsigned j = i + 1; j < sensor_count_; ++j) {
+                    if (!usesSensor(j) || !sameRigidBody(i, j))
+                        continue;
+                    const Eigen::Vector3d zj = R_sr_[j].row(2).transpose();
+                    if (zi.dot(zj) > 0.15)
+                        return true;
+                }
+            }
+            return false;
+        }
         [[nodiscard]] const Calibration& monoCalibration(unsigned s = 0) const {
             if (is_rig_ && multi_camera_rig_ && s < multi_rig_.sensors.size())
                 return multi_rig_.sensors[s].calibration;
             if (s < mono_count_.load(std::memory_order_acquire))
                 return mono_cameras_[s];
+            return mono_;
+        }
+        [[nodiscard]] const Calibration& monoInitialCalibration(unsigned s = 0) const {
+            if (is_rig_ && multi_camera_rig_ && s < multi_rig_.sensors.size())
+                return multi_rig_.sensors[s].calibration;
+            if (s < mono_count_.load(std::memory_order_acquire) && s < mono_initial_cameras_.size())
+                return mono_initial_cameras_[s];
             return mono_;
         }
         [[nodiscard]] const rig::RigFrontendOptions& rigOptions() const { return rig_; }
@@ -244,6 +402,10 @@ namespace lfs::slam::engine {
             return true;
         }
 
+        [[nodiscard]] bool supportsWideHemisphere(unsigned s = 0) const {
+            return !is_rig_ && monoCalibration(s).supportsWideHemisphere();
+        }
+
         // Minimum cosine of bearing angle to consider a point in front of sensor.
         [[nodiscard]] double minViewingCosine(unsigned s = 0) const {
             if (!is_rig_)
@@ -251,6 +413,9 @@ namespace lfs::slam::engine {
             if (multi_camera_rig_)
                 return isFisheye(s) ? 0.05 : 0.15;
             return -0.35;
+        }
+        [[nodiscard]] double monotonicLimitForSensor(unsigned s = 0) const {
+            return monotonicLimit(s);
         }
 
         // Unproject pixel in sensor s to unit bearing vector in sensor s frame.
@@ -268,7 +433,9 @@ namespace lfs::slam::engine {
                     return std::nullopt;
                 return out / n;
             }
-            const auto& cam = rig_.cameras[s];
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
+                return std::nullopt;
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             return rig::unproject(cam.calibration, pixel, cam.image, cam.inverse_branch);
         }
 
@@ -297,9 +464,9 @@ namespace lfs::slam::engine {
             if (!is_rig_ || multi_camera_rig_) {
                 return projectCalibration(monoCalibration(s), monotonicLimit(s), p_s, uv, check_bounds, margin);
             }
-            if (s >= 2 || !rig_valid_[s])
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_.cameras[s];
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -341,9 +508,9 @@ namespace lfs::slam::engine {
             }
 
             // Dual-fisheye LensCalibration rig projection & Jacobian.
-            if (s >= 2 || !rig_valid_[s])
+            if (s >= sensor_count_ || s >= rig_valid_.size() || !rig_valid_[s] || (s / 2u) >= rig_bodies_.size())
                 return false;
-            const auto& cam = rig_.cameras[s];
+            const auto& cam = rig_bodies_[s / 2u].cameras[s % 2u];
             const double norm = p_s.norm();
             if (!(norm > 1e-6))
                 return false;
@@ -440,13 +607,14 @@ namespace lfs::slam::engine {
         }
 
         // Precomputes the strict monotonic projection boundary to prevent polynomial fold-back:
-        // - For Fisheye: maximum angle theta_max <= 1.54 rad where d(theta_d)/d(theta) > 0.05.
+        // - For Fisheye: maximum angle theta_max <= 1.85 rad (~106 deg half-FOV) where d(theta_d)/d(theta) > 0.05.
         // - For RadialTangential: maximum r_max^2 <= 16.0 where d(r * radial(r))/dr > 0.05.
         static double computeMonotonicLimit(const Calibration& cal) {
             if (cal.model == Calibration::Model::Fisheye) {
                 double best_th = 0.0;
-                constexpr double kHardMax = 1.54;
-                constexpr int kSteps = 308;
+                const bool wide = cal.supportsWideHemisphere();
+                const double kHardMax = wide ? 1.85 : 1.54;
+                const int kSteps = wide ? 370 : 308;
                 for (int i = 1; i <= kSteps; ++i) {
                     const double th = kHardMax * double(i) / double(kSteps);
                     const double t2 = th * th;
@@ -488,24 +656,56 @@ namespace lfs::slam::engine {
         static bool projectCalibration(const Calibration& cal, const double mono_limit,
                                        const Eigen::Vector3d& p_s,
                                        Eigen::Vector2d& uv, bool check_bounds, double margin) {
+            if (cal.supportsWideHemisphere()) {
+                const double x = p_s.x(), y = p_s.y(), z = p_s.z();
+                const double r_xy2 = x * x + y * y;
+                const double norm2 = r_xy2 + z * z;
+                if (!std::isfinite(norm2) || !(norm2 > 1e-12))
+                    return false;
+                const double r_xy = std::sqrt(r_xy2);
+                const double theta = std::atan2(r_xy, z);
+                if (!std::isfinite(theta) || theta > mono_limit)
+                    return false;
+                double dx = 0.0, dy = 0.0;
+                if (r_xy > 1e-8 * std::sqrt(norm2)) {
+                    const double t2 = theta * theta;
+                    const double td =
+                        theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                    const double scale = td / r_xy;
+                    dx = x * scale;
+                    dy = y * scale;
+                } else {
+                    if (!(z > 1e-8))
+                        return false;
+                    dx = x / z;
+                    dy = y / z;
+                }
+                uv.x() = dx * cal.fx + cal.cx;
+                uv.y() = dy * cal.fy + cal.cy;
+                if (!uv.allFinite())
+                    return false;
+                if (check_bounds) {
+                    return uv.x() >= margin && uv.x() <= double(cal.width) - 1.0 - margin &&
+                           uv.y() >= margin && uv.y() <= double(cal.height) - 1.0 - margin;
+                }
+                return true;
+            }
             if (p_s.z() <= 1e-6)
                 return false;
             const double inv_z = 1.0 / p_s.z();
             double dx = p_s.x() * inv_z;
             double dy = p_s.y() * inv_z;
             const double r2 = dx * dx + dy * dy;
-            if (cal.model == Calibration::Model::Fisheye) {
-                if (r2 > 1e-16) {
-                    const double r = std::sqrt(r2);
-                    const double theta = std::atan(r);
-                    if (theta > mono_limit)
-                        return false;
-                    const double t2 = theta * theta;
-                    const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
-                    const double scale = td / r;
-                    dx *= scale;
-                    dy *= scale;
-                }
+            if (cal.model == Calibration::Model::Fisheye && r2 > 1e-16) {
+                const double r = std::sqrt(r2);
+                const double theta = std::atan(r);
+                if (theta > mono_limit)
+                    return false;
+                const double t2 = theta * theta;
+                const double td = theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                const double scale = td / r;
+                dx *= scale;
+                dy *= scale;
             } else if (cal.model == Calibration::Model::RadialTangential) {
                 if (r2 > mono_limit)
                     return false;
@@ -530,6 +730,55 @@ namespace lfs::slam::engine {
                                                    const Eigen::Vector3d& p_s,
                                                    Eigen::Vector2d& uv, Eigen::Matrix<double, 2, 3>& J_s,
                                                    bool check_bounds) {
+            if (cal.supportsWideHemisphere()) {
+                const double x = p_s.x(), y = p_s.y(), z = p_s.z();
+                const double r_xy2 = x * x + y * y;
+                const double norm2 = r_xy2 + z * z;
+                if (!std::isfinite(norm2) || !(norm2 > 1e-12))
+                    return false;
+                const double norm = std::sqrt(norm2);
+                const double r_xy = std::sqrt(r_xy2);
+                const double theta = std::atan2(r_xy, z);
+                if (!std::isfinite(theta) || theta > mono_limit)
+                    return false;
+                Eigen::Matrix<double, 2, 3> J_n;
+                if (r_xy < 1e-8 * norm) {
+                    if (!(z > 1e-8))
+                        return false;
+                    const double inv_z = 1.0 / z;
+                    const double inv_z2 = inv_z * inv_z;
+                    uv.x() = cal.fx * (x * inv_z) + cal.cx;
+                    uv.y() = cal.fy * (y * inv_z) + cal.cy;
+                    J_n << inv_z, 0.0, -x * inv_z2,
+                        0.0, inv_z, -y * inv_z2;
+                } else {
+                    const double t2 = theta * theta;
+                    const double td =
+                        theta * (1.0 + t2 * (cal.k[0] + t2 * (cal.k[1] + t2 * (cal.k[2] + t2 * cal.k[3]))));
+                    const double dtd_dth =
+                        1.0 + t2 * (3.0 * cal.k[0] + t2 * (5.0 * cal.k[1] + t2 * (7.0 * cal.k[2] + t2 * 9.0 * cal.k[3])));
+                    const double inv_r_xy = 1.0 / r_xy;
+                    const double ux = x * inv_r_xy;
+                    const double uy = y * inv_r_xy;
+                    uv.x() = cal.fx * (td * ux) + cal.cx;
+                    uv.y() = cal.fy * (td * uy) + cal.cy;
+                    const double inv_norm2 = 1.0 / norm2;
+                    const Eigen::RowVector3d dth_dp(z * ux * inv_norm2, z * uy * inv_norm2, -r_xy * inv_norm2);
+                    const Eigen::RowVector3d dux_dp((uy * uy) * inv_r_xy, -(ux * uy) * inv_r_xy, 0.0);
+                    const Eigen::RowVector3d duy_dp(-(ux * uy) * inv_r_xy, (ux * ux) * inv_r_xy, 0.0);
+                    J_n.row(0) = (ux * dtd_dth) * dth_dp + td * dux_dp;
+                    J_n.row(1) = (uy * dtd_dth) * dth_dp + td * duy_dp;
+                }
+                J_s.row(0) = cal.fx * J_n.row(0);
+                J_s.row(1) = cal.fy * J_n.row(1);
+                if (!uv.allFinite() || !J_s.allFinite())
+                    return false;
+                if (check_bounds) {
+                    return uv.x() >= 0.0 && uv.x() <= double(cal.width) - 1.0 &&
+                           uv.y() >= 0.0 && uv.y() <= double(cal.height) - 1.0;
+                }
+                return true;
+            }
             if (p_s.z() <= 1e-6)
                 return false;
             const double x = p_s.x(), y = p_s.y(), z = p_s.z();
@@ -617,7 +866,8 @@ namespace lfs::slam::engine {
         std::vector<double> mono_limits_;
         CopyableAtomicSize mono_count_;
         rig::RigFrontendOptions rig_;
-        std::array<bool, 2> rig_valid_{false, false};
+        std::vector<rig::RigFrontendOptions> rig_bodies_;
+        std::vector<bool> rig_valid_;
         MultiCameraRigOptions multi_rig_;
         std::vector<double> multi_rig_limits_;
         std::vector<int> width_;

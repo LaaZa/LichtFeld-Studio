@@ -2739,10 +2739,12 @@ namespace lfs::slam {
                                          const bool optimize_intrinsics,
                                          RigSelfCalibrationReport* report,
                                          std::stop_token stop,
-                                         const bool factory_calibrated_priors) {
+                                         const bool factory_calibrated_priors,
+                                         const uint8_t body_index) {
         if (stop.stop_requested())
             return false;
 
+        const unsigned sensor_base = unsigned(body_index) * 2u;
         SelfCalibProblem problem;
         problem.cameras = cameras.cameras;
 
@@ -2753,7 +2755,8 @@ namespace lfs::slam {
             std::vector<uint32_t> alive_kfs;
             alive_kfs.reserve(map.keyframe_order.size());
             for (const uint32_t id : map.keyframe_order) {
-                if (const auto kf = map.getKeyframe(id); kf && !kf->erased)
+                if (const auto kf = map.getKeyframe(id);
+                    kf && !kf->erased && kf->mono_camera_index == body_index)
                     alive_kfs.push_back(id);
             }
             if (alive_kfs.size() < 6)
@@ -2803,13 +2806,14 @@ namespace lfs::slam {
                     if (!kf || oidx >= kf->observations.size())
                         continue;
                     const auto& o = kf->observations[oidx];
-                    if (o.sensor >= 2)
+                    if (o.sensor < sensor_base || o.sensor >= sensor_base + 2u)
                         continue;
-                    if (o.sensor == 0)
+                    const uint8_t local_lens = static_cast<uint8_t>(o.sensor - sensor_base);
+                    if (local_lens == 0)
                         seen0 = true;
                     else
                         seen1 = true;
-                    obs.push_back({pit->second, -1, o.sensor, o.pixel, 1.0});
+                    obs.push_back({pit->second, -1, local_lens, o.pixel, 1.0});
                 }
                 if (obs.size() < 2)
                     continue;
@@ -2961,15 +2965,37 @@ namespace lfs::slam {
         const auto after_res = optimizeRigSelfCalibrationBA(problem, opts);
 
         if (can_opt_intr) {
+            constexpr double kThetaRimMarginPx = 32.0;
+            std::array<double, 2> max_obs_r_nat{0.0, 0.0};
+            for (const auto& obs : problem.observations) {
+                if (obs.lens >= 2)
+                    continue;
+                const auto& cam = problem.cameras[obs.lens];
+                if (!cam.image.valid())
+                    continue;
+                const Eigen::Vector2d nat = cam.image.inverse(obs.pixel);
+                const Eigen::Vector2d c_nat(cam.calibration.camera_matrix(0, 2),
+                                            cam.calibration.camera_matrix(1, 2));
+                const double r = (nat - c_nat).norm();
+                if (std::isfinite(r))
+                    max_obs_r_nat[obs.lens] = std::max(max_obs_r_nat[obs.lens], r);
+            }
             for (unsigned s = 0; s < 2; ++s) {
                 auto& cal = problem.cameras[s].calibration;
                 const auto& prev_cal = cameras.cameras[s].calibration;
                 const double f_min = std::min(cal.camera_matrix(0, 0), cal.camera_matrix(1, 1));
                 const double prev_f = std::min(prev_cal.camera_matrix(0, 0), prev_cal.camera_matrix(1, 1));
-                const double r_nat =
-                    (factory_calibrated_priors ? 0.56 : 0.48) * double(std::max(cal.width, cal.height));
-                const double max_th = factory_calibrated_priors ? std::max(1.90, prev_cal.theta_max) : 2.02;
-                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, (r_nat + 16.0) / f_min, max_th);
+                if (!(f_min > 1.0)) {
+                    LOG_INFO("Post-SLAM rig calibration polish rejected (cam{} invalid focal f={:.3f})", s, f_min);
+                    return false;
+                }
+                const double default_r_nat =
+                    factory_calibrated_priors
+                        ? 0.56 * double(std::max(cal.width, cal.height))
+                        : 0.50 * double(std::min(cal.width, cal.height));
+                const double r_nat_limit = std::max(default_r_nat + 16.0, max_obs_r_nat[s] + kThetaRimMarginPx);
+                const double max_th = std::max(factory_calibrated_priors ? 1.90 : 2.02, prev_cal.theta_max);
+                cal.theta_max = computeMonotonicThetaMax4(cal.theta_polynomial, r_nat_limit / f_min, max_th);
                 const double min_th = factory_calibrated_priors ? std::min(1.50, prev_cal.theta_max * 0.90) : 1.65;
                 if (!cal.valid() || cal.theta_max < min_th ||
                     (prev_f > 10.0 && std::abs(f_min - prev_f) / prev_f > (factory_calibrated_priors ? 0.04 : 0.12))) {
@@ -3001,9 +3027,9 @@ namespace lfs::slam {
             const Eigen::AngleAxisd aa(cameras.cameras[1].R_sr);
             report->extrinsic_rotation_deg = aa.angle() * 180.0 / std::numbers::pi;
         }
-        LOG_INFO("Post-SLAM rig calibration polish: median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
+        LOG_INFO("Post-SLAM rig calibration polish (body {}): median reproj {:.3f}->{:.3f} px (cam0={:.3f}, cam1={:.3f}), "
                  "axis_angle={:.2f}deg, cam0 f=({:.1f},{:.1f}), cam1 f=({:.1f},{:.1f})",
-                 before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
+                 unsigned(body_index), before_med, after_med, after_res.median_reproj_px[0], after_res.median_reproj_px[1],
                  Eigen::AngleAxisd(cameras.cameras[1].R_sr).angle() * 180.0 / std::numbers::pi,
                  cameras.cameras[0].calibration.camera_matrix(0, 0),
                  cameras.cameras[0].calibration.camera_matrix(1, 1),

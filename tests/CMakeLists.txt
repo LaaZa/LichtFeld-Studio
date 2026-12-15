@@ -334,6 +334,12 @@ if(BUILD_VISUALIZER_TESTS)
     set_tests_properties(lichtfeld.rmlui_gpu PROPERTIES LABELS "gpu;ui" TIMEOUT 420
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     target_compile_features(lichtfeld_visualizer_tests PRIVATE cxx_std_23)
+    add_custom_command(TARGET lichtfeld_visualizer_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "${PROJECT_SOURCE_DIR}/src/visualizer/gui/resources/viewer"
+            "$<TARGET_FILE_DIR:lichtfeld_visualizer_tests>/resources/viewer"
+        COMMENT "Syncing HTML viewer resources for visualizer tests"
+    )
     target_include_directories(lichtfeld_visualizer_tests PRIVATE
         $<TARGET_PROPERTY:lfs_visualizer,INCLUDE_DIRECTORIES>
     )
@@ -378,7 +384,7 @@ if(BUILD_VISUALIZER_TESTS)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_test(
         NAME lichtfeld_visualizer_tests
-        COMMAND lichtfeld_visualizer_tests --gtest_filter=-CollisionJobsTest.*:TemporalAutoScheduleTest.*:AsyncSplatPayloadTest.*:CropVolumeSourceTest.*:DatasetEmbedIntegrationTest.*:ImportComparisonTest.*:ImportErrorTest.*:MainLoopSignalTest.*:PayloadRecaptureTest.*:ProjectSwitchErrorTest.*:SceneGenerationRenderPublicationTest.*:SelectionSubmodeTest.*:SequencerFrameDemandTest.*:SplatSimplifyCompletionTest.*:SplatSimplifyIdentityTest.*:StoredSessionRestoreTest.*:TrainerProjectWriterTest.*:ViewportAppearanceCorrectionTest.*:VisualizerImplResetTest.*:VisualizerPostWorkTest.*:VisualizerPostedWorkTest.*:CameraCreationSchemaTest.*:LoaderGeoreferenceTest.*:ProjectDocumentPerformanceGate.*:ProjectDocumentTest.*:SceneChapterAdapterTest.*:SfmObservationChapterTest.*:SpanStreambufTest.*:SplatChapterTest.*
+        COMMAND lichtfeld_visualizer_tests --gtest_filter=-McpSceneExportTest.*:CollisionJobsTest.*:TemporalAutoScheduleTest.*:AsyncSplatPayloadTest.*:CropVolumeSourceTest.*:DatasetEmbedIntegrationTest.*:ImportComparisonTest.*:ImportErrorTest.*:MainLoopSignalTest.*:PayloadRecaptureTest.*:ProjectSwitchErrorTest.*:SceneGenerationRenderPublicationTest.*:SelectionSubmodeTest.*:SequencerFrameDemandTest.*:SplatSimplifyCompletionTest.*:SplatSimplifyIdentityTest.*:StoredSessionRestoreTest.*:TrainerProjectWriterTest.*:ViewportAppearanceCorrectionTest.*:VisualizerImplResetTest.*:VisualizerPostWorkTest.*:VisualizerPostedWorkTest.*:CameraCreationSchemaTest.*:LoaderGeoreferenceTest.*:ProjectDocumentPerformanceGate.*:ProjectDocumentTest.*:SceneChapterAdapterTest.*:SfmObservationChapterTest.*:SpanStreambufTest.*:SplatChapterTest.*
     )
     set_tests_properties(lichtfeld_visualizer_tests PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
@@ -388,6 +394,10 @@ if(BUILD_VISUALIZER_TESTS)
         --gtest_filter=TemporalAutoScheduleTest.*)
     set_tests_properties(lichtfeld.temporal_auto_schedule_gpu PROPERTIES
         LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.mcp_scene_export_gpu COMMAND lichtfeld_visualizer_tests
+        --gtest_filter=McpSceneExportTest.*)
+    set_tests_properties(lichtfeld.mcp_scene_export_gpu PROPERTIES
+        LABELS "gpu;mcp" TIMEOUT 150 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_test(NAME lichtfeld.collision_jobs_gpu COMMAND lichtfeld_visualizer_tests --gtest_filter=CollisionJobsTest.*:VisualizerImplResetTest.StartupRecoveryScansRootAndProjectLocationScratch)
     add_test(NAME lichtfeld.collision_archive COMMAND lichtfeld_visualizer_tests --gtest_filter=ProjectDocumentTest.SaveAsAtomicallyRebindsAndPreservesUnloadedPayloads:ProjectDocumentTest.PhaseAFailureInjectionLeavesEveryLiveSceneByteUntouched:ProjectDocumentTest.TrainingAutosaveRecoveryPreservesInactiveParameterSlotsAndBindings:VisualizerImplResetTest.ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable)
     set_tests_properties(lichtfeld.collision_archive PROPERTIES LABELS "cpu;collision" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -1068,7 +1078,8 @@ set(TEST_FILES
     test_llmdet_backbones.cpp
     test_weight_file_paths.cpp
     test_model_cache.cpp
-    test_moge.cpp
+    test_da3.cpp
+    test_anycalib.cpp
     test_lpips.cpp
     test_sam2.cpp
     test_video_masking.cpp
@@ -2510,7 +2521,7 @@ if(TARGET lfs_slam)
 
     add_executable(slam_live_export_tests test_slam_live_export.cpp test_main.cpp)
     target_include_directories(slam_live_export_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
+    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam lfs_video GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
     target_compile_features(slam_live_export_tests PRIVATE cxx_std_23)
     add_test(NAME slam_live_export_tests COMMAND $<TARGET_FILE:slam_live_export_tests> --gtest_color=no)
     set_tests_properties(slam_live_export_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;live" TIMEOUT 300)

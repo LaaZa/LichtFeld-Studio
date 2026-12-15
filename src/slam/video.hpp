@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "calibration.hpp"
 #include <chrono>
 #include <core/tensor.hpp>
 #include <cstdint>
@@ -66,6 +67,7 @@ namespace lfs::slam {
         // streams are ambiguous and disable attitude ingestion until one is
         // selected explicitly.
         std::optional<int> attitude_stream_index{};
+        bool read_motion_metadata = true;
         std::function<void(const VideoMetadataPacket&)> metadata_callback{};
     };
 
@@ -202,7 +204,11 @@ namespace lfs::slam {
         // minimum_timestamp once that deadline expires. Exact callers omit it.
         bool next(VideoFrame& frame, double minimum_timestamp,
                   std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
-        void seek(double timestamp); // Offline image sampling; resets attitude history.
+        void seek(double timestamp);
+        // Seek directly to the container's IDR keyframe preceding `target_timestamp` when that
+        // keyframe lies strictly ahead of `current_timestamp` (avoiding linear decode of wasted
+        // intermediate GOPs) or when moving backward. Returns true if a seek was performed.
+        bool seekForTarget(double current_timestamp, double target_timestamp); // Offline image sampling; resets attitude history.
         int width() const;
         int height() const;
         int sourceWidth() const;
@@ -237,5 +243,23 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
+        std::stop_token stop = {});
+
+    struct AutoCircularFisheyeProbeResult {
+        CircularFisheyeDetection detection;
+        Calibration calibration;    // Native-resolution auto circular fisheye calibration.
+        core::Tensor tracking_mask; // [tracking_h, tracking_w] uint8 CPU binary valid mask.
+        core::Tensor native_mask;   // [native_h, native_w] uint8 CPU binary valid mask.
+    };
+
+    // Probes up to 3 low-resolution frames from a video/sequence when no explicit or metadata
+    // calibration is present, returning an auto-estimated OPENCV_FISHEYE calibration plus tracking
+    // and native circular aperture masks if a single-lens circular fisheye disk is detected.
+    [[nodiscard]] std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(
+        const std::filesystem::path& path,
+        const VideoOptions& video_options,
+        const Calibration& fallback_cal,
+        int tracking_width,
+        int tracking_height,
         std::stop_token stop = {});
 } // namespace lfs::slam

@@ -1262,12 +1262,17 @@ namespace {
             constexpr std::string_view kSlamCalibrationCaptureError =
                 "ERROR: --slam-calibration requires a SLAM capture --data-path";
 
-            auto resolve_slam_calibration_arg = [&]() -> std::expected<std::filesystem::path, std::string> {
+            auto resolve_slam_calibration_arg = [&]() -> lfs::Result<std::filesystem::path> {
                 const auto calib_path = absolute_input_path(::args::get(slam_calibration));
                 if (!lfs::core::is_slam_calibration_json(calib_path)) {
-                    return std::unexpected(std::format(
-                        "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
-                        lfs::core::path_to_utf8(calib_path)));
+                    return lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Core,
+                        .user_message = std::format(
+                            "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
+                            lfs::core::path_to_utf8(calib_path)),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    });
                 }
                 return calib_path;
             };
@@ -1307,7 +1312,7 @@ namespace {
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();
                     if (!calib_path)
-                        return std::unexpected(calib_path.error());
+                        return std::unexpected(std::string(calib_path.error().user_message()));
                     params.slam_calibration = *calib_path;
                 }
                 if (slam_floorplan) {
@@ -1615,7 +1620,7 @@ namespace {
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();
                     if (!calib_path)
-                        return std::unexpected(calib_path.error());
+                        return std::unexpected(std::string(calib_path.error().user_message()));
                     params.slam_calibration = *calib_path;
                 }
                 if (has_output_path) {
@@ -2619,7 +2624,7 @@ namespace {
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "\n";
 
-    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with MoGe-3\n";
+    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with DA3\n";
     constexpr const char* PREPROCESS_HELP_FOOTER =
         "\n"
         "EXAMPLES:\n"
@@ -2637,7 +2642,7 @@ namespace {
         "  The auto-downloaded default model is SHA-256 verified before use.\n"
         "\n"
         "INFERENCE:\n"
-        "  Native in-tree MoGe-3 (CUDA) using verified .lfw weights.\n"
+        "  Native in-tree DA3METRIC-LARGE (CUDA) using verified .lfw weights.\n"
         "  --inference-backend accepts native (default; auto is an alias).\n"
         "\n";
 
@@ -3246,7 +3251,7 @@ Evaluation options:
                 {"auto", param::InferenceBackend::Native},
                 {"native", param::InferenceBackend::Native}});
         ::args::ValueFlag<int> max_side(parser, "pixels", "Inference longest side, rounded to /14 (default: 518; 0 disables resize)", {"max-side"});
-        ::args::ValueFlag<std::int64_t> num_tokens(parser, "tokens", "MoGe dynamic-token input when present (default: 1800)", {"num-tokens"});
+        ::args::ValueFlag<std::int64_t> num_tokens(parser, "tokens", "DA3 dynamic-token input when present (default: 972)", {"num-tokens"});
         ::args::ValueFlag<int> threads(parser, "count", "Host worker threads for image load/encode (default: all available cores)", {"threads"});
         ::args::ValueFlag<int> png_compression(parser, "level", "PNG compression level 0-9 (default: 6; 0 is fastest/largest)", {"png-compression"});
         ::args::ValueFlag<int> bit_depth(parser, "bits", "Output PNG bit depth, 8 or 16 (default: 16; 8-bit depth priors quantize visibly)", {"bit-depth"});

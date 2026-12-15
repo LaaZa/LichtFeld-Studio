@@ -50,6 +50,12 @@ namespace lfs::training {
         constexpr int kParallaxBins = kParallaxAzBins * kParallaxElBins;
         constexpr int kParallaxMaxWidth = 128;
         constexpr size_t kParallaxMaxTrainImgs = 400;
+        // Minimum mean resultant length of camera -Y_cam vectors to trust mean_up.
+        // Vertical nadir/zenith rigs spin -Y_cam horizontally so their average cancels to pitch noise.
+        constexpr double kMinCameraUpCoherence = 0.35;
+        constexpr double kMinOpticalAxisDominance = 0.70;
+        constexpr double kLeveledUpAlignmentCos = 0.90;
+        constexpr double kMinOneSidedForwardCoherence = 0.50;
 
         [[nodiscard]] constexpr int coefficient_count(const int degree) { return (degree + 1) * (degree + 1); }
 
@@ -58,6 +64,64 @@ namespace lfs::training {
             glm::dvec3 e2{0.0, 0.0, 1.0};
             glm::dvec3 u{0.0, -1.0, 0.0};
         };
+
+        [[nodiscard]] std::pair<glm::dvec3, double> dominant_symmetric_axis(std::array<std::array<double, 3>, 3> a) {
+            std::array<std::array<double, 3>, 3> v{{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+            for (int sweep = 0; sweep < 15; ++sweep) {
+                for (int p = 0; p < 3; ++p) {
+                    for (int q = p + 1; q < 3; ++q) {
+                        const double apq = a[p][q];
+                        if (std::abs(apq) <= 1e-15)
+                            continue;
+                        const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                        const double t = (tau >= 0.0 ? 1.0 : -1.0) / (std::abs(tau) + std::sqrt(1.0 + tau * tau));
+                        const double c = 1.0 / std::sqrt(1.0 + t * t);
+                        const double s = t * c;
+                        const double app = a[p][p] - t * apq;
+                        const double aqq = a[q][q] + t * apq;
+                        a[p][p] = app;
+                        a[q][q] = aqq;
+                        a[p][q] = a[q][p] = 0.0;
+                        for (int r = 0; r < 3; ++r) {
+                            if (r != p && r != q) {
+                                const double arp = a[r][p];
+                                const double arq = a[r][q];
+                                a[r][p] = a[p][r] = c * arp - s * arq;
+                                a[r][q] = a[q][r] = s * arp + c * arq;
+                            }
+                            const double vrp = v[r][p];
+                            const double vrq = v[r][q];
+                            v[r][p] = c * vrp - s * vrq;
+                            v[r][q] = s * vrp + c * vrq;
+                        }
+                    }
+                }
+            }
+            int best = 0;
+            if (a[1][1] > a[best][best])
+                best = 1;
+            if (a[2][2] > a[best][best])
+                best = 2;
+            glm::dvec3 axis(v[0][best], v[1][best], v[2][best]);
+            const double norm = glm::length(axis);
+            if (!(norm > 1e-12) || !std::isfinite(norm))
+                return {glm::dvec3(kDefaultUpAxis[0], kDefaultUpAxis[1], kDefaultUpAxis[2]), 0.0};
+            return {axis / norm, a[best][best]};
+        }
+
+        [[nodiscard]] bool is_better_sky_fit(const ParallaxFitSummary& cand, const ParallaxFitSummary& base) {
+            if (cand.closed_scene != base.closed_scene)
+                return !cand.closed_scene;
+            if (cand.closed_scene)
+                return false;
+            if (cand.narrow_sky != base.narrow_sky)
+                return !cand.narrow_sky;
+            if (std::abs(cand.stage2_sky_fraction - base.stage2_sky_fraction) > 0.01f)
+                return cand.stage2_sky_fraction > base.stage2_sky_fraction;
+            if (std::abs(cand.stage1_sky_fraction - base.stage1_sky_fraction) > 0.01f)
+                return cand.stage1_sky_fraction > base.stage1_sky_fraction;
+            return false;
+        }
 
         [[nodiscard]] UpFrame build_up_frame(const glm::dvec3& raw_up) {
             const double norm = glm::length(raw_up);
@@ -603,20 +667,6 @@ namespace lfs::training {
             return selected;
         }
 
-        [[nodiscard]] std::pair<UpFrame, double> compute_orbit_frame(
-            const std::vector<glm::dvec3>& centers, const glm::dvec3& mean_up) {
-            double r_orb = 0.0;
-            if (!centers.empty()) {
-                glm::dvec3 centroid(0.0);
-                for (const auto& c : centers)
-                    centroid += c;
-                centroid /= static_cast<double>(centers.size());
-                for (const auto& c : centers)
-                    r_orb = std::max(r_orb, glm::length(c - centroid));
-            }
-            return {build_up_frame(mean_up), r_orb};
-        }
-
         [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
             const int model = camera.is_undistort_prepared()
@@ -713,30 +763,98 @@ namespace lfs::training {
     ParallaxFitSummary BackgroundSH::fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views) {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<glm::dvec3> centers;
-        glm::dvec3 mean_up(0.0);
+        glm::dvec3 sum_up(0.0);
+        glm::dvec3 sum_fwd(0.0);
+        std::array<std::array<double, 3>, 3> fwd_scatter{{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}}};
+        size_t valid_views = 0;
         for (const auto& v : views) {
             if (v.width <= 0 || v.height <= 0 || v.rgb_hwc.size() < static_cast<size_t>(v.width * v.height * 3))
                 continue;
             centers.emplace_back(v.cam_center[0], v.cam_center[1], v.cam_center[2]);
-            mean_up += glm::dvec3(-v.rotation_w2c[3], -v.rotation_w2c[4], -v.rotation_w2c[5]);
+            glm::dvec3 cam_up(-v.rotation_w2c[3], -v.rotation_w2c[4], -v.rotation_w2c[5]);
+            if (const double n = glm::length(cam_up); n > 1e-8 && std::isfinite(n))
+                sum_up += cam_up / n;
+            glm::dvec3 cam_fwd(v.rotation_w2c[6], v.rotation_w2c[7], v.rotation_w2c[8]);
+            if (const double n = glm::length(cam_fwd); n > 1e-8 && std::isfinite(n)) {
+                cam_fwd /= n;
+                sum_fwd += cam_fwd;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        fwd_scatter[r][c] += cam_fwd[r] * cam_fwd[c];
+            }
+            ++valid_views;
         }
 
-        const auto [frame, r_orb] = compute_orbit_frame(centers, mean_up);
+        double r_orb = 0.0;
+        if (!centers.empty()) {
+            glm::dvec3 centroid(0.0);
+            for (const auto& c : centers)
+                centroid += c;
+            centroid /= static_cast<double>(centers.size());
+            for (const auto& c : centers)
+                r_orb = std::max(r_orb, glm::length(c - centroid));
+        }
+
+        const auto selected = select_parallax_indices(views.size());
+        const auto evaluate_frame = [&](const UpFrame& candidate_frame) {
+            std::vector<CameraBinSummary> summaries(selected.size());
+            for (size_t idx = 0; idx < selected.size(); ++idx) {
+                const auto& v = views[selected[idx]];
+                if (v.width <= 0 || v.height <= 0 || v.rgb_hwc.size() < static_cast<size_t>(v.width * v.height * 3))
+                    continue;
+                summaries[idx] = bin_single_view(
+                    v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
+                    v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, v.rgb_hwc.data(), candidate_frame);
+            }
+            return solve_parallax_bins(summaries, candidate_frame, r_orb, degree_);
+        };
+
+        const double up_coherence = valid_views > 0 ? glm::length(sum_up) / static_cast<double>(valid_views) : 0.0;
+        UpFrame frame{};
+        ParallaxFitSolveResult solved{};
+        if (valid_views > 0 && up_coherence >= kMinCameraUpCoherence) {
+            frame = build_up_frame(sum_up);
+            solved = evaluate_frame(frame);
+        } else {
+            const glm::dvec3 default_up(kDefaultUpAxis[0], kDefaultUpAxis[1], kDefaultUpAxis[2]);
+            glm::dvec3 axis = default_up;
+            if (valid_views > 0) {
+                const double inv_n = 1.0 / static_cast<double>(valid_views);
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        fwd_scatter[r][c] *= inv_n;
+                const auto [opt_axis, opt_lambda] = dominant_symmetric_axis(fwd_scatter);
+                if (opt_lambda >= kMinOpticalAxisDominance &&
+                    std::abs(glm::dot(opt_axis, default_up)) < kLeveledUpAlignmentCos) {
+                    axis = opt_axis;
+                }
+                const double fwd_coherence = glm::length(sum_fwd) * inv_n;
+                if (fwd_coherence > kMinOneSidedForwardCoherence) {
+                    if (glm::dot(axis, sum_fwd) > 0.0)
+                        axis = -axis;
+                } else {
+                    const double d_def = glm::dot(axis, default_up);
+                    if (d_def < -1e-6 || (std::abs(d_def) <= 1e-6 && axis.z < 0.0))
+                        axis = -axis;
+                }
+            }
+
+            const UpFrame frame_pos = build_up_frame(axis);
+            auto solved_pos = evaluate_frame(frame_pos);
+            const UpFrame frame_neg = build_up_frame(-axis);
+            auto solved_neg = evaluate_frame(frame_neg);
+            if (is_better_sky_fit(solved_neg.summary, solved_pos.summary)) {
+                frame = frame_neg;
+                solved = std::move(solved_neg);
+            } else {
+                frame = frame_pos;
+                solved = std::move(solved_pos);
+            }
+        }
+
         up_axis_ = {static_cast<float>(frame.u.x), static_cast<float>(frame.u.y), static_cast<float>(frame.u.z)};
         y_sphere_ = build_sphere_floor_basis(degree_, up_axis_);
 
-        const auto selected = select_parallax_indices(views.size());
-        std::vector<CameraBinSummary> summaries(selected.size());
-        for (size_t idx = 0; idx < selected.size(); ++idx) {
-            const auto& v = views[selected[idx]];
-            if (v.width <= 0 || v.height <= 0 || v.rgb_hwc.size() < static_cast<size_t>(v.width * v.height * 3))
-                continue;
-            summaries[idx] = bin_single_view(
-                v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
-                v.fx, v.fy, v.cx, v.cy, v.model, v.width, v.height, v.rgb_hwc.data(), frame);
-        }
-
-        const auto solved = solve_parallax_bins(summaries, frame, r_orb, degree_);
         const auto k = static_cast<size_t>(num_coeffs());
         std::vector<float> full_values(3 * k * 3, 0.0f);
         std::copy(solved.coeffs.begin(), solved.coeffs.end(), full_values.begin());
@@ -765,8 +883,8 @@ namespace lfs::training {
         }
 
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        LOG_INFO("Sky parallax prior: {} views, s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, narrow={}, elapsed={:.0f}ms",
-                 solved.summary.views_used, solved.summary.stage1_bins,
+        LOG_INFO("Sky parallax prior: {} views, up=({:.3f},{:.3f},{:.3f}), s1={} ({:.2f}%), s2={} ({:.1f}%), closed={}, narrow={}, elapsed={:.0f}ms",
+                 solved.summary.views_used, up_axis_[0], up_axis_[1], up_axis_[2], solved.summary.stage1_bins,
                  solved.summary.stage1_sky_fraction * 100.0f, solved.summary.stage2_bins,
                  solved.summary.stage2_sky_fraction * 100.0f, solved.summary.closed_scene,
                  solved.summary.narrow_sky, elapsed_ms);
@@ -1541,6 +1659,166 @@ namespace lfs::training {
             reinterpret_cast<const uint32_t*>(fg_cnt.ptr<int32_t>()),
             n, values_.ptr<float>(), degree_, use_res ? &res : nullptr, cap_c, min_vis, min_sky_ratio,
             far_uncond_radius,
+            reinterpret_cast<uint32_t*>(killed_gpu.ptr<int32_t>()), stream);
+        const auto killed_cpu = killed_gpu.cpu().contiguous();
+        return static_cast<size_t>(static_cast<uint32_t>(killed_cpu.ptr<int32_t>()[0]));
+    }
+
+    void BackgroundSH::accumulate_sfm_sky_evidence(
+        const Tensor& means,
+        const Tensor& raw_opacities,
+        const lfs::core::Camera& camera,
+        const Tensor& raw_render_chw,
+        const Tensor& corr_render_chw,
+        const Tensor& photo_chw,
+        const Tensor& seal_depth,
+        const Tensor& valid_mask,
+        const Tensor& rendered_alpha,
+        const Tensor& rendered_depth,
+        Tensor& vis_cnt,
+        Tensor& sky_cnt,
+        Tensor& fg_cnt) const {
+        if (!means.is_valid() || !raw_opacities.is_valid() || !values_.is_valid() ||
+            !raw_render_chw.is_valid() || !corr_render_chw.is_valid() || !photo_chw.is_valid() ||
+            !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
+            return;
+        if (raw_render_chw.device() != Device::CUDA || corr_render_chw.device() != Device::CUDA ||
+            photo_chw.device() != Device::CUDA || raw_render_chw.dtype() != DataType::Float32 ||
+            corr_render_chw.dtype() != DataType::Float32 ||
+            (photo_chw.dtype() != DataType::Float32 && photo_chw.dtype() != DataType::UInt8) ||
+            raw_render_chw.ndim() != 3 || raw_render_chw.shape()[0] != 3 ||
+            corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
+            photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3)
+            return;
+        const auto view = sky_camera(camera);
+        if (view.model != sky::kModelPinhole)
+            return;
+        const size_t n = static_cast<size_t>(means.shape()[0]);
+        const size_t img_h = static_cast<size_t>(view.height);
+        const size_t img_w = static_cast<size_t>(view.width);
+        const size_t img_pix = img_h * img_w;
+        if (n == 0 || img_pix == 0 ||
+            raw_render_chw.shape()[1] != img_h || raw_render_chw.shape()[2] != img_w ||
+            corr_render_chw.shape()[1] != img_h || corr_render_chw.shape()[2] != img_w ||
+            photo_chw.shape()[1] != img_h || photo_chw.shape()[2] != img_w ||
+            means.device() != Device::CUDA || raw_opacities.device() != Device::CUDA ||
+            vis_cnt.device() != Device::CUDA || sky_cnt.device() != Device::CUDA ||
+            fg_cnt.device() != Device::CUDA || vis_cnt.dtype() != DataType::Int32 ||
+            sky_cnt.dtype() != DataType::Int32 || fg_cnt.dtype() != DataType::Int32 ||
+            raw_opacities.numel() < n || vis_cnt.numel() < n || sky_cnt.numel() < n || fg_cnt.numel() < n)
+            return;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        camera.world_view_transform().sync_to_stream(stream);
+        const auto cam_pos_cpu = camera.cam_position().cpu().contiguous();
+        const float cam_c[3] = {cam_pos_cpu.ptr<float>()[0], cam_pos_cpu.ptr<float>()[1], cam_pos_cpu.ptr<float>()[2]};
+        const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
+        means.sync_to_stream(stream);
+        raw_opacities.sync_to_stream(stream);
+        values_.sync_to_stream(stream);
+        const Tensor raw_in = contiguous_on(raw_render_chw, stream);
+        const Tensor corr_in = contiguous_on(corr_render_chw, stream);
+        Tensor photo_in;
+        if (photo_chw.dtype() == DataType::UInt8) {
+            photo_chw.sync_to_stream(stream);
+            const lfs::core::CUDAStreamGuard stream_guard(stream);
+            photo_in = photo_chw.to(DataType::Float32).mul_(1.0f / 255.0f).contiguous();
+        } else {
+            photo_in = contiguous_on(photo_chw, stream);
+        }
+        const float* sd_ptr = nullptr;
+        if (seal_depth.is_valid() && seal_depth.device() == Device::CUDA &&
+            seal_depth.dtype() == DataType::Float32 && seal_depth.numel() == img_pix) {
+            seal_depth.sync_to_stream(stream);
+            sd_ptr = seal_depth.ptr<float>();
+        }
+        Tensor vm_c;
+        const float* vm_ptr = nullptr;
+        if (valid_mask.is_valid() && valid_mask.device() == Device::CUDA && valid_mask.numel() == img_pix) {
+            valid_mask.sync_to_stream(stream);
+            if (valid_mask.dtype() == DataType::Float32 && valid_mask.is_contiguous()) {
+                vm_ptr = valid_mask.ptr<float>();
+            } else {
+                const lfs::core::CUDAStreamGuard stream_guard(stream);
+                vm_c = valid_mask.to(DataType::Float32).contiguous();
+                vm_ptr = vm_c.ptr<float>();
+            }
+        }
+        Tensor alpha_c, depth_c;
+        const float* ra_ptr = nullptr;
+        const float* rd_ptr = nullptr;
+        if (rendered_alpha.is_valid() && rendered_depth.is_valid() &&
+            rendered_alpha.device() == Device::CUDA && rendered_depth.device() == Device::CUDA &&
+            rendered_alpha.dtype() == DataType::Float32 && rendered_depth.dtype() == DataType::Float32 &&
+            rendered_alpha.numel() == img_pix && rendered_depth.numel() == img_pix) {
+            alpha_c = contiguous_on(rendered_alpha, stream);
+            depth_c = contiguous_on(rendered_depth, stream);
+            ra_ptr = alpha_c.ptr<float>();
+            rd_ptr = depth_c.ptr<float>();
+        }
+        kernels::SkyResidualGrid res{};
+        const float strength = residual_strength();
+        const bool use_res = strength > 0.0f && has_residual_map();
+        if (use_res) {
+            res_state_.sync_to_stream(stream);
+            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
+            if (use_prior)
+                sky_prior_p_.sync_to_stream(stream);
+            res = kernels::SkyResidualGrid{
+                .res_rgb = res_state_.ptr<float>(),
+                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
+                .width = res_width_,
+                .height = res_height_,
+                .el_min = res_el_min_,
+                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
+                .prior_el_bins = use_prior ? kParallaxElBins : 0,
+                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
+                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
+                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
+                .strength = strength};
+        }
+        make_home(vis_cnt, stream);
+        make_home(sky_cnt, stream);
+        make_home(fg_cnt, stream);
+        kernels::launch_accumulate_sfm_sky_evidence(
+            means.ptr<float>(), raw_opacities.ptr<float>(), n, view,
+            values_.ptr<float>(), degree_, use_res ? &res : nullptr,
+            raw_in.ptr<float>(), corr_in.ptr<float>(), photo_in.ptr<float>(),
+            sd_ptr, vm_ptr, ra_ptr, rd_ptr, cam_c, up_v,
+            reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
+            reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
+            reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream);
+    }
+
+    size_t BackgroundSH::suppress_sfm_sky_redundant(
+        Tensor& raw_opacities,
+        const Tensor& vis_cnt,
+        const Tensor& sky_cnt,
+        const Tensor& fg_cnt,
+        const int min_vis,
+        const int min_sky_hits,
+        const int min_sky_to_fg_ratio) const {
+        if (!raw_opacities.is_valid() || !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
+            return 0;
+        const size_t n = static_cast<size_t>(raw_opacities.numel());
+        if (n == 0 || raw_opacities.device() != Device::CUDA || vis_cnt.device() != Device::CUDA ||
+            sky_cnt.device() != Device::CUDA || fg_cnt.device() != Device::CUDA ||
+            vis_cnt.dtype() != DataType::Int32 || sky_cnt.dtype() != DataType::Int32 ||
+            fg_cnt.dtype() != DataType::Int32 || vis_cnt.numel() < n || sky_cnt.numel() < n ||
+            fg_cnt.numel() < n)
+            return 0;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        raw_opacities.sync_to_stream(stream);
+        vis_cnt.sync_to_stream(stream);
+        sky_cnt.sync_to_stream(stream);
+        fg_cnt.sync_to_stream(stream);
+        Tensor killed_gpu = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
+        make_home(killed_gpu, stream);
+        kernels::launch_suppress_sfm_sky_redundant(
+            raw_opacities.ptr<float>(),
+            reinterpret_cast<const uint32_t*>(vis_cnt.ptr<int32_t>()),
+            reinterpret_cast<const uint32_t*>(sky_cnt.ptr<int32_t>()),
+            reinterpret_cast<const uint32_t*>(fg_cnt.ptr<int32_t>()),
+            n, min_vis, min_sky_hits, min_sky_to_fg_ratio,
             reinterpret_cast<uint32_t*>(killed_gpu.ptr<int32_t>()), stream);
         const auto killed_cpu = killed_gpu.cpu().contiguous();
         return static_cast<size_t>(static_cast<uint32_t>(killed_cpu.ptr<int32_t>()[0]));

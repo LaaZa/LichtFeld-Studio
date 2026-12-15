@@ -3,11 +3,12 @@
 #include "tracker.hpp"
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
+#include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpu_service.hpp"
 #include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
-#include "moge_orientation.hpp"
 #include "physical_observation.hpp"
 #include "recording_metadata.hpp"
 #include "rig_observation_provenance.hpp"
@@ -24,6 +25,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
 #include <cstring>
 #include <deque>
@@ -173,6 +175,7 @@ namespace lfs::slam {
 
     struct Tracker::Impl {
         Calibration calibration;
+        std::vector<rig::RigFrontendOptions> rig_bodies;
         std::optional<rig::RigFrontendOptions> rig_options;
         engine::CameraModel camera;
         std::unique_ptr<engine::SlamEngine> engine;
@@ -205,6 +208,8 @@ namespace lfs::slam {
             core::Tensor eroded;
         } mono_mask_cache;
         std::map<double, core::Tensor> full_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_tracking_aperture_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_encodes{0};
         std::atomic<size_t> jpeg_failures{0};
@@ -261,31 +266,148 @@ namespace lfs::slam {
         // Active multi-video clip state.
         uint32_t active_clip_id = 0;
         uint8_t active_mono_camera_index = 0;
+        uint8_t active_rig_body_index = 0;
+
+        // Optional DINOv2-ViT-L (DA3METRIC-LARGE encoder) neural place recognition state.
+        std::filesystem::path neural_place_weights;
+        SlamGpuService::DepthModelLease neural_place_lease;
+        struct PlaceImage {
+            uint64_t frame;
+            uint8_t camera;
+            core::Tensor rgb;
+        };
+        std::deque<PlaceImage> place_rgb_ring;
+
+        static std::optional<rig::RigFrontendOptions> selectInitialRigBody(
+            const std::vector<rig::RigFrontendOptions>& bodies, const uint8_t initial_body) {
+            if (bodies.empty())
+                return std::nullopt;
+            return bodies[std::min<size_t>(initial_body, bodies.size() - 1)];
+        }
 
         Impl(const Calibration& cal, const Options& options, std::stop_token stop,
-             const rig::RigFrontendOptions* sensors = nullptr,
+             std::vector<rig::RigFrontendOptions> bodies = {},
+             const uint8_t initial_body = 0,
              const RecordingMetadata* metadata = nullptr)
             : calibration(cal),
-              rig_options(sensors ? std::optional<rig::RigFrontendOptions>(*sensors) : std::nullopt),
-              camera(sensors ? engine::CameraModel::fromRig(*sensors) : engine::CameraModel::fromMono(cal)),
-              motion(options.use_orientation, metadata, sensors),
+              rig_bodies(std::move(bodies)),
+              rig_options(selectInitialRigBody(rig_bodies, initial_body)),
+              camera(!rig_bodies.empty() ? engine::CameraModel::fromRigBodies(rig_bodies)
+                                         : engine::CameraModel::fromMono(cal)),
+              motion(options.use_orientation, metadata, rig_options ? &*rig_options : nullptr),
               stop_token(stop),
               camera_image_directory(options.camera_image_directory),
               bulk_publish_interval(options.bulk_publish_interval),
-              final_sparse_ba_budget_seconds(options.final_sparse_ba_budget_seconds) {
-            if (!sensors) {
+              final_sparse_ba_budget_seconds(options.final_sparse_ba_budget_seconds),
+              active_rig_body_index(
+                  !rig_bodies.empty()
+                      ? static_cast<uint8_t>(std::min<size_t>(initial_body, rig_bodies.size() - 1))
+                      : uint8_t(0)) {
+            if (rig_bodies.empty()) {
                 extractor = std::make_unique<TensorSift>();
             }
+            seedGpmfGravity(metadata, 0.0);
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
             cfg.deterministic_ordered_mapping = !options.realtime;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
+            if (options.ordered_offline_reconstruction && cfg.deterministic_ordered_mapping && rig_bodies.empty() &&
+                !cfg.enable_inertial_recovery && cfg.final_global_ba_budget_seconds > 0)
+                cfg.final_global_ba_budget_seconds = std::numeric_limits<double>::infinity();
             engine = std::make_unique<engine::SlamEngine>(camera, cfg, stop);
 
-            if (!camera_image_directory.empty() && !sensors) {
+            if (rig_bodies.empty()) {
+                std::filesystem::path wpath = options.depth_weights;
+                if (wpath.empty())
+                    wpath = core::nn::models::defaultDa3WeightsPath();
+                std::error_code wec;
+                if (!wpath.empty() && core::native_fs::is_regular_file(wpath, wec)) {
+                    neural_place_weights = std::move(wpath);
+                    neural_place_lease = SlamGpuService::instance().acquireDepthLease();
+                    engine->setNeuralPlaceCallback(
+                        [this](uint64_t fid, bool need_depth, engine::SlamEngine::NeuralPriorOutput& out) -> bool {
+                            if (stop_token.stop_requested() || neural_place_weights.empty())
+                                return false;
+                            core::Tensor rgb;
+                            uint8_t camera_index = 0;
+                            for (auto it = place_rgb_ring.rbegin(); it != place_rgb_ring.rend(); ++it) {
+                                if (it->frame == fid) {
+                                    rgb = it->rgb;
+                                    camera_index = it->camera;
+                                    break;
+                                }
+                            }
+                            if (!rgb.is_valid())
+                                return false;
+                            const auto& cam_cal = engine->camera().monoCalibration(camera_index);
+                            float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
+                            if (cam_cal.width > 0 && cam_cal.height > 0 && cam_cal.fx > 0.0 && cam_cal.fy > 0.0 &&
+                                rgb.ndim() == 3) {
+                                const int rgb_h = (rgb.shape()[0] == 3 && rgb.shape()[2] != 3)
+                                                      ? static_cast<int>(rgb.shape()[1])
+                                                      : static_cast<int>(rgb.shape()[0]);
+                                const int rgb_w = (rgb.shape()[0] == 3 && rgb.shape()[2] != 3)
+                                                      ? static_cast<int>(rgb.shape()[2])
+                                                      : static_cast<int>(rgb.shape()[1]);
+                                const double sx = double(rgb_w) / double(cam_cal.width);
+                                const double sy = double(rgb_h) / double(cam_cal.height);
+                                fx = static_cast<float>(cam_cal.fx * sx);
+                                fy = static_cast<float>(cam_cal.fy * sy);
+                                cx = static_cast<float>(cam_cal.cx * sx);
+                                cy = static_cast<float>(cam_cal.cy * sy);
+                            }
+                            const auto res = SlamGpuService::instance().extractPlaceDescriptor(
+                                NeuralPlaceRequest{neural_place_weights, std::move(rgb), /*tokens=*/256,
+                                                   need_depth, fx, fy, cx, cy, stop_token});
+                            if (!res.valid && res.depth_m.empty())
+                                return false;
+                            out.place_desc = res.descriptor;
+                            out.has_place = res.valid;
+                            if (need_depth && res.depth_w > 0 && res.depth_h > 0 && !res.depth_m.empty()) {
+                                out.depth_w = res.depth_w;
+                                out.depth_h = res.depth_h;
+                                out.canonical_to_metric = res.canonical_to_metric;
+                                out.encoder_width = res.encoder_width;
+                                out.encoder_height = res.encoder_height;
+                                out.depth_m = res.depth_m;
+                            }
+                            return out.has_place || !out.depth_m.empty();
+                        });
+                }
+            }
+
+            if (!camera_image_directory.empty() && rig_bodies.empty()) {
                 lfs::core::native_fs::create_directories(camera_image_directory);
                 jpeg_thread = std::jthread([this] { jpegLoop(); });
+            }
+        }
+
+        void seedGpmfGravity(const RecordingMetadata* metadata, const double time_offset) {
+            if (!metadata || !metadata->gpmf || !metadata->gpmf->recognized)
+                return;
+            const auto& gpmf = *metadata->gpmf;
+            const auto insert_dir = [&](const double t_s, const Eigen::Vector3d& g) {
+                const double n = g.norm();
+                if (!std::isfinite(t_s) || !g.allFinite() || !(n > 0.5))
+                    return;
+                const Eigen::Vector3d u = g / n;
+                gravity.down_camera[t_s + time_offset] = glm::dvec3(u.x(), u.y(), u.z());
+            };
+            if (!gpmf.gravity.empty()) {
+                for (const auto& s : gpmf.gravity)
+                    insert_dir(s.time_s, s.value);
+            } else if (gpmf.accelerometer.size() >= 20) {
+                const double t0 = gpmf.accelerometer.front().time_s;
+                const double t1 = gpmf.accelerometer.back().time_s;
+                for (double t = t0; t <= t1 + 1e-6; t += 0.1) {
+                    if (const auto g = gpmf.gravityAt(t))
+                        insert_dir(t, *g);
+                }
+            }
+            if (!gravity.down_camera.empty()) {
+                gravity_is_stabilized = !gpmf.stabilization_off;
+                gravity.source = "Embedded GPMF telemetry gravity";
             }
         }
 
@@ -604,7 +726,7 @@ namespace lfs::slam {
                 c.snapshot_ns = snap_ns;
                 c.spanning_root_id = k.spanning_root;
                 c.map_version = state.map_version;
-                c.depth_image_quarter_turns = mogeQuarterTurnsForDisplayRotation(
+                c.depth_image_quarter_turns = depthQuarterTurnsForDisplayRotation(
                     k.display_rotation >= 0 ? k.display_rotation : state.display_rotation);
                 if (heterogeneous_mono) {
                     const Calibration& cal = camera.monoCalibration(k.mono_camera_index);
@@ -672,6 +794,10 @@ namespace lfs::slam {
                     c.image_rgb = it->second;
                 if (auto mit = full_masks.find(k.timestamp); mit != full_masks.end() && mit->second.is_valid())
                     c.depth_valid_mask = mit->second;
+                if (auto nmit = clip_native_valid_masks.find(k.clip_id);
+                    nmit != clip_native_valid_masks.end() && nmit->second.is_valid()) {
+                    c.native_valid_mask = nmit->second;
+                }
 
                 if (!camera_image_directory.empty()) {
                     auto cit = camera_images.find(c.id);
@@ -949,12 +1075,18 @@ namespace lfs::slam {
         }
     };
 
-    Tracker::Tracker(const Calibration& calibration, const Options& options, std::stop_token stop)
-        : impl_(std::make_unique<Impl>(calibration, options, stop)) {}
+    Tracker::Tracker(const Calibration& calibration, const Options& options, std::stop_token stop,
+                     const RecordingMetadata* metadata)
+        : impl_(std::make_unique<Impl>(calibration, options, stop, std::vector<rig::RigFrontendOptions>{}, 0, metadata)) {}
 
     Tracker::Tracker(const rig::RigFrontendOptions& cameras, const Options& options, std::stop_token stop,
                      const RecordingMetadata& metadata)
-        : impl_(std::make_unique<Impl>(Calibration{}, options, stop, &cameras, &metadata)) {}
+        : impl_(std::make_unique<Impl>(Calibration{}, options, stop, std::vector<rig::RigFrontendOptions>{cameras}, 0,
+                                       &metadata)) {}
+
+    Tracker::Tracker(const std::vector<rig::RigFrontendOptions>& rig_bodies, const uint8_t initial_body_index,
+                     const Options& options, std::stop_token stop, const RecordingMetadata& metadata)
+        : impl_(std::make_unique<Impl>(Calibration{}, options, stop, rig_bodies, initial_body_index, &metadata)) {}
 
     Tracker::~Tracker() = default;
 
@@ -983,20 +1115,31 @@ namespace lfs::slam {
 
     MatchPreviewInput Tracker::matchPreviewInput(const unsigned sensor) const {
         MatchPreviewInput out;
-        if (sensor >= impl_->camera.sensorCount())
+        const bool multi_body_rig = impl_->camera.rigBodyCount() > 1;
+        const unsigned engine_sensor =
+            multi_body_rig ? (unsigned(impl_->active_rig_body_index) * 2u + sensor) : sensor;
+        if ((multi_body_rig && sensor >= 2) || engine_sensor >= impl_->camera.sensorCount())
             return out;
         const auto live = impl_->engine->liveMatches();
         out.ref_keyframe_id = live.ref_keyframe_id;
-        unsigned cam_s = impl_->camera.isRig() ? sensor : unsigned(impl_->active_mono_camera_index);
-        if (!impl_->camera.isRig() && live.ref_keyframe_id != 0) {
+        unsigned cam_s = impl_->camera.isRig() ? engine_sensor : unsigned(impl_->active_mono_camera_index);
+        if (live.ref_keyframe_id != 0 && (!impl_->camera.isRig() || multi_body_rig)) {
             std::lock_guard lock(impl_->engine->map().mutex);
-            if (const auto ref_kf = impl_->engine->map().getKeyframe(live.ref_keyframe_id))
-                cam_s = unsigned(ref_kf->mono_camera_index);
+            if (const auto ref_kf = impl_->engine->map().getKeyframe(live.ref_keyframe_id)) {
+                if (multi_body_rig) {
+                    const unsigned ref_s = unsigned(ref_kf->mono_camera_index) * 2u + sensor;
+                    if (ref_s < impl_->camera.sensorCount())
+                        cam_s = ref_s;
+                } else {
+                    cam_s = unsigned(ref_kf->mono_camera_index);
+                }
+            }
         }
         out.ref_width = impl_->camera.width(cam_s);
         out.ref_height = impl_->camera.height(cam_s);
         if (impl_->camera.isRig()) {
-            const auto& cache = impl_->rig_thumbnails[sensor];
+            const unsigned thumb_slot = sensor < 2 ? sensor : 0u;
+            const auto& cache = impl_->rig_thumbnails[thumb_slot];
             if (auto it = cache.find(live.ref_timestamp); it != cache.end())
                 out.ref_rgb = it->second;
             else if (!cache.empty()) {
@@ -1012,25 +1155,44 @@ namespace lfs::slam {
         }
         out.matches.reserve(live.pairs.size());
         for (const auto& p : live.pairs) {
-            if (impl_->camera.isRig() && p.sensor != sensor)
+            if (impl_->camera.isRig() && p.sensor != engine_sensor)
                 continue;
-            out.matches.push_back({{p.ref_x, p.ref_y}, {p.curr_x, p.curr_y}, p.sensor, p.inlier, p.depth});
+            const uint8_t display_sensor = multi_body_rig ? uint8_t(sensor) : p.sensor;
+            out.matches.push_back({{p.ref_x, p.ref_y}, {p.curr_x, p.curr_y}, display_sensor, p.inlier, p.depth});
         }
         return out;
     }
 
     uint8_t Tracker::beginNewClip(const uint32_t clip_id, const Calibration* mono_calibration,
-                                  const double time_offset, const RecordingMetadata* rig_metadata) {
+                                  const double time_offset, const RecordingMetadata* rig_metadata,
+                                  const uint8_t rig_body_index) {
         auto& p = *impl_;
         const uint8_t mono_idx = p.engine->beginNewClip(clip_id, mono_calibration);
         p.active_clip_id = clip_id;
         p.active_mono_camera_index = mono_idx;
+        if (!p.rig_bodies.empty()) {
+            p.active_rig_body_index =
+                static_cast<uint8_t>(std::min<size_t>(rig_body_index, p.rig_bodies.size() - 1));
+            p.rig_options = p.rig_bodies[p.active_rig_body_index];
+        }
         p.camera = p.engine->camera();
         if (!p.camera.isRig()) {
             p.calibration = p.camera.monoCalibration(mono_idx);
         }
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
+        p.seedGpmfGravity(rig_metadata, time_offset);
         return mono_idx;
+    }
+
+    void Tracker::setApertureMasks(const uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask) {
+        if (tracking_mask.is_valid())
+            impl_->clip_tracking_aperture_masks[clip_id] = std::move(tracking_mask);
+        else
+            impl_->clip_tracking_aperture_masks.erase(clip_id);
+        if (native_mask.is_valid())
+            impl_->clip_native_valid_masks[clip_id] = std::move(native_mask);
+        else
+            impl_->clip_native_valid_masks.erase(clip_id);
     }
 
     const std::vector<LoopClosureReceipt>& Tracker::loopClosureReceipts() const {
@@ -1131,6 +1293,16 @@ namespace lfs::slam {
             mask_h = int(frame.mask.shape()[0]);
             mask_w = int(frame.mask.shape()[1]);
         }
+        const uint8_t* aperture_ptr = nullptr;
+        int aperture_w = 0, aperture_h = 0;
+        if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
+            ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
+            ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
+            ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
+            aperture_ptr = ait->second.ptr<uint8_t>();
+            aperture_h = int(ait->second.shape()[0]);
+            aperture_w = int(ait->second.shape()[1]);
+        }
         if (!p.camera_image_directory.empty() && frame.rgb.is_valid()) {
             constexpr size_t kMaxFullFrames = 16;
             p.full_frames[frame.timestamp] = frame.rgb.cpu().contiguous();
@@ -1195,6 +1367,14 @@ namespace lfs::slam {
         for (size_t i = 0; i < keypoints.size(); ++i) {
             const auto& kp = keypoints[i];
             const Eigen::Vector2d px(kp.pt.x, kp.pt.y);
+            if (aperture_ptr && active_cal.width > 0 && active_cal.height > 0) {
+                const int ax = int(std::lround((px.x() + 0.5) * double(aperture_w) / double(active_cal.width) - 0.5));
+                const int ay = int(std::lround((px.y() + 0.5) * double(aperture_h) / double(active_cal.height) - 0.5));
+                if (!maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7)) {
+                    ++state.masked_keypoints_rejected;
+                    continue;
+                }
+            }
             if (mask_ptr && active_cal.width > 0 && active_cal.height > 0) {
                 const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(active_cal.width) - 0.5));
                 const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(active_cal.height) - 0.5));
@@ -1231,6 +1411,20 @@ namespace lfs::slam {
 
         const auto pre_live = p.engine->liveMatches();
         const double pre_init_ref_ts = pre_live.ref_keyframe_id == 0 ? pre_live.ref_timestamp : -1.0;
+
+        if (!p.neural_place_weights.empty()) {
+            const core::Tensor& place_img = have_thumb ? thumb : frame.rgb;
+            if (place_img.is_valid()) {
+                p.place_rgb_ring.push_back({fdata.frame_id, fdata.mono_camera_index, place_img});
+                while (p.place_rgb_ring.size() > 24) {
+                    const auto it = std::find_if(p.place_rgb_ring.begin(), p.place_rgb_ring.end(),
+                                                 [&](const auto& entry) { return !p.engine->needsInitializerImage(entry.frame); });
+                    if (it == p.place_rgb_ring.end())
+                        break;
+                    p.place_rgb_ring.erase(it);
+                }
+            }
+        }
 
         const auto metrics = p.engine->processFrame(fdata);
         if (!p.camera_image_directory.empty() && metrics.inserted_keyframe) {
@@ -1331,18 +1525,23 @@ namespace lfs::slam {
         rig::RigTrackingState out;
         out.frame_count = frame.pair_index + 1;
 
-        // Build unified 2-sensor FrameData from RigFrontendFrame.
+        // Build unified 2-sensor FrameData from RigFrontendFrame mapped to the active rig body's sensor slots.
+        const uint8_t body_idx = p.active_rig_body_index;
+        const unsigned s_base = unsigned(body_idx) * 2u;
         engine::FrameData fdata;
         fdata.frame_id = frame.pair_index;
         fdata.clip_id = p.active_clip_id;
+        fdata.mono_camera_index = body_idx;
         fdata.timestamp = frame.timestamp;
         fdata.motion = p.motion.frame(frame.timestamp);
+        fdata.ensureGridCount(p.camera.sensorCount());
 
         size_t valid_total = 0;
-        for (unsigned s = 0; s < 2; ++s) {
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const unsigned s = s_base + lens;
             if (!p.camera.usesSensor(s))
                 continue;
-            for (const auto& src : frame.lenses[s].observations)
+            for (const auto& src : frame.lenses[lens].observations)
                 if (src.calibration_valid)
                     ++valid_total;
         }
@@ -1351,18 +1550,19 @@ namespace lfs::slam {
         size_t desc_write = 0;
 
         std::array<std::vector<int32_t>, 2> raw_to_obs;
-        for (unsigned s = 0; s < 2; ++s) {
+        for (unsigned lens_idx = 0; lens_idx < 2; ++lens_idx) {
+            const unsigned s = s_base + lens_idx;
             if (!p.camera.usesSensor(s))
                 continue;
-            const auto& lens = frame.lenses[s];
+            const auto& lens = frame.lenses[lens_idx];
             const auto desc_bytes = lens.descriptors.uint8Bytes();
-            raw_to_obs[s].assign(lens.observations.size(), -1);
+            raw_to_obs[lens_idx].assign(lens.observations.size(), -1);
             for (size_t i = 0; i < lens.observations.size(); ++i) {
                 const auto& src = lens.observations[i];
                 if (!src.calibration_valid)
                     continue;
                 const int32_t new_idx = int32_t(fdata.observations.size());
-                raw_to_obs[s][i] = new_idx;
+                raw_to_obs[lens_idx][i] = new_idx;
                 engine::Observation obs;
                 obs.pixel = src.pixel;
                 obs.bearing_sensor = src.sensor_bearing;
@@ -1385,7 +1585,7 @@ namespace lfs::slam {
         }
 
         // Attach cross-lens stereo partner indices when available.
-        if (cross_lens_matches && p.camera.usesSensor(0) && p.camera.usesSensor(1)) {
+        if (cross_lens_matches && p.camera.usesSensor(s_base) && p.camera.usesSensor(s_base + 1u)) {
             for (const auto& [i0, i1] : cross_lens_matches->forward) {
                 if (i0 < 0 || size_t(i0) >= raw_to_obs[0].size() || i1 < 0 || size_t(i1) >= raw_to_obs[1].size())
                     continue;
@@ -1431,7 +1631,14 @@ namespace lfs::slam {
         state.relocalization_candidates = metrics.relocalization_candidates;
         state.local_landmarks_considered = metrics.local_landmarks_considered;
         state.backend_inliers = metrics.inliers;
-        state.lens_inliers = metrics.sensor_inliers;
+        if (p.camera.rigBodyCount() > 1) {
+            state.lens_inliers = {
+                s_base < metrics.sensor_inliers.size() ? metrics.sensor_inliers[s_base] : 0,
+                (s_base + 1u) < metrics.sensor_inliers.size() ? metrics.sensor_inliers[s_base + 1u] : 0,
+            };
+        } else {
+            state.lens_inliers = metrics.sensor_inliers;
+        }
         state.rmse = metrics.rmse_px;
         state.image_rmse = metrics.rmse_px;
 
@@ -1749,7 +1956,7 @@ namespace lfs::slam {
                         const auto& obs = kf->observations[i];
                         result.keyframe_depth_observations.push_back({
                             lm_id,
-                            obs.sensor,
+                            static_cast<unsigned>(obs.sensor % 2u),
                             uint32_t(i),
                             obs.bearing_sensor,
                             lm->position,
@@ -1810,7 +2017,7 @@ namespace lfs::slam {
                 const auto& obs = curr.observations[i];
                 result.depth_observations.push_back({
                     lm_id,
-                    obs.sensor,
+                    static_cast<unsigned>(obs.sensor % 2u),
                     uint32_t(i),
                     obs.bearing_sensor,
                     lm->position,
@@ -1832,11 +2039,14 @@ namespace lfs::slam {
                 auto [it, inserted] = p.rig_endpoint_cache.emplace(key, Impl::CachedRigEndpoint{});
                 if (inserted) {
                     const auto mapped = rigMapMeasuredDepthEndpoint(
-                        pair_index, sensor, bearing.x(), bearing.y(), bearing.z());
+                        pair_index, static_cast<unsigned>(sensor % 2u), bearing.x(), bearing.y(), bearing.z());
                     if (!mapped) {
                         it->second.status = 2;
                     } else {
-                        const auto& lc = p.rig_options->cameras[mapped->lens];
+                        const size_t body_idx = p.camera.rigBodyIndex(sensor);
+                        const auto& body_opts =
+                            body_idx < p.rig_bodies.size() ? p.rig_bodies[body_idx] : *p.rig_options;
+                        const auto& lc = body_opts.cameras[mapped->lens];
                         const auto jac = rigRawToCubeJacobian(lc.calibration, lc.image, lc.inverse_branch, pixel, mapped->face);
                         if (!jac) {
                             it->second.status = 3;
@@ -1927,6 +2137,8 @@ namespace lfs::slam {
         auto& p = *impl_;
         state.message = "Finishing map optimization";
         publish();
+        p.place_rgb_ring.clear();
+        p.neural_place_lease = {};
         const auto ba_start = std::chrono::steady_clock::now();
         const auto ba = p.engine->finish(
             [&] {
@@ -1938,8 +2150,16 @@ namespace lfs::slam {
                 if (!on_refine_camera)
                     return false;
                 const bool changed = on_refine_camera(map, cam);
-                if (changed)
+                if (changed) {
                     p.camera = cam;
+                    if (cam.rigBodyCount() > 0) {
+                        p.rig_bodies.resize(cam.rigBodyCount());
+                        for (size_t b = 0; b < cam.rigBodyCount(); ++b)
+                            p.rig_bodies[b] = cam.rigBodyOptions(b);
+                        p.rig_options = p.rig_bodies[std::min<size_t>(p.active_rig_body_index, p.rig_bodies.size() - 1)];
+                        p.rig_endpoint_cache.clear();
+                    }
+                }
                 return changed;
             });
         state.final_ba_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
@@ -1969,8 +2189,9 @@ namespace lfs::slam {
                         if (!kf || kf->erased || obs_idx >= kf->observations.size())
                             continue;
                         const auto& obs = kf->observations[obs_idx];
+                        const unsigned s = p.camera.effectiveSensor(obs.sensor, kf->mono_camera_index);
                         Eigen::Vector2d uv;
-                        if (p.camera.projectRig(obs.sensor, kf->pose_cw * lm->position, uv, true)) {
+                        if (p.camera.projectRig(s, kf->pose_cw * lm->position, uv, true)) {
                             const double e = (uv - obs.pixel).norm();
                             if (std::isfinite(e))
                                 reproj_errs.push_back(e);

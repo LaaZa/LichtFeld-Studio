@@ -92,6 +92,7 @@ namespace lfs::slam::engine {
         has_ref_ = false;
         ref_frame_ = {};
         frames_since_ref_ = 0;
+        low_parallax_wait_frames_ = 0;
     }
 
     InitResult Initializer::tryInitialize(const FrameData& curr_frame) {
@@ -104,6 +105,7 @@ namespace lfs::slam::engine {
             ref_frame_ = curr_frame;
             has_ref_ = true;
             frames_since_ref_ = 0;
+            low_parallax_wait_frames_ = 0;
             return result;
         }
         ++frames_since_ref_;
@@ -122,6 +124,7 @@ namespace lfs::slam::engine {
             // Lost overlap before parallax built up; promote current frame as new reference.
             ref_frame_ = curr_frame;
             frames_since_ref_ = 0;
+            low_parallax_wait_frames_ = 0;
             return result;
         }
 
@@ -143,16 +146,26 @@ namespace lfs::slam::engine {
             b2[i] = curr_frame.observations[matches[i].second].rig_dir;
         }
 
-        const double avg_focal = camera_.isRig()
-                                     ? 0.5 * (camera_.focal(0) + camera_.focal(1))
-                                     : camera_.focal(curr_frame.mono_camera_index);
+        const auto [init_s_begin, init_s_end] = camera_.activeSensorRange(curr_frame.mono_camera_index);
+        double focal_sum = 0.0;
+        unsigned focal_cnt = 0;
+        for (unsigned s = init_s_begin; s < init_s_end; ++s) {
+            if (camera_.usesSensor(s)) {
+                focal_sum += camera_.focal(s);
+                ++focal_cnt;
+            }
+        }
+        const double avg_focal =
+            focal_cnt > 0 ? (focal_sum / double(focal_cnt)) : camera_.focal(camera_.primarySensor(curr_frame.mono_camera_index));
         // Angular epipolar tolerance ~ 3.0 pixels.
         const double ang_thresh = 3.0 / std::max(200.0, avg_focal);
         const double ang_thresh_sq = ang_thresh * ang_thresh;
 
         // 1) 5-point Essential Matrix RANSAC with adaptive early stopping (fast + handles
         //    perspective, wide fisheye, 360 dual-fisheye rigs, and planar scenes!).
-        std::mt19937_64 rng(0x494E4954ULL ^ curr_frame.frame_id);
+        // Seed on the clip-local frame index (low 32 bits) so parallel submap tracking
+        // initializes identically regardless of clip/chunk index assignment.
+        std::mt19937_64 rng(0x494E4954ULL ^ (curr_frame.frame_id & 0xFFFFFFFFULL));
         std::uniform_int_distribution<size_t> dist(0, n - 1);
 
         Eigen::Matrix3d best_E = Eigen::Matrix3d::Zero();
@@ -282,6 +295,7 @@ namespace lfs::slam::engine {
             if (frames_since_ref_ > 60) {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
+                low_parallax_wait_frames_ = 0;
             }
             return result;
         }
@@ -295,7 +309,7 @@ namespace lfs::slam::engine {
         // stay physically consistent for both metric rigs (|t_rig| ~ 0.04-0.12m) and unit-baseline
         // dual-fisheye rigs (|t_rig| = 1.0, where typical scene depth is ~35-60x the rig baseline).
         double max_rig_baseline = 0.0;
-        for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+        for (unsigned s = init_s_begin; s < init_s_end; ++s) {
             if (camera_.usesSensor(s))
                 max_rig_baseline = std::max(max_rig_baseline, camera_.sensorOriginInRig(s).norm());
         }
@@ -407,14 +421,28 @@ namespace lfs::slam::engine {
         }
 
         // Pure-rotation & low-parallax guard: require genuine translational parallax before committing!
+        // For monocular streams, once parallax first crosses the baseline floor (1.5 deg) while
+        // ref-frame overlap is still abundant (>=140 triangulated points), wait up to 10 moving frames
+        // for stronger parallax (>=3.2 deg) so unmodeled lens distortion, slight focal error, or slow
+        // takeoff after a stationary start cannot flip 2-view decomposition at tiny baselines; on fast
+        // motion where overlap drops quickly, commit immediately at 1.5 deg before losing features.
         const size_t min_tri = 55;
-        const double min_med_parallax = camera_.isRig() ? 1.8 : 1.5;
-        const double min_p90_parallax = camera_.isRig() ? 3.5 : 3.0;
+        const bool mono_can_wait =
+            !camera_.isRig() && low_parallax_wait_frames_ < 10 && best_cand.valid && best_cand.points.size() >= 140;
+        const bool passed_floor =
+            best_cand.valid && best_cand.points.size() >= min_tri &&
+            (best_cand.median_parallax_deg >= 1.5 || best_cand.p90_parallax_deg >= 3.0);
+        const double min_med_parallax = camera_.isRig() ? 1.8 : (mono_can_wait ? 3.2 : 1.5);
+        const double min_p90_parallax = camera_.isRig() ? 3.5 : (mono_can_wait ? 6.0 : 3.0);
         if (!best_cand.valid || best_cand.points.size() < min_tri ||
             (best_cand.median_parallax_deg < min_med_parallax && best_cand.p90_parallax_deg < min_p90_parallax)) {
+            if (mono_can_wait && passed_floor) {
+                ++low_parallax_wait_frames_;
+            }
             if (frames_since_ref_ > 75 && matches.size() < 120) {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
+                low_parallax_wait_frames_ = 0;
             }
             return result;
         }

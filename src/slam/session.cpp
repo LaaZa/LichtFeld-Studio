@@ -1,13 +1,18 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "calibration.hpp"
+#include "capture_motion.hpp"
 #include "colmap_export.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth.hpp"
+#include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
+#include "gpmf_metadata.hpp"
+#include "gpu_service.hpp"
+#include "gravity_estimator.hpp"
 #include "image_sequence.hpp"
 #include "lidar_inertial_slam.hpp"
 #include "preview.hpp"
@@ -17,6 +22,7 @@
 #include "submap_merge.hpp"
 #include "tensor_sift.hpp"
 #include "tracker.hpp"
+#include "vi_metric_align.hpp"
 #include "video.hpp"
 #include <algorithm>
 #include <array>
@@ -28,6 +34,8 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/nn/models/anycalib_default.hpp>
+#include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
@@ -457,7 +465,7 @@ namespace lfs::slam {
                              kDepthRigSparseMinPeers);
                 }
                 return {c.id, c.timestamp, c.depth_view_index, c.depth_rectified, anchors, image,
-                        c.periodic_depth_sample, gate_supply, sibling_calibrated};
+                        c.periodic_depth_sample, gate_supply, sibling_calibrated, c.center, c.rotation[2]};
             }
             std::jthread thread;
             bool active = false, closing = false, last_pop_added = false, initialized = false;
@@ -481,7 +489,7 @@ namespace lfs::slam {
             SurfaceConsolidationMode surface_consolidation = SurfaceConsolidationMode::On;
             std::string depth_calibration = "scale";
             std::string depth_view_gate = "permissive";
-            int depth_tokens = core::nn::models::kMogeProductionTokens;
+            int depth_tokens = core::nn::models::kDa3ProductionTokens;
             DepthWorker(Impl& o, const Options& options, std::stop_token token)
                 : owner(o),
                   stop(token),
@@ -621,19 +629,16 @@ namespace lfs::slam {
                 lock.unlock();
                 poll();
             }
+            size_t mono_capacity = std::numeric_limits<size_t>::max();
+            static constexpr double kMonoDrainMinGapSeconds = 0.25;
             double depthAdmissionGap(const Snapshot& snapshot) const {
                 const double effective_duration =
                     (owner.last_options.maximum_frames && owner.last_options.target_fps > 0)
                         ? std::min(snapshot.duration > 0 ? snapshot.duration : 1e9,
                                    double(owner.last_options.maximum_frames) / owner.last_options.target_fps)
                         : snapshot.duration;
-                if (snapshot.lens_count != 2) {
-                    const double scaled =
-                        (std::isfinite(effective_duration) && effective_duration > 0.0)
-                            ? (effective_duration / 24.0)
-                            : kDepthAdmissionGapSeconds;
-                    return std::max(kDepthAdmissionGapSeconds, scaled);
-                }
+                if (snapshot.lens_count != 2)
+                    return std::max(kMonoDrainMinGapSeconds, kDepthAdmissionGapSeconds * drain_gap_scale);
                 return std::max(kRigDrainMinGapSeconds, std::max(1.50, effective_duration / 60.) * drain_gap_scale);
             }
             void drain(const Snapshot& input, double budget) {
@@ -690,7 +695,13 @@ namespace lfs::slam {
                     if (!last_process_succeeded)
                         break;
                     if (!last_pop_added) {
-                        if (input.lens_count != 2 || depthAdmissionGap(input) <= kRigDrainMinGapSeconds)
+                        const bool mono_can_relax =
+                            input.lens_count != 2 &&
+                            depthAdmissionGap(input) > kMonoDrainMinGapSeconds + 1e-6;
+                        const bool rig_can_relax =
+                            input.lens_count == 2 &&
+                            depthAdmissionGap(input) > kRigDrainMinGapSeconds;
+                        if (!mono_can_relax && !rig_can_relax)
                             break;
                         drain_gap_scale *= 0.5;
                     }
@@ -730,7 +741,7 @@ namespace lfs::slam {
                                                              cudaGetErrorString(status)));
                     // CUDA model construction and destruction stay on the
                     // worker thread that performs inference/fusion. Loading
-                    // under the guard gives MoGe weights the same home stream
+                    // under the guard gives DA3 weights the same home stream
                     // as its first forward pass.
                     {
                         core::CUDAStreamGuard stream_guard(depth_stream);
@@ -855,15 +866,26 @@ namespace lfs::slam {
                                                            link.origin == ObservationOrigin::Sequential,
                                                            link.origin == ObservationOrigin::Loop, link.empirical_weight});
                             NvtxRange admit_range("depth.admit");
-                            constexpr size_t kMonoMaxAdmittedDepthViews = 24;
                             const int admission_slots =
                                 leftover_drain ? int(kDepthDrainInferencesPerStep) : 2;
+                            const bool mono = job.state.lens_count == 1;
+                            if (mono)
+                                std::erase_if(admitted, [&](uint32_t id) { return !cameras_by_id.contains(id); });
                             for (int slot = 0; slot < admission_slots; ++slot) {
-                                if (job.state.lens_count != 2 && admitted.size() >= kMonoMaxAdmittedDepthViews)
-                                    break;
-                                const auto pick = rigSelectDepthAdmission(admission_cameras, admitted, admission_links,
-                                                                          revisit_depth_pair[0], revisit_depth_pair[1], gap, last_admitted_time, rig_last_admitted_time,
-                                                                          prefer_provenance_admission, job.state.depth_admission_keyframes);
+                                auto pick = rigSelectDepthAdmission(admission_cameras, admitted, admission_links,
+                                                                    revisit_depth_pair[0], revisit_depth_pair[1], gap, last_admitted_time, rig_last_admitted_time,
+                                                                    prefer_provenance_admission, job.state.depth_admission_keyframes);
+                                if (mono && admitted.size() >= kDepthWorkingNeighborhood &&
+                                    (pick.kind != RigDepthAdmissionKind::VerifiedRevisitEndpoint || admitted.size() >= mono_capacity)) {
+                                    const auto coverage = monoCoveragePick(admission_cameras, admitted, mono_capacity, gap);
+                                    if (coverage.add != UINT32_MAX) {
+                                        if (coverage.retire != UINT32_MAX)
+                                            admitted.erase(coverage.retire);
+                                        pick = {coverage.add, RigDepthAdmissionKind::TemporalSpacing, "coverage", true};
+                                    } else if (admitted.size() >= mono_capacity) {
+                                        break;
+                                    }
+                                }
                                 if (pick.kind == RigDepthAdmissionKind::None)
                                     break;
                                 const auto it = cameras_by_id.find(pick.id);
@@ -993,6 +1015,13 @@ namespace lfs::slam {
                     {
                         std::lock_guard lock(mutex);
                         if (process_succeeded) {
+                            // DepthProcessor compresses cold planes at the high water mark.
+                            // Bound the remaining inventory by measured host cost per view.
+                            if (diag.memory.cached_views && diag.memory.total_bytes) {
+                                const size_t bytes_per_view = diag.memory.total_bytes / diag.memory.cached_views;
+                                mono_capacity = std::max(kDepthWorkingNeighborhood,
+                                                         kDepthHostMemoryHighWaterBytes / std::max<size_t>(1, bytes_per_view));
+                            }
                             for (const auto& view : diag.views) {
                                 inferred_view_ids.insert(view.keyframe_id);
                                 if (view.affine_accepted) {
@@ -1051,7 +1080,7 @@ namespace lfs::slam {
             if (!options.no_dense && !options.depth_weights.empty() && options.progressive_depth) {
                 state.state = "Loading depth";
                 state.message = "Loading depth estimation model";
-                state.depth_message = "Loading MoGe-3 for calibrated rig views";
+                state.depth_message = "Loading DA3METRIC-LARGE for calibrated rig views";
                 state.startup_progress = 0.96;
                 publish(state);
                 depth = std::make_unique<DepthWorker>(*this, options, stop);
@@ -1323,6 +1352,62 @@ namespace lfs::slam {
             const double rig_duration = std::isfinite(min_duration) ? min_duration : 0.0;
             const auto cam_model = engine::CameraModel::fromMultiCameraRig(scaled_rig);
 
+            // Inspect embedded GPMF (`gpmd`) telemetry across all rig streams for automatic
+            // gyroscope time synchronization, sub-frame rotation compensation, IMU prior, and gravity.
+            std::vector<std::optional<GpmfMetadata>> gpmfs(n_cams);
+            std::vector<double> frame_period_s(n_cams, 1.0 / 30.0);
+            for (size_t s = 0; s < n_cams; ++s) {
+                gpmfs[s] = readGpmfMetadata(clip_paths[s], stop);
+                if (gpmfs[s] && gpmfs[s]->video_fps > 1.0 && std::isfinite(gpmfs[s]->video_fps))
+                    frame_period_s[s] = 1.0 / gpmfs[s]->video_fps;
+            }
+            const GpmfRigSync gpmf_sync = synchronizeGpmfRig(gpmfs);
+            if (gpmf_sync.valid) {
+                LOG_INFO("Multi-camera rig: {}", gpmf_sync.summary);
+                constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+                for (size_t s = 1; s < n_cams; ++s) {
+                    const Eigen::Matrix3d R_cal_s0 = cam_model.R_sr(unsigned(s)) * cam_model.R_sr(0).transpose();
+                    const double cal_diff_deg =
+                        Eigen::AngleAxisd(gpmf_sync.R_s_from_ref[s] * R_cal_s0.transpose()).angle() * kRadToDeg;
+                    LOG_INFO("  cam[{}] '{}' offset={:+.4f}s ({:+.2f} frames), gyro_corr={:.4f}, "
+                             "gyro_vs_rig_rot_err={:.2f} deg, grav_med={:.2f} deg",
+                             s, core::path_to_utf8(clip_paths[s].filename()), gpmf_sync.offsets_s[s],
+                             gpmf_sync.offsets_s[s] / frame_period_s[s], gpmf_sync.correlation[s], cal_diff_deg,
+                             gpmf_sync.gravity_median_deg[s]);
+                }
+            }
+
+            CaptureMotion rig_motion(options.use_orientation);
+            GravityEstimator rig_gravity;
+            bool rig_gravity_stabilized = false;
+            if (gpmfs[0] && gpmfs[0]->recognized) {
+                const auto gpmf0 = std::make_shared<const GpmfMetadata>(*gpmfs[0]);
+                const Eigen::Matrix3d R_rig_from_cam0 = cam_model.R_sr(0).transpose();
+                rig_motion.setGpmfSource(gpmf0, R_rig_from_cam0, 0.0);
+                const auto insert_rig_grav = [&](const double t_s, const Eigen::Vector3d& g_cam0) {
+                    const double n = g_cam0.norm();
+                    if (!std::isfinite(t_s) || !g_cam0.allFinite() || !(n > 0.5))
+                        return;
+                    const Eigen::Vector3d g_rig = R_rig_from_cam0 * (g_cam0 / n);
+                    rig_gravity.down_camera[t_s] = glm::dvec3(g_rig.x(), g_rig.y(), g_rig.z());
+                };
+                if (!gpmf0->gravity.empty()) {
+                    for (const auto& gs : gpmf0->gravity)
+                        insert_rig_grav(gs.time_s, gs.value);
+                } else if (gpmf0->accelerometer.size() >= 20) {
+                    const double t0 = gpmf0->accelerometer.front().time_s;
+                    const double t1 = gpmf0->accelerometer.back().time_s;
+                    for (double t = t0; t <= t1 + 1e-6; t += 0.1) {
+                        if (const auto g = gpmf0->gravityAt(t))
+                            insert_rig_grav(t, *g);
+                    }
+                }
+                if (!rig_gravity.down_camera.empty()) {
+                    rig_gravity_stabilized = !gpmf0->stabilization_off;
+                    rig_gravity.source = "Embedded GPMF telemetry gravity";
+                }
+            }
+
             state.lens_count = static_cast<unsigned>(n_cams);
             state.lens_inliers.assign(n_cams, 0);
             state.calibration_source = scaled_rig.source;
@@ -1336,13 +1421,24 @@ namespace lfs::slam {
 
             engine::EngineConfig ecfg;
             ecfg.enable_loop_closure = true;
+            ecfg.deterministic_ordered_mapping = !options.realtime;
             ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             engine::SlamEngine eng(cam_model, ecfg, stop);
             TensorSift sift;
 
             const double step_s = 1.0 / std::max(1.0, options.target_fps);
             double next_t = std::max(0.0, options.start_timestamp);
-            if (next_t > 0.05) {
+            if (gpmf_sync.valid) {
+                double min_common_start = 0.0;
+                for (size_t s = 0; s < n_cams; ++s)
+                    min_common_start = std::max(min_common_start, gpmf_sync.offsets_s[s]);
+                next_t = std::max(next_t, min_common_start);
+                for (size_t s = 0; s < n_cams; ++s) {
+                    const double local_start = std::max(0.0, next_t - gpmf_sync.offsets_s[s]);
+                    if (local_start > 0.5)
+                        videos[s]->seek(local_start);
+                }
+            } else if (next_t > 0.05) {
                 for (auto& v : videos)
                     v->seek(next_t);
             }
@@ -1361,10 +1457,12 @@ namespace lfs::slam {
                 int source_image_height = 0;
             };
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_kf_meta;
+            std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_frame_meta;
             size_t pair_idx = 0;
             Clock::time_point last_bulk{};
             Clock::time_point last_rig_preview{};
             std::vector<VideoFrame> frames(n_cams);
+            std::vector<bool> has_cached_frame(n_cams, false);
 
             auto export_rig_state = [&](const bool force_publish) {
                 const auto now = Clock::now();
@@ -1373,6 +1471,7 @@ namespace lfs::slam {
                     return;
                 last_bulk = now;
 
+                const auto& cur_cam = eng.camera();
                 auto& map = eng.map();
                 std::lock_guard lock(map.mutex);
                 state.map_version = map.geometry_version;
@@ -1421,94 +1520,126 @@ namespace lfs::slam {
                     std::copy(pars.begin(), pars.end(), state.point_parallax_deg.ptr<float>());
                 }
 
+                auto build_sensor_sample = [&](const uint32_t sample_id,
+                                               const uint64_t frame_id,
+                                               const unsigned s,
+                                               const double timestamp,
+                                               const float sharpness,
+                                               const bool is_kf,
+                                               const uint32_t spanning_root,
+                                               const engine::SE3& pose_sw,
+                                               const RigKfSensorMeta* smeta) {
+                    const Eigen::Matrix3d R_wc_s = pose_sw.R.transpose();
+                    const Eigen::Vector3d c_s = pose_sw.center();
+                    const Calibration& cal = cur_cam.multiCameraSensorCalibration(s);
+                    CameraSample cs;
+                    cs.id = sample_id;
+                    cs.pair_index = frame_id;
+                    cs.lens_index = s;
+                    cs.source_video_index = s;
+                    cs.source_video_path = clip_paths[s];
+                    cs.timestamp = timestamp;
+                    cs.sharpness = sharpness;
+                    cs.is_slam_keyframe = is_kf;
+                    cs.spanning_root_id = spanning_root;
+                    cs.map_version = state.map_version;
+                    cs.image_width = cal.width;
+                    cs.image_height = cal.height;
+                    cs.fx = cal.fx;
+                    cs.fy = cal.fy;
+                    cs.cx = cal.cx;
+                    cs.cy = cal.cy;
+                    const int col_w = (smeta && smeta->source_image_width > 0)
+                                          ? smeta->source_image_width
+                                          : videos[s]->sourceWidth();
+                    const int col_h = (smeta && smeta->source_image_height > 0)
+                                          ? smeta->source_image_height
+                                          : videos[s]->sourceHeight();
+                    const int target_w = col_w > 0 ? col_w : cal.width;
+                    const int target_h = col_h > 0 ? col_h : cal.height;
+                    const double sx = cal.width > 0 ? double(target_w) / double(cal.width) : 1.0;
+                    const double sy = cal.height > 0 ? double(target_h) / double(cal.height) : 1.0;
+                    cs.colmap_width = target_w;
+                    cs.colmap_height = target_h;
+                    if (cal.model == Calibration::Model::Fisheye) {
+                        cs.colmap_model_id = 5;
+                        cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                            cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
+                    } else if (cal.model == Calibration::Model::RadialTangential) {
+                        if (std::abs(cal.k[2]) > 1e-12) {
+                            cs.colmap_model_id = 6;
+                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                                cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
+                        } else {
+                            cs.colmap_model_id = 4;
+                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
+                                                cal.k[0], cal.k[1], cal.p1, cal.p2};
+                        }
+                    } else {
+                        cs.colmap_model_id = 1;
+                        cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
+                    }
+                    for (int col = 0; col < 3; ++col)
+                        for (int row = 0; row < 3; ++row)
+                            cs.rotation[col][row] = R_wc_s(row, col);
+                    cs.center = {c_s.x(), c_s.y(), c_s.z()};
+                    if (smeta) {
+                        cs.image_path = smeta->image_path;
+                        cs.source_image_path = smeta->source_image_path;
+                        cs.source_mask_path = smeta->source_mask_path;
+                        cs.source_pts = smeta->source_pts;
+                        cs.source_local_timestamp = smeta->source_local_timestamp;
+                        cs.source_image_width = target_w;
+                        cs.source_image_height = target_h;
+                        if (smeta->valid_mask.is_valid())
+                            cs.native_valid_mask = smeta->valid_mask;
+                    }
+                    return cs;
+                };
+
                 state.cameras.clear();
                 state.cameras.reserve(map.keyframe_order.size() * n_cams);
+                std::unordered_map<uint64_t, std::shared_ptr<engine::Keyframe>> kf_by_frame;
+                kf_by_frame.reserve(map.keyframe_order.size());
                 for (const uint32_t kid : map.keyframe_order) {
                     const auto kf = map.getKeyframe(kid);
-                    if (!kf)
+                    if (!kf || kf->erased)
                         continue;
-                    const Eigen::Matrix3d R_wc_rig = kf->pose_cw.R.transpose();
-                    const Eigen::Vector3d c_rig = kf->pose_cw.center();
+                    kf_by_frame[kf->frame_id] = kf;
                     const auto meta_it = saved_kf_meta.find(kf->frame_id);
+                    const auto fmeta_it = saved_frame_meta.find(kf->frame_id);
                     for (unsigned s = 0; s < n_cams; ++s) {
-                        if (!cam_model.usesSensor(s))
+                        if (!cur_cam.usesSensor(s))
                             continue;
-                        const Eigen::Matrix3d R_wc_s = R_wc_rig * cam_model.R_sr(s).transpose();
-                        const Eigen::Vector3d c_s = c_rig + R_wc_rig * cam_model.sensorOriginInRig(s);
-                        const Calibration& cal = scaled_rig.sensors[s].calibration;
-                        CameraSample cs;
-                        cs.id = uint32_t(kf->id * n_cams + s);
-                        cs.pair_index = kf->frame_id;
-                        cs.lens_index = s;
-                        cs.source_video_index = s;
-                        cs.source_video_path = clip_paths[s];
-                        cs.timestamp = kf->timestamp;
-                        cs.sharpness = kf->sharpness;
-                        cs.is_slam_keyframe = true;
-                        cs.spanning_root_id = kf->spanning_root;
-                        cs.map_version = state.map_version;
-                        cs.image_width = cal.width;
-                        cs.image_height = cal.height;
-                        cs.fx = cal.fx;
-                        cs.fy = cal.fy;
-                        cs.cx = cal.cx;
-                        cs.cy = cal.cy;
+                        const engine::SE3 pose_sw =
+                            (s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
+                             kf->sensor_poses_cw[s].t.allFinite())
+                                ? kf->sensor_poses_cw[s]
+                            : (s < kf->sensor_subframe_R.size() && kf->sensor_subframe_R[s].allFinite())
+                                ? engine::SE3{kf->sensor_subframe_R[s] * cur_cam.R_sr(s) * kf->pose_cw.R,
+                                              kf->sensor_subframe_R[s] *
+                                                  (cur_cam.R_sr(s) * kf->pose_cw.t + cur_cam.t_sr(s))}
+                                : engine::SE3{cur_cam.R_sr(s) * kf->pose_cw.R,
+                                              cur_cam.R_sr(s) * kf->pose_cw.t + cur_cam.t_sr(s)};
                         const RigKfSensorMeta* smeta =
                             (meta_it != saved_kf_meta.end() && s < meta_it->second.size())
                                 ? &meta_it->second[s]
-                                : nullptr;
-                        const int col_w = (smeta && smeta->source_image_width > 0)
-                                              ? smeta->source_image_width
-                                              : videos[s]->sourceWidth();
-                        const int col_h = (smeta && smeta->source_image_height > 0)
-                                              ? smeta->source_image_height
-                                              : videos[s]->sourceHeight();
-                        const int target_w = col_w > 0 ? col_w : cal.width;
-                        const int target_h = col_h > 0 ? col_h : cal.height;
-                        const double sx = cal.width > 0 ? double(target_w) / double(cal.width) : 1.0;
-                        const double sy = cal.height > 0 ? double(target_h) / double(cal.height) : 1.0;
-                        cs.colmap_width = target_w;
-                        cs.colmap_height = target_h;
-                        if (cal.model == Calibration::Model::Fisheye) {
-                            cs.colmap_model_id = 5;
-                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                                cal.k[0], cal.k[1], cal.k[2], cal.k[3]};
-                        } else if (cal.model == Calibration::Model::RadialTangential) {
-                            if (std::abs(cal.k[2]) > 1e-12) {
-                                cs.colmap_model_id = 6;
-                                cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                                    cal.k[0], cal.k[1], cal.p1, cal.p2, cal.k[2], 0.0, 0.0, 0.0};
-                            } else {
-                                cs.colmap_model_id = 4;
-                                cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy,
-                                                    cal.k[0], cal.k[1], cal.p1, cal.p2};
-                            }
-                        } else {
-                            cs.colmap_model_id = 1;
-                            cs.colmap_params = {cal.fx * sx, cal.fy * sy, (cal.cx + 0.5) * sx, (cal.cy + 0.5) * sy};
-                        }
-                        for (int col = 0; col < 3; ++col)
-                            for (int row = 0; row < 3; ++row)
-                                cs.rotation[col][row] = R_wc_s(row, col);
-                        cs.center = {c_s.x(), c_s.y(), c_s.z()};
-                        if (smeta) {
-                            cs.image_path = smeta->image_path;
-                            cs.source_image_path = smeta->source_image_path;
-                            cs.source_mask_path = smeta->source_mask_path;
-                            cs.source_pts = smeta->source_pts;
-                            cs.source_local_timestamp = smeta->source_local_timestamp;
-                            cs.source_image_width = target_w;
-                            cs.source_image_height = target_h;
-                            if (smeta->valid_mask.is_valid())
-                                cs.native_valid_mask = smeta->valid_mask;
-                        }
-                        state.cameras.push_back(std::move(cs));
+                                : ((fmeta_it != saved_frame_meta.end() && s < fmeta_it->second.size())
+                                       ? &fmeta_it->second[s]
+                                       : nullptr);
+                        state.cameras.push_back(build_sensor_sample(
+                            uint32_t(kf->id * n_cams + s), kf->frame_id, s, kf->timestamp, kf->sharpness,
+                            true, kf->spanning_root, pose_sw, smeta));
                     }
                 }
                 state.keyframes = map.numKeyframes();
 
                 state.trajectory.clear();
                 state.trajectory.reserve(map.trajectory.size());
+                if (force_publish) {
+                    state.tracked_rig_cameras.clear();
+                    state.tracked_rig_cameras.reserve(map.trajectory.size() * n_cams);
+                }
                 const auto resolved_poses = map.resolveTrajectoryPoses();
                 bool pending_segment_break = false;
                 for (size_t ti = 0; ti < map.trajectory.size(); ++ti) {
@@ -1531,6 +1662,47 @@ namespace lfs::slam {
                             tc.rotation[col][row] = R_wc(row, col);
                     tc.center = {c.x(), c.y(), c.z()};
                     state.trajectory.push_back(std::move(tc));
+
+                    if (force_publish) {
+                        const auto kfit = kf_by_frame.find(rec.frame_id);
+                        const auto kf = (kfit != kf_by_frame.end()) ? kfit->second : nullptr;
+                        const auto kf_meta_it = kf ? saved_kf_meta.find(rec.frame_id) : saved_kf_meta.end();
+                        const auto fr_meta_it = saved_frame_meta.find(rec.frame_id);
+                        for (unsigned s = 0; s < n_cams; ++s) {
+                            if (!cur_cam.usesSensor(s))
+                                continue;
+                            const RigKfSensorMeta* smeta =
+                                (kf && kf_meta_it != saved_kf_meta.end() && s < kf_meta_it->second.size())
+                                    ? &kf_meta_it->second[s]
+                                    : ((fr_meta_it != saved_frame_meta.end() && s < fr_meta_it->second.size())
+                                           ? &fr_meta_it->second[s]
+                                           : nullptr);
+                            if (!smeta)
+                                continue;
+                            engine::SE3 pose_sw;
+                            if (kf && s < kf->sensor_poses_cw.size() && kf->sensor_poses_cw[s].R.allFinite() &&
+                                kf->sensor_poses_cw[s].t.allFinite()) {
+                                pose_sw = kf->sensor_poses_cw[s];
+                            } else if (s < rec.sensor_poses_cw.size() && rec.sensor_poses_cw[s].R.allFinite() &&
+                                       rec.sensor_poses_cw[s].t.allFinite()) {
+                                pose_sw = rec.sensor_poses_cw[s];
+                            } else if (s < rec.sensor_subframe_R.size() && rec.sensor_subframe_R[s].allFinite()) {
+                                pose_sw = engine::SE3{rec.sensor_subframe_R[s] * cur_cam.R_sr(s) * pose.R,
+                                                      rec.sensor_subframe_R[s] *
+                                                          (cur_cam.R_sr(s) * pose.t + cur_cam.t_sr(s))};
+                            } else {
+                                pose_sw = engine::SE3{cur_cam.R_sr(s) * pose.R,
+                                                      cur_cam.R_sr(s) * pose.t + cur_cam.t_sr(s)};
+                            }
+                            const uint32_t sid =
+                                kf ? uint32_t(kf->id * n_cams + s)
+                                   : (0x80000000u | (static_cast<uint32_t>(ti * n_cams + s) & 0x7FFFFFFFu));
+                            state.tracked_rig_cameras.push_back(build_sensor_sample(
+                                sid, rec.frame_id, s, rec.timestamp,
+                                kf ? kf->sharpness : rec.sharpness, kf != nullptr,
+                                kf ? kf->spanning_root : UINT32_MAX, pose_sw, smeta));
+                        }
+                    }
                 }
                 state.tracked_frames = state.trajectory.size();
                 if (force_publish) {
@@ -1545,8 +1717,14 @@ namespace lfs::slam {
                             if (!okf || okf->erased || oidx >= okf->observations.size())
                                 continue;
                             const auto& obs = okf->observations[oidx];
+                            const unsigned s = cur_cam.effectiveSensor(obs.sensor, okf->mono_camera_index);
                             Eigen::Vector2d uv;
-                            if (cam_model.projectRig(obs.sensor, okf->pose_cw * lm->position, uv, false)) {
+                            const bool ok =
+                                (s < okf->sensor_poses_cw.size() && okf->sensor_poses_cw[s].R.allFinite() &&
+                                 okf->sensor_poses_cw[s].t.allFinite())
+                                    ? cur_cam.projectSensor(s, okf->sensor_poses_cw[s] * lm->position, uv, false)
+                                    : cur_cam.projectRig(s, okf->pose_cw * lm->position, uv, false);
+                            if (ok) {
                                 const double e = (uv - obs.pixel).norm();
                                 if (std::isfinite(e) && e < 50.0)
                                     reproj_errs.push_back(e);
@@ -1562,9 +1740,16 @@ namespace lfs::slam {
                     }
                 }
                 if (force_publish || !state.gravity_alignment.available) {
-                    const auto visual_grav = estimateVisualGravityFromPoses(state.trajectorySamples());
-                    if (visual_grav.available)
-                        state.gravity_alignment = visual_grav;
+                    const auto traj_samples = state.trajectorySamples();
+                    auto imu_grav = rig_gravity.estimate(traj_samples);
+                    imu_grav.stabilized_imu = rig_gravity_stabilized;
+                    if (imu_grav.available && !imu_grav.stabilized_imu) {
+                        state.gravity_alignment = imu_grav;
+                    } else {
+                        const auto visual_grav = estimateVisualGravityFromPoses(traj_samples);
+                        if (visual_grav.available)
+                            state.gravity_alignment = visual_grav;
+                    }
                 }
             };
 
@@ -1577,10 +1762,36 @@ namespace lfs::slam {
                     break;
 
                 bool all_ok = true;
-                for (size_t s = 0; s < n_cams; ++s) {
-                    if (!videos[s]->next(frames[s], next_t)) {
+                if (gpmf_sync.valid) {
+                    if (!videos[0]->next(frames[0], next_t)) {
                         all_ok = false;
-                        break;
+                    } else {
+                        has_cached_frame[0] = true;
+                        const double t_common = frames[0].timestamp;
+                        for (size_t s = 1; s < n_cams; ++s) {
+                            const double t_ref_local_s = t_common - gpmf_sync.offsets_s[s];
+                            if (t_ref_local_s < -0.5 * frame_period_s[s]) {
+                                all_ok = false;
+                                break;
+                            }
+                            if (has_cached_frame[s] &&
+                                std::abs(frames[s].timestamp - t_ref_local_s) <= 0.50 * frame_period_s[s]) {
+                                continue;
+                            }
+                            const double target_min_s = std::max(0.0, t_ref_local_s - 0.49 * frame_period_s[s]);
+                            if (!videos[s]->next(frames[s], target_min_s)) {
+                                all_ok = false;
+                                break;
+                            }
+                            has_cached_frame[s] = true;
+                        }
+                    }
+                } else {
+                    for (size_t s = 0; s < n_cams; ++s) {
+                        if (!videos[s]->next(frames[s], next_t)) {
+                            all_ok = false;
+                            break;
+                        }
                     }
                 }
                 if (!all_ok)
@@ -1592,6 +1803,22 @@ namespace lfs::slam {
                 fd.frame_id = pair_idx;
                 fd.timestamp = frame_ts;
                 fd.ensureGridCount(n_cams);
+                fd.motion = rig_motion.frame(frame_ts);
+                fd.sensor_subframe_R.assign(n_cams, Eigen::Matrix3d::Identity());
+                if (gpmf_sync.valid) {
+                    for (size_t s = 1; s < n_cams; ++s) {
+                        if (!gpmfs[s])
+                            continue;
+                        const double t_ref_local_s = frame_ts - gpmf_sync.offsets_s[s];
+                        const double dt_s = frames[s].timestamp - t_ref_local_s;
+                        if (std::abs(dt_s) >= 1e-4 && std::abs(dt_s) <= 0.15) {
+                            if (const auto dR = gpmfs[s]->integrateRotation(t_ref_local_s, frames[s].timestamp)) {
+                                if (dR->allFinite())
+                                    fd.sensor_subframe_R[s] = *dR;
+                            }
+                        }
+                    }
+                }
 
                 std::vector<std::vector<uint8_t>> sensor_descs(n_cams);
                 std::vector<std::vector<uint32_t>> sensor_obs_indices(n_cams);
@@ -1670,6 +1897,7 @@ namespace lfs::slam {
                     const Calibration& cal = scaled_rig.sensors[s].calibration;
                     const Eigen::Vector3d origin_rig = cam_model.sensorOriginInRig(s);
                     const Eigen::Matrix3d R_rs = cam_model.R_sr(s).transpose();
+                    const Eigen::Matrix3d R_sub_inv = fd.sensor_subframe_R[s].transpose();
 
                     for (size_t i = 0; i < kps.size(); ++i) {
                         if (mptr && cal.width > 0 && cal.height > 0) {
@@ -1689,7 +1917,7 @@ namespace lfs::slam {
                         obs.pixel = {kps[i].pt.x, kps[i].pt.y};
                         obs.bearing_sensor = *b;
                         obs.rig_origin = origin_rig;
-                        obs.rig_dir = (R_rs * (*b)).normalized();
+                        obs.rig_dir = (R_rs * (R_sub_inv * (*b))).normalized();
                         obs.sigma_px = 1.0f + 0.15f * float(std::clamp(kps[i].octave, 0, 8));
                         obs.angle_deg = kps[i].angle;
                         obs.octave = kps[i].octave;
@@ -1714,30 +1942,47 @@ namespace lfs::slam {
                 if (sharp_count > 0)
                     fd.sharpness = float(sharp_sum / double(sharp_count));
 
-                // Cross-sensor stereo matching across active sensor pairs with non-zero metric baseline.
+                // Cross-sensor stereo matching across active sensor pairs ordered by descending baseline
+                // so wider stereo pairs claim distant observations before narrow adjacent pairs.
                 std::vector<DescriptorBatchItem> stereo_items;
                 std::vector<DescriptorBatchPair> stereo_pairs;
                 std::vector<std::pair<unsigned, unsigned>> stereo_sensors;
                 std::vector<int> sensor_item_idx(n_cams, -1);
+                struct StereoPairCandidate {
+                    unsigned s1 = 0;
+                    unsigned s2 = 0;
+                    double baseline = 0.0;
+                };
+                std::vector<StereoPairCandidate> pair_candidates;
                 for (unsigned s1 = 0; s1 < n_cams; ++s1) {
                     if (!cam_model.usesSensor(s1) || sensor_obs_indices[s1].empty())
                         continue;
                     for (unsigned s2 = s1 + 1; s2 < n_cams; ++s2) {
                         if (!cam_model.usesSensor(s2) || sensor_obs_indices[s2].empty())
                             continue;
-                        if (cam_model.baseline(s1, s2) <= 1e-4)
+                        const double b = cam_model.baseline(s1, s2);
+                        if (b <= 1e-4)
                             continue;
-                        if (sensor_item_idx[s1] < 0) {
-                            sensor_item_idx[s1] = int(stereo_items.size());
-                            stereo_items.push_back({sensor_descs[s1], uint32_t(sensor_obs_indices[s1].size())});
-                        }
-                        if (sensor_item_idx[s2] < 0) {
-                            sensor_item_idx[s2] = int(stereo_items.size());
-                            stereo_items.push_back({sensor_descs[s2], uint32_t(sensor_obs_indices[s2].size())});
-                        }
-                        stereo_pairs.push_back({uint32_t(sensor_item_idx[s1]), uint32_t(sensor_item_idx[s2])});
-                        stereo_sensors.emplace_back(s1, s2);
+                        pair_candidates.push_back({s1, s2, b});
                     }
+                }
+                std::stable_sort(pair_candidates.begin(), pair_candidates.end(),
+                                 [](const StereoPairCandidate& a, const StereoPairCandidate& b) {
+                                     return a.baseline > b.baseline;
+                                 });
+                for (const auto& pc : pair_candidates) {
+                    const unsigned s1 = pc.s1;
+                    const unsigned s2 = pc.s2;
+                    if (sensor_item_idx[s1] < 0) {
+                        sensor_item_idx[s1] = int(stereo_items.size());
+                        stereo_items.push_back({sensor_descs[s1], uint32_t(sensor_obs_indices[s1].size())});
+                    }
+                    if (sensor_item_idx[s2] < 0) {
+                        sensor_item_idx[s2] = int(stereo_items.size());
+                        stereo_items.push_back({sensor_descs[s2], uint32_t(sensor_obs_indices[s2].size())});
+                    }
+                    stereo_pairs.push_back({uint32_t(sensor_item_idx[s1]), uint32_t(sensor_item_idx[s2])});
+                    stereo_sensors.emplace_back(s1, s2);
                 }
                 if (!stereo_pairs.empty()) {
                     SiftMatchConfig scfg;
@@ -1761,9 +2006,15 @@ namespace lfs::slam {
                                 id_pose, o2.rig_origin, o2.rig_dir);
                             if (!tri.valid)
                                 continue;
+                            const Eigen::Vector3d p_s1 =
+                                fd.sensor_subframe_R[s1] *
+                                (cam_model.R_sr(s1) * tri.position + cam_model.t_sr(s1));
+                            const Eigen::Vector3d p_s2 =
+                                fd.sensor_subframe_R[s2] *
+                                (cam_model.R_sr(s2) * tri.position + cam_model.t_sr(s2));
                             Eigen::Vector2d uv1, uv2;
-                            if (!cam_model.projectRig(s1, tri.position, uv1, true) ||
-                                !cam_model.projectRig(s2, tri.position, uv2, true))
+                            if (!cam_model.projectSensor(s1, p_s1, uv1, true) ||
+                                !cam_model.projectSensor(s2, p_s2, uv2, true))
                                 continue;
                             if ((uv1 - o1.pixel).squaredNorm() <= 6.25 &&
                                 (uv2 - o2.pixel).squaredNorm() <= 6.25) {
@@ -1774,7 +2025,27 @@ namespace lfs::slam {
                     }
                 }
 
+                {
+                    auto& frame_meta = saved_frame_meta[pair_idx];
+                    frame_meta.resize(n_cams);
+                    for (unsigned s = 0; s < n_cams; ++s) {
+                        if (!cam_model.usesSensor(s))
+                            continue;
+                        auto& fm = frame_meta[s];
+                        fm.source_image_path = frames[s].source_image_path;
+                        fm.source_mask_path = frames[s].source_mask_path;
+                        fm.source_pts = frames[s].source_pts;
+                        fm.source_local_timestamp = frames[s].timestamp;
+                        fm.source_image_width = frames[s].source_image_width;
+                        fm.source_image_height = frames[s].source_image_height;
+                    }
+                }
                 const auto tm = eng.processFrame(fd);
+                rig_motion.observe(fd.motion, tm.pose_cw.R,
+                                   tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
+                state.orientation_status = rig_motion.status();
+                if (tm.imu_prior_used)
+                    ++state.orientation_predictions;
                 if (tm.inserted_keyframe) {
                     auto& meta_for_kf = saved_kf_meta[pair_idx];
                     meta_for_kf.resize(n_cams);
@@ -1843,10 +2114,18 @@ namespace lfs::slam {
                 state.phase = SlamPhase::Refining;
                 state.state = "Refining";
                 publish(state);
-                (void)eng.finish([&] {
+                const auto ba_begin = Clock::now();
+                state.final_ba_attempted = true;
+                const auto ba_stats = eng.finish([&] {
                     export_rig_state(true);
                     publish(state);
                 });
+                state.final_ba_seconds = seconds(ba_begin);
+                state.final_ba_applied = ba_stats.applied;
+                state.final_ba_iterations = ba_stats.iterations;
+                state.final_ba_initial_cost = ba_stats.initial_cost;
+                state.final_ba_final_cost = ba_stats.final_cost;
+                state.final_ba_status = ba_stats.applied ? "applied" : "skipped";
             }
             export_rig_state(true);
             state.preview = {};
@@ -1921,6 +2200,24 @@ namespace lfs::slam {
                     clip_paths.size() > 1
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop);
+                if (clip_paths.size() > 1 && metadata.report.contains("video_paths") &&
+                    metadata.report.at("video_paths").is_array()) {
+                    std::vector<std::filesystem::path> valid_paths;
+                    valid_paths.reserve(metadata.report.at("video_paths").size());
+                    for (const auto& entry : metadata.report.at("video_paths")) {
+                        if (entry.is_string())
+                            valid_paths.push_back(core::utf8_to_path(entry.get<std::string>()));
+                    }
+                    if (!valid_paths.empty() && valid_paths.size() != clip_paths.size()) {
+                        LOG_INFO("Multi-video SLAM using {} usable video(s) ({} skipped)",
+                                 valid_paths.size(), clip_paths.size() - valid_paths.size());
+                        clip_paths = std::move(valid_paths);
+                        options.video = clip_paths.front();
+                        options.videos = clip_paths.size() > 1 ? clip_paths : std::vector<std::filesystem::path>{};
+                        state.source_video_paths = clip_paths;
+                        state.video_count = clip_paths.size();
+                    }
+                }
                 if (multi_rig) {
                     if (metadata.report.value("input_kind", std::string{}) != "multi_video" ||
                         !metadata.report.contains("video_tracks") ||
@@ -2033,6 +2330,7 @@ namespace lfs::slam {
                     }
                     const bool parallel_has_map = par.merged_map && par.merged_map->numKeyframes() > 0;
                     if (parallel_has_map || stop.stop_requested()) {
+                        state.source_color_matrix = options.color_matrix;
                         populateSnapshotFromMergedMap(par, state);
                         publish(state);
 
@@ -2079,9 +2377,167 @@ namespace lfs::slam {
                 const double initial_local_seek = std::max(0.0, initial_seek_time - probed_offsets[start_clip_idx]);
                 if (initial_local_seek > 0.0 && !options.realtime)
                     active_video->seek(initial_local_seek);
-                const auto calibration = loadCalibration(
+                std::unordered_map<size_t, std::optional<AutoCircularFisheyeProbeResult>> clip_fisheye_probes;
+                auto probe_clip_fisheye = [&](size_t idx, const Calibration& fallback_cal,
+                                              int trk_w, int trk_h)
+                    -> const std::optional<AutoCircularFisheyeProbeResult>& {
+                    auto [it, inserted] = clip_fisheye_probes.try_emplace(idx);
+                    if (inserted && options.calibration.empty()) {
+                        it->second = probeVideoAutoCircularFisheye(
+                            clip_paths[idx], video_options, fallback_cal, trk_w, trk_h, stop);
+                    }
+                    return it->second;
+                };
+
+                auto probe_anycalib_auto_pinhole = [&](size_t idx, Calibration& cal) {
+                    if (!options.calibration.empty() || stop.stop_requested())
+                        return;
+                    if (!cal.source.starts_with("Automatic pinhole") || cal.isAutoCircularFisheye())
+                        return;
+                    if (cal.width < 64 || cal.height < 64)
+                        return;
+                    // AnyCalib is trained for aspect ratios in [0.5, 2.0] and center-crops wider
+                    // panoramas/strips, discarding peripheral perspective cues needed for focal estimation.
+                    const double aspect =
+                        std::max(double(cal.width) / double(cal.height), double(cal.height) / double(cal.width));
+                    if (aspect > 2.15)
+                        return;
+                    std::filesystem::path calib_weights = options.calib_weights;
+                    if (calib_weights.empty())
+                        calib_weights = core::nn::models::defaultAnyCalibWeightsPath();
+                    std::error_code wec;
+                    if (calib_weights.empty() || !core::native_fs::is_regular_file(calib_weights, wec))
+                        return;
+
+                    try {
+                        VideoOptions probe_opts = video_options;
+                        probe_opts.causal_replay = false;
+                        probe_opts.source_epoch = {};
+                        probe_opts.retain_cpu_preview = false;
+                        probe_opts.tonemap_preview = false;
+                        probe_opts.read_motion_metadata = false;
+                        probe_opts.metadata_callback = {};
+
+                        Video probe(clip_paths[idx], /*max_width=*/512, stop, probe_opts);
+                        const int probe_w = probe.width();
+                        const int probe_h = probe.height();
+                        if (probe_w < 64 || probe_h < 64)
+                            return;
+
+                        std::vector<VideoFrame> sample_frames;
+                        sample_frames.reserve(5);
+                        VideoFrame vf;
+                        if (probe.next(vf, 0.0) && vf.rgb.is_valid())
+                            sample_frames.push_back(std::move(vf));
+                        const double dur = probe.duration();
+                        if (!stop.stop_requested() && std::isfinite(dur) && dur > 1.5) {
+                            for (const double frac : {0.20, 0.40, 0.60, 0.80}) {
+                                if (stop.stop_requested())
+                                    break;
+                                try {
+                                    const double target_t = dur * frac;
+                                    probe.seek(target_t);
+                                    VideoFrame sf;
+                                    if (probe.next(sf, std::max(0.0, target_t - 0.1)) && sf.rgb.is_valid())
+                                        sample_frames.push_back(std::move(sf));
+                                } catch (...) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (sample_frames.empty())
+                            return;
+
+                        std::vector<core::Tensor> probe_chw_frames;
+                        probe_chw_frames.reserve(sample_frames.size());
+                        for (const auto& sf : sample_frames) {
+                            if (stop.stop_requested())
+                                break;
+                            core::Tensor rgb_cpu =
+                                sf.rgb.device() == core::Device::CPU ? sf.rgb.contiguous() : sf.rgb.to(core::Device::CPU).contiguous();
+                            if (rgb_cpu.ndim() != 3 || rgb_cpu.shape()[2] != 3 || rgb_cpu.dtype() != core::DataType::UInt8)
+                                continue;
+                            const int h = static_cast<int>(rgb_cpu.shape()[0]);
+                            const int w = static_cast<int>(rgb_cpu.shape()[1]);
+                            if (w < 64 || h < 64)
+                                continue;
+                            const unsigned quarter = depthQuarterTurnsForDisplayRotation(sf.display_rotation);
+                            const glm::ivec2 rot_sz = depthRotatedSize(w, h, quarter);
+                            const int rot_w = rot_sz.x;
+                            const int rot_h = rot_sz.y;
+                            auto chw = core::Tensor::empty(
+                                core::TensorShape{3, static_cast<size_t>(rot_h), static_cast<size_t>(rot_w)},
+                                core::Device::CPU, core::DataType::Float32);
+                            const auto* src = rgb_cpu.ptr<uint8_t>();
+                            float* dst = chw.ptr<float>();
+                            const size_t plane = static_cast<size_t>(rot_w) * static_cast<size_t>(rot_h);
+                            constexpr float kInv255 = 1.0f / 255.0f;
+                            for (int y = 0; y < h; ++y) {
+                                for (int x = 0; x < w; ++x) {
+                                    const size_t si = (static_cast<size_t>(y) * size_t(w) + size_t(x)) * 3;
+                                    const size_t di = (quarter == 0)
+                                                          ? (static_cast<size_t>(y) * size_t(w) + size_t(x))
+                                                          : depthRotatedPixel(x, y, w, h, quarter);
+                                    dst[di] = float(src[si + 0]) * kInv255;
+                                    dst[plane + di] = float(src[si + 1]) * kInv255;
+                                    dst[2 * plane + di] = float(src[si + 2]) * kInv255;
+                                }
+                            }
+                            probe_chw_frames.push_back(std::move(chw));
+                        }
+                        if (probe_chw_frames.empty())
+                            return;
+
+                        const auto est = SlamGpuService::instance().estimateCalibration(
+                            CalibProbeRequest{calib_weights, std::move(probe_chw_frames),
+                                              /*fix_principal_point=*/clip_paths.size() != 1,
+                                              stop,
+                                              {}});
+                        if (est.valid && std::isfinite(est.focal_over_diag)) {
+                            const double diag = std::hypot(double(cal.width), double(cal.height));
+                            const double f_med = est.focal_over_diag * diag;
+                            if (std::isfinite(f_med) && f_med >= 0.25 * diag && f_med <= 2.5 * diag) {
+                                const double old_f = cal.fx;
+                                cal.fx = f_med;
+                                cal.fy = f_med;
+                                if (est.offset_x != 0 || est.offset_y != 0) {
+                                    float dx = float(est.offset_x), dy = float(est.offset_y);
+                                    depthOriginalVectorBasis(dx, dy, depthQuarterTurnsForDisplayRotation(sample_frames.front().display_rotation));
+                                    cal.cx = (0.5 + dx) * cal.width;
+                                    cal.cy = (0.5 + dy) * cal.height;
+                                    cal.centered_principal_point = false;
+                                }
+                                if (est.has_radial_prior && std::isfinite(est.radial_k1)) {
+                                    cal.model = Calibration::Model::RadialTangential;
+                                    cal.k[0] = est.radial_k1;
+                                }
+                                cal.source =
+                                    "Automatic pinhole estimate (AnyCalib focal prior; provide calibration JSON for exact intrinsics)";
+                                LOG_INFO("AnyCalib auto-pinhole focal prior ({}x{}, {} view(s)): f {:.1f} -> {:.1f} px, k1={:.3f} (hFoV {:.1f} deg, rms {:.2f} deg)",
+                                         cal.width, cal.height, est.views_used, old_f, f_med,
+                                         est.has_radial_prior ? est.radial_k1 : 0.0,
+                                         2.0 * std::atan(0.5 * double(cal.width) / f_med) * (180.0 / 3.14159265358979323846),
+                                         est.rms_angular_error_deg);
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_DEBUG("AnyCalib auto-pinhole focal probe skipped: {}", e.what());
+                    }
+                };
+
+                auto calibration = loadCalibration(
                     clip_paths[start_clip_idx], options.calibration,
                     active_video->sourceWidth(), active_video->sourceHeight(), options.camera_vendor, stop);
+                core::Tensor initial_tracking_aperture_mask;
+                core::Tensor initial_native_aperture_mask;
+                if (const auto& fisheye_probe = probe_clip_fisheye(
+                        start_clip_idx, calibration, active_video->width(), active_video->height())) {
+                    calibration = fisheye_probe->calibration;
+                    initial_tracking_aperture_mask = fisheye_probe->tracking_mask;
+                    initial_native_aperture_mask = fisheye_probe->native_mask;
+                } else {
+                    probe_anycalib_auto_pinhole(start_clip_idx, calibration);
+                }
                 state.calibration_source = calibration.source;
                 state.centered_principal_point = calibration.centered_principal_point;
                 state.source_video_path = clip_paths[start_clip_idx];
@@ -2094,7 +2550,13 @@ namespace lfs::slam {
                 state.message = "Preparing GPU SIFT and place recognition";
                 state.startup_progress = 0.45;
                 publish(state);
-                Tracker tracker(calibration.scaled(active_video->width(), active_video->height()), options, stop);
+                Tracker tracker(calibration.scaled(active_video->width(), active_video->height()),
+                                options, stop, &refreshed_metadata);
+                if (initial_tracking_aperture_mask.is_valid() || initial_native_aperture_mask.is_valid()) {
+                    tracker.setApertureMasks(static_cast<uint32_t>(start_clip_idx),
+                                             std::move(initial_tracking_aperture_mask),
+                                             std::move(initial_native_aperture_mask));
+                }
                 if (start_clip_idx > 0) {
                     tracker.beginNewClip(static_cast<uint32_t>(start_clip_idx), nullptr, probed_offsets[start_clip_idx]);
                 }
@@ -2102,7 +2564,7 @@ namespace lfs::slam {
                 if (!options.no_dense && !options.depth_weights.empty() && options.progressive_depth) {
                     state.state = "Loading depth";
                     state.message = "Loading depth estimation model";
-                    state.depth_message = "Loading MoGe-3";
+                    state.depth_message = "Loading DA3METRIC-LARGE";
                     state.startup_progress = 0.80;
                     publish(state);
                     depth = std::make_unique<DepthWorker>(*this, options, stop);
@@ -2135,6 +2597,8 @@ namespace lfs::slam {
                     uint32_t clip_id = 0;
                     double clip_time_offset = 0.0;
                     std::optional<Calibration> clip_calibration;
+                    core::Tensor clip_tracking_aperture_mask;
+                    core::Tensor clip_native_valid_mask;
                 };
                 const double total_session_duration = state.duration;
                 const size_t pipeline_queue_capacity = std::max<size_t>(1, options.pipeline_queue_capacity);
@@ -2157,6 +2621,8 @@ namespace lfs::slam {
                         bool has_emitted_frame = false;
                         double last_emitted_global_t = 0.0;
                         std::optional<Calibration> pending_clip_cal;
+                        core::Tensor pending_clip_tracking_mask;
+                        core::Tensor pending_clip_native_mask;
                         AutoDynamicMasker auto_masker;
                         for (;;) {
                             {
@@ -2198,10 +2664,18 @@ namespace lfs::slam {
                                 if (current_epoch + clip_offset_dur > now_tp)
                                     current_epoch = now_tp - clip_offset_dur;
                                 active_video->setSourceEpoch(current_epoch + clip_offset_dur);
-                                const auto clip_cal = loadCalibration(
+                                auto clip_cal = loadCalibration(
                                     clip_paths[clip_idx], options.calibration,
                                     active_video->sourceWidth(), active_video->sourceHeight(),
                                     options.camera_vendor, stop);
+                                pending_clip_tracking_mask = {};
+                                pending_clip_native_mask = {};
+                                if (const auto& fisheye_probe = probe_clip_fisheye(
+                                        clip_idx, clip_cal, active_video->width(), active_video->height())) {
+                                    clip_cal = fisheye_probe->calibration;
+                                    pending_clip_tracking_mask = fisheye_probe->tracking_mask;
+                                    pending_clip_native_mask = fisheye_probe->native_mask;
+                                }
                                 pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                 local_next_timestamp = 0.0;
                                 continue;
@@ -2253,10 +2727,18 @@ namespace lfs::slam {
                                             if (current_epoch + clip_offset_dur > now_tp)
                                                 current_epoch = now_tp - clip_offset_dur;
                                             active_video->setSourceEpoch(current_epoch + clip_offset_dur);
-                                            const auto clip_cal = loadCalibration(
+                                            auto clip_cal = loadCalibration(
                                                 clip_paths[clip_idx], options.calibration,
                                                 active_video->sourceWidth(), active_video->sourceHeight(),
                                                 options.camera_vendor, stop);
+                                            pending_clip_tracking_mask = {};
+                                            pending_clip_native_mask = {};
+                                            if (const auto& fisheye_probe = probe_clip_fisheye(
+                                                    clip_idx, clip_cal, active_video->width(), active_video->height())) {
+                                                clip_cal = fisheye_probe->calibration;
+                                                pending_clip_tracking_mask = fisheye_probe->tracking_mask;
+                                                pending_clip_native_mask = fisheye_probe->native_mask;
+                                            }
                                             pending_clip_cal = clip_cal.scaled(active_video->width(), active_video->height());
                                             local_next_timestamp = seek_local;
                                             continue;
@@ -2299,6 +2781,8 @@ namespace lfs::slam {
                             queued.starts_new_clip = (clip_idx != tracker_clip_idx);
                             if (queued.starts_new_clip) {
                                 queued.clip_calibration = std::move(pending_clip_cal);
+                                queued.clip_tracking_aperture_mask = std::move(pending_clip_tracking_mask);
+                                queued.clip_native_valid_mask = std::move(pending_clip_native_mask);
                                 tracker_clip_idx = clip_idx;
                                 auto_masker.reset();
                             }
@@ -2363,6 +2847,11 @@ namespace lfs::slam {
                     }
                 } decoder_guard{decoder, queue_mutex, queue_condition, mutex, condition, finish_decode};
                 tbb::task_arena arena(4);
+                // Live delivery has a replaceable pending snapshot. In offline
+                // reconstruction, admit depth views only from the final optimized map
+                // so output never depends on worker thread scheduling.
+                const bool final_map_depth = options.ordered_offline_reconstruction && !options.realtime &&
+                                             !metadata.vi_mcap && clip_paths.size() == 1;
                 uint64_t submitted_bulk = 0;
                 while (!stop.stop_requested()) {
                     waitWhilePaused(stop);
@@ -2388,6 +2877,9 @@ namespace lfs::slam {
                         tracker.beginNewClip(queued.clip_id,
                                              queued.clip_calibration ? &*queued.clip_calibration : nullptr,
                                              queued.clip_time_offset);
+                        tracker.setApertureMasks(queued.clip_id,
+                                                 std::move(queued.clip_tracking_aperture_mask),
+                                                 std::move(queued.clip_native_valid_mask));
                     }
                     state.active_video_index = frame.source_video_index;
                     if (!frame.source_video_path.empty())
@@ -2494,7 +2986,7 @@ namespace lfs::slam {
                     timing.hardware = frame.hardware;
                     timing.map_version = state.map_version;
                     publish(state, &timing);
-                    if (depth && state.bulk_revision != submitted_bulk) {
+                    if (depth && !final_map_depth && state.bulk_revision != submitted_bulk) {
                         if (depth->enqueue(state))
                             submitted_bulk = state.bulk_revision;
                     }
@@ -2509,13 +3001,48 @@ namespace lfs::slam {
                 const auto drain_begin = Clock::now();
                 tracker.finish(state, [&] { publish(state); });
                 state.optimization_drain_seconds = seconds(drain_begin);
+                if (!stop.stop_requested() && !options.trajectory_output_dir.empty()) {
+                    auto tracked = tracker.trackedTrajectoryPoses();
+                    if (tracked.empty())
+                        tracked = tracker.slamKeyframePoses();
+                    if (!tracked.empty()) {
+                        std::sort(tracked.begin(), tracked.end(),
+                                  [](const Tracker::SlamKeyframePose& a, const Tracker::SlamKeyframePose& b) {
+                                      return a.timestamp < b.timestamp;
+                                  });
+                        std::vector<TumPose> tum_poses;
+                        tum_poses.reserve(tracked.size());
+                        for (const auto& sp : tracked) {
+                            const Eigen::Matrix3d R_wc = sp.R_cw.transpose();
+                            const Eigen::Vector3d p_wc = -(R_wc * sp.t_cw);
+                            if (!R_wc.allFinite() || !p_wc.allFinite())
+                                continue;
+                            const Eigen::Quaterniond q_wc(R_wc);
+                            TumPose tp;
+                            tp.timestamp_s = sp.timestamp;
+                            tp.position = {p_wc.x(), p_wc.y(), p_wc.z()};
+                            tp.quat_xyzw = {q_wc.x(), q_wc.y(), q_wc.z(), q_wc.w()};
+                            tum_poses.push_back(tp);
+                        }
+                        if (!tum_poses.empty()) {
+                            std::error_code ec;
+                            lfs::core::native_fs::create_directories(options.trajectory_output_dir, ec);
+                            const auto traj_path = options.trajectory_output_dir / "trajectory.txt";
+                            if (writeTumTrajectory(traj_path, tum_poses)) {
+                                LOG_INFO("Exported monocular SLAM trajectory: {} poses to {}",
+                                         tum_poses.size(), lfs::core::path_to_utf8(traj_path));
+                            }
+                        }
+                    }
+                }
                 publish(state);
                 if (!stop.stop_requested() && depth) {
                     state.state = "Draining depth";
                     state.message = state.depth_message.empty() ? "Estimating leftover depth views..." : state.depth_message;
                     publish(state);
                     const auto drain_begin = Clock::now();
-                    depth->drain(state, options.final_drain_budget_seconds);
+                    // Zero drains to coverage saturation; explicit cancellation is still honored.
+                    depth->drain(state, final_map_depth ? 0.0 : options.final_drain_budget_seconds);
                     state.state = "Tracking";
                     state.final_depth_drain_seconds = seconds(drain_begin);
                     size_t final_depth_pts = state.depth_point_count;
@@ -2629,7 +3156,7 @@ namespace lfs::slam {
         cameraVendorName(options.camera_vendor);
         depthMethodName(options.depth_method);
         if (explicit_learned && !options.no_dense && options.depth_weights.empty())
-            throw std::invalid_argument("Learned depth requires MoGe weights");
+            throw std::invalid_argument("Learned depth requires DA3 weights");
         if (!std::isfinite(options.start_timestamp) || options.start_timestamp < 0)
             throw std::invalid_argument("Tracking start time must be finite and nonnegative");
         if (!options.videos.empty()) {

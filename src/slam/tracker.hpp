@@ -48,9 +48,12 @@ namespace lfs::slam {
 
     class Tracker {
     public:
-        Tracker(const Calibration& calibration, const Options& options, std::stop_token stop);
+        Tracker(const Calibration& calibration, const Options& options, std::stop_token stop,
+                const RecordingMetadata* metadata = nullptr);
         Tracker(const rig::RigFrontendOptions& cameras, const Options& options, std::stop_token stop,
                 const RecordingMetadata& metadata);
+        Tracker(const std::vector<rig::RigFrontendOptions>& rig_bodies, uint8_t initial_body_index,
+                const Options& options, std::stop_token stop, const RecordingMetadata& metadata);
         ~Tracker();
 
         Tracker(const Tracker&) = delete;
@@ -58,7 +61,9 @@ namespace lfs::slam {
 
         std::shared_ptr<PreparedSlamFeatures> prepare(const VideoFrame& frame);
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr,
-                             double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr);
+                             double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr,
+                             uint8_t rig_body_index = 0);
+        void setApertureMasks(uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask);
         void process(const VideoFrame& frame, Snapshot& state,
                      const std::shared_ptr<PreparedSlamFeatures>& prepared = {});
         void finish(Snapshot& state, const std::function<void()>& publish,

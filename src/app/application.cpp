@@ -1101,6 +1101,7 @@ namespace lfs::app {
             slam_options.video = capture_path;
             slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
             slam_options.realtime = false;
+            slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
             slam_options.trajectory_output_dir = params.dataset.output_path;
             if (!params.slam_calibration.empty()) {
@@ -1110,12 +1111,18 @@ namespace lfs::app {
             slam_options.floorplan_path = params.slam_floorplan;
             slam_options.floorplan_resolution = params.slam_floorplan_resolution;
             if (lfs::core::native_fs::is_directory(capture_path)) {
-                const auto discovered = lfs::core::discover_slam_video_files(capture_path);
+                const auto bundle = lfs::core::classify_slam_capture_drop({capture_path});
+                const auto& discovered = bundle.videos;
                 if (discovered.size() >= 2) {
                     LOG_INFO("Starting multi-video SLAM on {} videos from {}",
                              discovered.size(), lfs::core::path_to_utf8(capture_path));
                     slam_options.videos = discovered;
                     slam_options.video = discovered.front();
+                }
+                if (slam_options.calibration.empty() && !bundle.calibration_json.empty()) {
+                    slam_options.calibration = bundle.calibration_json;
+                    LOG_INFO("Auto-discovered SLAM calibration file: {}",
+                             lfs::core::path_to_utf8(bundle.calibration_json.filename()));
                 }
             }
             const bool will_export_colmap = !params.dataset.output_path.empty();

@@ -78,7 +78,13 @@ namespace lfs::slam::engine {
         Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
         double inv_var = 1.0;
         bool outlier = false;
+        double depth_prior = 0.0;   // Optional metric depth prior in map units (<= 0 disables).
+        double depth_inv_var = 0.0; // 1 / sigma_log_z^2 for Huber log(z / depth_prior) residual.
     };
+
+    double frozenReprojectionCost(const CameraModel& camera, const std::vector<BaPose>& poses,
+                                  const std::vector<BaPoint>& points, const std::vector<BaEdge>& observations,
+                                  double cutoff_sq);
 
     struct BaRelRotPrior {
         int pose_i = 0;                                          // previous KF
@@ -139,9 +145,12 @@ namespace lfs::slam::engine {
         double budget_seconds = 0.0; // 0 = unbounded
         double initial_lambda = 1e-3;
         bool reject_outliers = true;
-        bool optimize_mono_intrinsics = false; // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
-        bool optimize_principal_point = true;  // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
-        bool optimize_distortion = true;       // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
+        bool optimize_mono_intrinsics = false;              // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
+        unsigned optimize_mono_camera_index = 0;            // Single camera slot when optimize_mono_camera_indices is empty.
+        std::vector<unsigned> optimize_mono_camera_indices; // Optional camera slots refined jointly in one Schur block.
+        bool optimize_focal = true;                         // Refine focal length f when optimize_mono_intrinsics is enabled.
+        bool optimize_principal_point = true;               // Refine (cx, cy) when optimize_mono_intrinsics is enabled.
+        bool optimize_distortion = true;                    // Refine (k1, k2) when optimize_mono_intrinsics is enabled.
     };
 
     struct BaStats {
@@ -150,6 +159,10 @@ namespace lfs::slam::engine {
         double final_cost = 0.0;
         double final_lambda = 1e-3;
         size_t outlier_edges = 0;
+        size_t domain_guarded_steps = 0;
+        int pcg_solves = 0;
+        int ldlt_solves = 0;
+        bool used_blocked_dense_llt = false;
         bool applied = false;
         bool budget_exhausted = false;
     };
@@ -185,6 +198,8 @@ namespace lfs::slam::engine {
         double weight = 1.0;
         double scale_weight = 1.0;
     };
+
+    double poseGraphTranslationScale(const std::vector<PoseGraphEdge>& edges);
 
     bool optimizePoseGraphSim3(
         std::vector<PoseGraphNode>& nodes,

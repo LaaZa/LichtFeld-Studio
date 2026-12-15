@@ -89,7 +89,8 @@ namespace lfs::slam {
                 return readRecordingMetadata(multi_videos.front(), vendor, stop);
             if (multi_videos.size() >= 2) {
                 auto result = readMultiVideoMetadata(multi_videos, vendor, stop);
-                result.source = video;
+                if (result.report.value("video_count", size_t(0)) >= 2)
+                    result.source = video;
                 result.report["source_directory"] = core::path_to_utf8(video);
                 return result;
             }
@@ -174,6 +175,7 @@ namespace lfs::slam {
         auto& report = result.report;
         report = {{"requested_vendor", cameraVendorName(vendor)}, {"vendor", "unknown"}, {"product", ""}, {"video_tracks", json::array()}, {"auxiliary_video_tracks", json::array()}, {"calibration_profiles", 0}, {"tracking_calibration_ready", false}, {"rig_extrinsics_validated", false}, {"status", "No supported embedded calibration found. Choose a calibration JSON."}};
         std::set<int> dji_tracks;
+        bool has_gpmd_track = false;
         std::string spherical_projection;
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* stream = raw->streams[i];
@@ -205,6 +207,8 @@ namespace lfs::slam {
             }
             if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
                 dji_tracks.insert(int(i));
+            if (stream->codecpar->codec_tag == MKTAG('g', 'p', 'm', 'd'))
+                has_gpmd_track = true;
         }
         auto extension = video.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -231,6 +235,19 @@ namespace lfs::slam {
         if (dji_tracks.empty()) {
             if (vendor == CameraVendor::DJI || extension == ".osv")
                 throw std::runtime_error("No embedded DJI metadata found. Use the original recording or choose a calibration JSON with Auto selected.");
+            if (has_gpmd_track) {
+                if (auto gpmf = readGpmfMetadata(video, stop)) {
+                    report["telemetry_format"] = "gpmf";
+                    report["has_gyroscope"] = gpmf->usableGyro();
+                    report["has_accelerometer"] = gpmf->accelerometer.size() >= 20;
+                    report["has_gravity"] = !gpmf->gravity.empty() || gpmf->accelerometer.size() >= 20;
+                    report["has_gps"] = gpmf->gps.size() >= 2;
+                    report["stabilization_off"] = gpmf->stabilization_off;
+                    if (report["product"].get<std::string>().empty() && !gpmf->device_name.empty())
+                        report["product"] = gpmf->device_name;
+                    result.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
+                }
+            }
             if (report["video_tracks"].size() == 1) {
                 if (!spherical_projection.empty()) {
                     report["spherical_projection"] = spherical_projection;
@@ -356,11 +373,13 @@ namespace lfs::slam {
                                     est.model = Calibration::Model::Pinhole;
                                     est.width = w;
                                     est.height = h;
-                                    // Action cameras with EIS active crop/dewarp an ultra-wide fisheye sensor
-                                    // to a ~95-115 deg rectilinear FOV scaled by digital zoom, rather than a
-                                    // generic 72 deg smartphone/DSLR FOV (0.60 * diag).
+                                    // Action cameras falling back to pinhole (either EIS active or
+                                    // in-camera dewarp without an embedded fisheye polynomial)
+                                    // crop/dewarp an ultra-wide sensor to a ~95-115 deg rectilinear
+                                    // FOV scaled by digital zoom, rather than a generic 72 deg
+                                    // smartphone/DSLR FOV (0.60 * diag).
                                     const double diag_factor =
-                                        (is_action_cam && eis_known && eis_status != 0)
+                                        is_action_cam
                                             ? std::clamp(0.38 * digital_zoom, 0.30, 1.50)
                                             : 0.60;
                                     const double focal = diag_factor * std::hypot(double(w), double(h));
@@ -374,6 +393,7 @@ namespace lfs::slam {
                                         est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
                                     }
                                     est.centered_principal_point = true;
+                                    est.device_serial = dji::parseDeviceSerial(header);
                                     result.tracking_calibration = est;
                                     report["tracking_calibration_ready"] = true;
                                     report["status"] = est.source;
@@ -446,27 +466,57 @@ namespace lfs::slam {
             return read(videos.front());
 
         std::vector<RecordingMetadata> per_clip;
+        std::vector<std::filesystem::path> valid_paths;
         per_clip.reserve(videos.size());
+        valid_paths.reserve(videos.size());
         size_t expected_tracks = 0;
         double total_duration = 0.0;
         bool all_ready = true;
         json clips_json = json::array();
         json video_paths_json = json::array();
+        json skipped_clips_json = json::array();
+        std::string first_skip_error;
 
         for (size_t i = 0; i < videos.size(); ++i) {
             if (stop.stop_requested())
                 throw std::runtime_error("Camera metadata inspection cancelled");
-            auto clip = read(videos[i]);
+            const std::string utf8_path = core::path_to_utf8(videos[i]);
+            const std::string filename = core::path_to_utf8(videos[i].filename());
+            RecordingMetadata clip;
+            try {
+                clip = read(videos[i]);
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::exception& error) {
+                if (stop.stop_requested())
+                    throw;
+                LOG_WARN("Skipping unreadable video '{}' in multi-video capture: {}", filename, error.what());
+                skipped_clips_json.push_back({{"path", utf8_path}, {"filename", filename}, {"reason", error.what()}});
+                if (first_skip_error.empty())
+                    first_skip_error = error.what();
+                continue;
+            }
             const auto& tracks = clip.report.contains("video_tracks") && clip.report["video_tracks"].is_array()
                                      ? clip.report["video_tracks"]
                                      : json::array();
             const size_t track_count = tracks.size();
+            if (track_count == 0) {
+                const std::string reason = "Video has no camera video stream";
+                LOG_WARN("Skipping video '{}' in multi-video capture: {}", filename, reason);
+                skipped_clips_json.push_back({{"path", utf8_path}, {"filename", filename}, {"reason", reason}});
+                if (first_skip_error.empty()) {
+                    first_skip_error =
+                        "Multi-video SLAM requires 1-track or 2-track camera videos (unsupported track count in '" +
+                        filename + "')";
+                }
+                continue;
+            }
             if (track_count != 1 && track_count != 2) {
                 throw std::runtime_error(
                     "Multi-video SLAM requires 1-track or 2-track camera videos (unsupported track count in '" +
-                    core::path_to_utf8(videos[i].filename()) + "')");
+                    filename + "')");
             }
-            if (i == 0) {
+            if (expected_tracks == 0) {
                 expected_tracks = track_count;
             } else if (track_count != expected_tracks) {
                 throw std::runtime_error(
@@ -495,11 +545,12 @@ namespace lfs::slam {
             total_duration += clip_duration;
             all_ready = all_ready && clip.report.value("tracking_calibration_ready", false);
 
-            const std::string utf8_path = core::path_to_utf8(videos[i]);
+            const size_t valid_index = valid_paths.size();
+            valid_paths.push_back(videos[i]);
             video_paths_json.push_back(utf8_path);
-            clips_json.push_back({{"index", i},
+            clips_json.push_back({{"index", valid_index},
                                   {"path", utf8_path},
-                                  {"filename", core::path_to_utf8(videos[i].filename())},
+                                  {"filename", filename},
                                   {"width", width},
                                   {"height", height},
                                   {"fps", fps},
@@ -512,18 +563,37 @@ namespace lfs::slam {
             per_clip.push_back(std::move(clip));
         }
 
+        if (per_clip.empty()) {
+            throw std::runtime_error(
+                !first_skip_error.empty() ? first_skip_error : "No usable camera videos found in multi-video capture");
+        }
+
+        if (per_clip.size() == 1) {
+            RecordingMetadata result = std::move(per_clip.front());
+            result.clip_previews = {
+                result.clip_previews.empty() ? recordingPreviewInfo(result) : result.clip_previews.front()};
+            result.source = valid_paths.front();
+            result.report["video_count"] = size_t(1);
+            result.report["video_paths"] = std::move(video_paths_json);
+            if (!skipped_clips_json.empty())
+                result.report["skipped_clips"] = std::move(skipped_clips_json);
+            return result;
+        }
+
         std::vector<RecordingPreviewInfo> clip_previews;
         clip_previews.reserve(per_clip.size());
         for (const auto& clip : per_clip)
             clip_previews.push_back(clip.clip_previews.empty() ? recordingPreviewInfo(clip) : clip.clip_previews.front());
         RecordingMetadata result = std::move(per_clip.front());
         result.clip_previews = std::move(clip_previews);
-        result.source = videos.front();
+        result.source = valid_paths.front();
         auto& report = result.report;
         report["input_kind"] = expected_tracks == 2 ? "multi_video_rig" : "multi_video";
-        report["video_count"] = videos.size();
+        report["video_count"] = valid_paths.size();
         report["video_paths"] = std::move(video_paths_json);
         report["clips"] = std::move(clips_json);
+        if (!skipped_clips_json.empty())
+            report["skipped_clips"] = std::move(skipped_clips_json);
         report["duration_seconds"] = total_duration;
         if (report.contains("video_tracks") && report["video_tracks"].is_array()) {
             for (auto& track : report["video_tracks"]) {
@@ -533,7 +603,7 @@ namespace lfs::slam {
         }
         report["tracking_calibration_ready"] = all_ready;
         const std::string base_status = report.value("status", std::string());
-        report["status"] = std::to_string(videos.size()) + " videos (" +
+        report["status"] = std::to_string(valid_paths.size()) + " videos (" +
                            (expected_tracks == 2 ? "dual-fisheye rig" : "camera") +
                            ") ready for unified SLAM" +
                            (base_status.empty() ? "" : ": " + base_status);

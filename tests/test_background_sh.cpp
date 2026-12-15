@@ -952,3 +952,284 @@ TEST(BackgroundShTest, SkyFloaterVotingAndDepthAwareSuppression) {
     EXPECT_FLOAT_EQ(op_after[1], 2.0f);
     EXPECT_FLOAT_EQ(op_after[2], 2.0f);
 }
+
+namespace {
+
+    // Builds a spinning vertical-mount dual-fisheye rig (one nadir lens, one zenith lens)
+    // around `true_up`, adding a slight constant pitch bias so the raw mean of camera -Y_cam
+    // vectors cancels to a tiny residual pointing toward `-true_up` (upside down).
+    std::vector<ParallaxViewInput> make_vertical_dual_fisheye_views(
+        const glm::dvec3& true_up, const bool outdoor, const int n_pairs = 16, const int w = 48, const int h = 48) {
+        const glm::dvec3 u = glm::normalize(true_up);
+        const glm::dvec3 ref = std::abs(u.x) < 0.9 ? glm::dvec3(1.0, 0.0, 0.0) : glm::dvec3(0.0, 0.0, 1.0);
+        const glm::dvec3 e1 = glm::normalize(glm::cross(ref, u));
+        const glm::dvec3 e2 = glm::cross(u, e1);
+
+        const double fx = 0.28 * w;
+        const double fy = 0.28 * h;
+        const double cx = 0.5 * w;
+        const double cy = 0.5 * h;
+        constexpr double pitch_bias = 0.03; // ~1.7 deg bias so sum(-R_row1) points slightly along -true_up
+
+        std::vector<ParallaxViewInput> views;
+        views.reserve(static_cast<size_t>(n_pairs * 2));
+        for (int i = 0; i < n_pairs; ++i) {
+            const double yaw = 2.0 * kPi * i / n_pairs;
+            const glm::dvec3 eye = 12.0 * std::cos(yaw) * e1 + 12.0 * std::sin(yaw) * e2 + 4.0 * u;
+            const glm::dvec3 h_up = std::cos(yaw) * e1 + std::sin(yaw) * e2;
+            const glm::dvec3 cam_up = glm::normalize(h_up - pitch_bias * u);
+            for (const double sign : {-1.0, 1.0}) {
+                const glm::dvec3 fwd = glm::normalize(sign * u - (sign * pitch_bias) * h_up);
+                const glm::dvec3 d = glm::normalize(-cam_up - glm::dot(-cam_up, fwd) * fwd);
+                const glm::dvec3 r = glm::normalize(glm::cross(d, fwd));
+                const std::array<double, 9> R{r.x, r.y, r.z, d.x, d.y, d.z, fwd.x, fwd.y, fwd.z};
+
+                ParallaxViewInput v{.rotation_w2c = R,
+                                    .cam_center = {eye.x, eye.y, eye.z},
+                                    .fx = fx,
+                                    .fy = fy,
+                                    .cx = cx,
+                                    .cy = cy,
+                                    .model = sky::kModelThinPrismFisheye,
+                                    .width = w,
+                                    .height = h,
+                                    .rgb_hwc = std::vector<float>(static_cast<size_t>(w * h * 3))};
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        double cd[3];
+                        sky::camera_ray<double>(sky::kModelThinPrismFisheye, x, y, w, h, fx, fy, cx, cy, cd);
+                        const glm::dvec3 dir = glm::normalize(glm::dvec3(
+                            R[0] * cd[0] + R[3] * cd[1] + R[6] * cd[2],
+                            R[1] * cd[0] + R[4] * cd[1] + R[7] * cd[2],
+                            R[2] * cd[0] + R[5] * cd[1] + R[8] * cd[2]));
+                        const double el = glm::dot(dir, u);
+                        const double tex = 0.09 * (((x + y + i * 3) & 1) ? 1.0 : -1.0);
+                        glm::dvec3 rgb;
+                        if (outdoor && el > 0.05) {
+                            const double e = std::clamp(el, 0.0, 1.0);
+                            rgb = glm::dvec3(0.50 - 0.18 * e, 0.68 - 0.12 * e, 0.90 + 0.06 * e);
+                        } else {
+                            rgb = glm::dvec3(0.24 + tex, 0.22 + tex, 0.19 + tex);
+                        }
+                        const size_t base = static_cast<size_t>(y * w + x) * 3;
+                        for (int c = 0; c < 3; ++c)
+                            v.rgb_hwc[base + c] = static_cast<float>(std::clamp(rgb[c], 0.0, 1.0));
+                    }
+                }
+                views.push_back(std::move(v));
+            }
+        }
+        return views;
+    }
+
+} // namespace
+
+TEST(BackgroundShTest, ParallaxPriorRecoversUpAxisForVerticalDualFisheyeRigs) {
+    // 1. Leveled COLMAP (-Y up) vertical nadir/zenith rig whose -R_row1 average cancels to upside-down +Y noise.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, -1.0, 0.0), /*outdoor=*/true);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_FALSE(summary.closed_scene);
+        EXPECT_FALSE(sky_bg.is_closed_black());
+        EXPECT_GT(summary.stage2_bins, 20);
+        const auto up = sky_bg.up_axis();
+        EXPECT_NEAR(up[0], 0.0f, 1e-4f);
+        EXPECT_NEAR(up[1], -1.0f, 1e-4f);
+        EXPECT_NEAR(up[2], 0.0f, 1e-4f);
+        EXPECT_GT(min_raw_4pi(sky_bg.coefficient_values()), 0.0);
+    }
+
+    // 2. Non-Y-leveled (Z-up) vertical nadir/zenith rig: recovers +Z from optical-axis PCA + sky-pole check.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, 0.0, 1.0), /*outdoor=*/true);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_FALSE(summary.closed_scene);
+        EXPECT_GT(summary.stage2_bins, 20);
+        const auto up = sky_bg.up_axis();
+        EXPECT_GT(up[2], 0.99f);
+    }
+
+    // 3. Indoor vertical dual-fisheye capture (no sky on either pole): stays closed-black with canonical -Y up.
+    {
+        const auto views = make_vertical_dual_fisheye_views(glm::dvec3(0.0, -1.0, 0.0), /*outdoor=*/false);
+        BackgroundSH sky_bg(3);
+        const auto summary = sky_bg.fit_parallax_prior_from_views(views);
+        EXPECT_TRUE(summary.closed_scene);
+        EXPECT_TRUE(sky_bg.is_closed_black());
+        const auto up = sky_bg.up_axis();
+        EXPECT_NEAR(up[1], -1.0f, 1e-4f);
+    }
+}
+
+TEST(BackgroundShTest, SfmSkyMasksProtectShadedWhiteWallsAndCoolRoofsAboveHorizon) {
+    const auto views = make_outdoor_views(16, 48, 36);
+    BackgroundSH sky(3);
+    ASSERT_FALSE(sky.fit_parallax_prior_from_views(views).closed_scene);
+    sky.enable_residual_map(/*use_prior_gate=*/true, /*width=*/64, /*height=*/16, /*warmup_start_step=*/0,
+                            /*warmup_ramp_steps=*/1);
+    sky.zero_grad();
+    sky.step(); // activate residual map (res_active = true)
+
+    constexpr int W = 48, H = 48;
+    const auto R_up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -0.35, 1.0));
+    std::array<float, 9> r_f{};
+    for (int i = 0; i < 9; ++i)
+        r_f[i] = static_cast<float>(R_up[i]);
+    auto rot_t = Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU);
+    auto t_t = Tensor::zeros({3}, Device::CPU);
+    const auto cam = std::make_unique<Camera>(rot_t, t_t, 60.0f, 60.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
+                                              CameraModelType::PINHOLE, "shaded_wall", std::filesystem::path{},
+                                              std::filesystem::path{}, W, H, 0);
+
+    // Entire frame is above horizon (elev_sin in [0.12, 0.55]):
+    // - Top third (y < 14): real clear sky matching outdoor prior (0.76, 0.84, 0.92).
+    // - Middle third (14 <= y < 32): smooth sky-lit shaded white plaster wall (0.50, 0.56, 0.64).
+    // - Bottom third (y >= 32): smooth cool-tinted turquoise copper roof (0.34, 0.48, 0.54).
+    std::vector<float> photo(static_cast<size_t>(3 * H * W));
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            float r, g, b;
+            if (y < 14) {
+                r = 0.76f;
+                g = 0.84f;
+                b = 0.92f;
+            } else if (y < 32) {
+                r = 0.50f;
+                g = 0.56f;
+                b = 0.64f;
+            } else {
+                r = 0.34f;
+                g = 0.48f;
+                b = 0.54f;
+            }
+            const size_t idx = static_cast<size_t>(y * W + x);
+            photo[0 * H * W + idx] = r;
+            photo[1 * H * W + idx] = g;
+            photo[2 * H * W + idx] = b;
+        }
+    }
+    const Tensor t_photo = Tensor::from_vector(photo, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+
+    Tensor fg_seal, fg_bwd, seal_depth;
+    ASSERT_TRUE(sky.build_sfm_sky_masks(*cam, t_photo, fg_seal, fg_bwd, seal_depth));
+    const auto sd = seal_depth.cpu().to_vector();
+    const auto fb = fg_bwd.cpu();
+
+    int wall_or_roof_carved = 0;
+    int wall_or_roof_leaked_bwd = 0;
+    for (int y = 18; y < H - 4; ++y) {
+        for (int x = 6; x < W - 6; ++x) {
+            const size_t idx = static_cast<size_t>(y * W + x);
+            if (sd[idx] < -1.5f)
+                ++wall_or_roof_carved;
+            if (fb.ptr<uint8_t>()[idx] == 0u)
+                ++wall_or_roof_leaked_bwd;
+        }
+    }
+    EXPECT_EQ(wall_or_roof_carved, 0);
+    EXPECT_EQ(wall_or_roof_leaked_bwd, 0);
+}
+
+TEST(BackgroundShTest, SfmSkyEvidenceEnforcesOcclusionExposureInvarianceAndSurfaceSupport) {
+    BackgroundSH sky(3);
+    constexpr float kShC0 = 0.28209479177387814f;
+
+    // Constant clear blue sky (0.31, 0.49, 0.66) across all directions via interleaved [K, 3] DC SH0.
+    constexpr size_t kCoeffs = static_cast<size_t>(sky::num_coeffs(3));
+    std::vector<float> c_init(3u * kCoeffs, 0.0f);
+    c_init[0] = (0.31f - sky::kColorOffset) / kShC0;
+    c_init[1] = (0.49f - sky::kColorOffset) / kShC0;
+    c_init[2] = (0.66f - sky::kColorOffset) / kShC0;
+    sky.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
+    sky.set_coefficient_values(c_init);
+
+    constexpr int W = 32, H = 32;
+    const auto R_up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -0.5, 1.0));
+    std::array<float, 9> r_f{};
+    for (int i = 0; i < 9; ++i)
+        r_f[i] = static_cast<float>(R_up[i]);
+    auto rot_t = Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU);
+    auto t_t = Tensor::zeros({3}, Device::CPU);
+    const auto cam = std::make_unique<Camera>(rot_t, t_t, 40.0f, 40.0f, W * 0.5f, H * 0.5f, Tensor{}, Tensor{},
+                                              CameraModelType::PINHOLE, "sky_evid", std::filesystem::path{},
+                                              std::filesystem::path{}, W, H, 0);
+
+    // Two splats along the upward ray:
+    // 0: front splat at z ~ 11.2m (0, -5, 10)
+    // 1: rear splat at z ~ 22.4m (0, -10, 20)
+    auto means = Tensor::from_vector(std::vector<float>{0.0f, -5.0f, 10.0f, 0.0f, -10.0f, 20.0f}, {2, 3}, Device::CUDA);
+    auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f}, {2}, Device::CUDA);
+    auto vis = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+    auto sky_c = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+    auto fg_c = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+    const Tensor empty_t;
+
+    auto make_solid = [&](const float r, const float g, const float b) {
+        std::vector<float> p(static_cast<size_t>(3 * H * W));
+        for (size_t k = 0; k < static_cast<size_t>(H * W); ++k) {
+            p[0 * H * W + k] = r;
+            p[1 * H * W + k] = g;
+            p[2 * H * W + k] = b;
+        }
+        return Tensor::from_vector(p, {3, static_cast<size_t>(H), static_cast<size_t>(W)}, Device::CUDA);
+    };
+
+    const auto sd_sky = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+    const auto sd_fg = Tensor::full({H, W}, -1.0f, Device::CUDA, DataType::Float32);
+    const auto alpha_opaque = Tensor::full({H, W}, 0.9f, Device::CUDA, DataType::Float32);
+    const auto depth_front = Tensor::full({H, W}, 0.9f * 11.18f, Device::CUDA, DataType::Float32);
+    const auto depth_far = Tensor::full({H, W}, 0.9f * 50.0f, Device::CUDA, DataType::Float32);
+
+    const auto sky_rgb = make_solid(0.31f, 0.49f, 0.66f);
+    const auto sky_bright = make_solid(0.45f, 0.63f, 0.80f); // exposure-shifted sky
+    const auto wall_rgb = make_solid(0.50f, 0.56f, 0.64f);
+    const auto forest_rgb = make_solid(0.15f, 0.18f, 0.12f);
+
+    // 1) Masked-out pixel (valid_mask = 0) -> abstains completely.
+    const auto valid_zero = Tensor::zeros({H, W}, Device::CUDA, DataType::Float32);
+    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, valid_zero,
+                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_EQ(vis.cpu().to_vector()[0], 0);
+    EXPECT_EQ(vis.cpu().to_vector()[1], 0);
+
+    // 2) Universal occlusion culling on OPEN_SKY + exposure invariance:
+    //    Front splat matches sky under +exposure shift (sky_cnt += 1), while rear splat at 22m
+    //    behind opaque front surface at 11m is occlusion-culled (zero votes, preventing cannonball holes).
+    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_bright, sky_bright, sd_sky, empty_t,
+                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
+    EXPECT_EQ(fg_c.cpu().to_vector()[0], 0);
+    EXPECT_EQ(vis.cpu().to_vector()[1], 0);
+
+    // 3) Misclassified OPEN_SKY on a real shaded wall where 3DGS beats S(w) significantly:
+    //    Must reject sky_cnt and instead credit fg_cnt on the front wall (rear splat still occluded).
+    sky.accumulate_sfm_sky_evidence(means, op, *cam, wall_rgb, wall_rgb, wall_rgb, sd_sky, empty_t,
+                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_EQ(sky_c.cpu().to_vector()[0], 1);
+    EXPECT_EQ(fg_c.cpu().to_vector()[0], 1);
+    EXPECT_EQ(vis.cpu().to_vector()[1], 0);
+
+    // 4) Floating blue wave hovering at 11m in front of distant dark forest at 50m (or opaque blue over forest):
+    //    Fails depth match (11m vs 50m) AND fails photometric match (blue vs dark forest) -> zero false fg_cnt.
+    sky.accumulate_sfm_sky_evidence(means, op, *cam, forest_rgb, forest_rgb, forest_rgb, sd_fg, empty_t,
+                                    alpha_opaque, depth_far, vis, sky_c, fg_c);
+    sky.accumulate_sfm_sky_evidence(means, op, *cam, sky_rgb, sky_rgb, forest_rgb, sd_fg, empty_t,
+                                    alpha_opaque, depth_front, vis, sky_c, fg_c);
+    EXPECT_EQ(fg_c.cpu().to_vector()[0], 1); // unchanged!
+
+    // 5) suppress_sfm_sky_redundant: Bayesian 3:1 log-odds decision kills sky-dominant floaters
+    //    and protects real surfaces with verified FG support.
+    auto op_sup = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
+    auto v_sup = Tensor::from_vector(std::vector<int32_t>{4, 5, 10}, {3}, Device::CUDA);
+    auto s_sup = Tensor::from_vector(std::vector<int32_t>{4, 4, 2}, {3}, Device::CUDA);
+    auto f_sup = Tensor::from_vector(std::vector<int32_t>{0, 1, 8}, {3}, Device::CUDA);
+    const size_t killed = sky.suppress_sfm_sky_redundant(
+        op_sup, v_sup, s_sup, f_sup, /*min_vis=*/4, /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3);
+    EXPECT_EQ(killed, 2u);
+    const auto op_out = op_sup.cpu().to_vector();
+    EXPECT_LT(op_out[0], -9.0f);
+    EXPECT_LT(op_out[1], -9.0f);
+    EXPECT_GT(op_out[2], 1.5f);
+}

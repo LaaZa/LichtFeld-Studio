@@ -649,12 +649,14 @@ namespace lfs::slam {
         // container has one candidate, and never concatenate independent lens
         // streams when discovery is ambiguous.
         std::vector<int> attitude_candidates;
-        attitude_candidates.reserve(d.format->nb_streams);
-        for (unsigned i = 0; i < d.format->nb_streams; ++i) {
-            const AVStream* candidate = d.format->streams[i];
-            if (candidate && candidate->codecpar &&
-                candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
-                attitude_candidates.push_back(static_cast<int>(i));
+        if (options.read_motion_metadata || options.attitude_stream_index) {
+            attitude_candidates.reserve(d.format->nb_streams);
+            for (unsigned i = 0; i < d.format->nb_streams; ++i) {
+                const AVStream* candidate = d.format->streams[i];
+                if (candidate && candidate->codecpar &&
+                    candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
+                    attitude_candidates.push_back(static_cast<int>(i));
+            }
         }
         d.diagnostics.attitude_stream_candidates = attitude_candidates.size();
         if (options.attitude_stream_index) {
@@ -668,12 +670,27 @@ namespace lfs::slam {
                     "Requested attitude stream is not a DJI djmd data stream");
             d.attitude_stream = selected;
             d.diagnostics.attitude_stream_explicit = true;
-        } else if (attitude_candidates.size() == 1) {
+        } else if (options.read_motion_metadata && attitude_candidates.size() == 1) {
             d.attitude_stream = attitude_candidates.front();
         } else if (attitude_candidates.size() > 1) {
             d.diagnostics.attitude_stream_ambiguous = true;
         }
         d.diagnostics.attitude_stream_index = d.attitude_stream;
+        // Skip demuxing every container stream this decoder will never read (for example the
+        // opposing lens track in dual-fisheye containers, audio, debug/timecode tracks, and
+        // telemetry when motion parsing is disabled) so libavformat avoids wasted disk I/O.
+        for (unsigned i = 0; i < d.format->nb_streams; ++i) {
+            AVStream* candidate = d.format->streams[i];
+            if (!candidate)
+                continue;
+            const bool keep_video = static_cast<int>(i) == d.stream;
+            const bool keep_attitude = d.attitude_stream >= 0 && static_cast<int>(i) == d.attitude_stream;
+            const bool keep_callback =
+                bool(options.metadata_callback) && candidate->codecpar &&
+                candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd');
+            if (!keep_video && !keep_attitude && !keep_callback)
+                candidate->discard = AVDISCARD_ALL;
+        }
         if (options.causal_replay &&
             (!stream->codecpar || stream->codecpar->codec_id == AV_CODEC_ID_NONE ||
              stream->codecpar->width <= 0 || stream->codecpar->height <= 0 ||
@@ -849,6 +866,49 @@ namespace lfs::slam {
         d.flushing = false;
         d.decoded = static_cast<int64_t>(std::llround(timestamp * d.fps));
         d.motion = Motion{};
+    }
+
+    bool Video::seekForTarget(const double current_timestamp, const double target_timestamp) {
+        auto& d = *impl_;
+        if (d.options.causal_replay || d.is_image_sequence || !d.format || d.stream < 0 || !(d.time_base > 0.0))
+            return false;
+        const bool need_backward = current_timestamp >= 0.0 && current_timestamp > target_timestamp + 0.015;
+        auto* stream = d.format->streams[d.stream];
+        const double search_ts = std::max(0.0, target_timestamp - 0.05);
+        const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
+        const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
+        if (idx >= 0) {
+            const AVIndexEntry* entry = avformat_index_get_entry(stream, idx);
+            if (entry && (entry->flags & AVINDEX_KEYFRAME) != 0) {
+                const double kf_ts = entry->timestamp * d.time_base - d.start;
+                if (std::isfinite(kf_ts)) {
+                    const bool initial_skip = current_timestamp < 0.0 && kf_ts > 0.35;
+                    const bool forward_skip = current_timestamp >= 0.0 && kf_ts > current_timestamp + 0.35;
+                    if (need_backward || initial_skip || forward_skip) {
+                        if (av_seek_frame(d.format, d.stream, entry->timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
+                            avcodec_flush_buffers(d.codec);
+                            if (d.hdr_preview)
+                                d.hdr_preview->reset();
+                            av_frame_unref(d.frame);
+                            av_frame_unref(d.transfer_frame);
+                            av_packet_unref(d.packet);
+                            d.flushing = false;
+                            d.decoded = static_cast<int64_t>(std::llround(std::max(0.0, kf_ts) * d.fps));
+                            d.motion = Motion{};
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        // Fallback when container lacks a keyframe index.
+        if (need_backward || (current_timestamp < 0.0 && target_timestamp > 2.0) ||
+            (current_timestamp >= 0.0 && target_timestamp - current_timestamp > 3.5)) {
+            seek(std::max(0.0, target_timestamp - 0.5));
+            return true;
+        }
+        return false;
     }
 
     bool Video::next(VideoFrame& output, const double minimum_timestamp,
@@ -1367,6 +1427,7 @@ namespace lfs::slam {
         vopts.color_matrix = color_matrix;
         vopts.allow_cpu_fallback = true;
         vopts.retain_cpu_preview = false;
+        vopts.read_motion_metadata = false;
         vopts.video_stream_index = video_stream_index;
         Video video(source, /*max_width=*/0, stop, vopts);
 
@@ -1375,18 +1436,10 @@ namespace lfs::slam {
         for (const auto& req : requests) {
             if (stop.stop_requested())
                 break;
-            if (current_ts < 0.0 && req.timestamp > 2.0) {
-                try {
-                    video.seek(std::max(0.0, req.timestamp - 0.5));
-                } catch (...) {
-                    // LFS-CENSUS-OK(empty-catch): fallback to linear decode when container seek fails
-                }
-            } else if (current_ts >= 0.0 && (req.timestamp - current_ts > 3.5 || current_ts > req.timestamp + 0.015)) {
-                try {
-                    video.seek(std::max(0.0, req.timestamp - 0.5));
-                } catch (...) {
-                    // LFS-CENSUS-OK(empty-catch): fallback to linear decode when container seek fails
-                }
+            try {
+                video.seekForTarget(current_ts, req.timestamp);
+            } catch (const std::exception& e) {
+                LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
             }
             const double min_ts = std::max(0.0, req.timestamp - 0.002);
             if (!video.next(frame, min_ts))
@@ -1398,6 +1451,107 @@ namespace lfs::slam {
                                    : frame.rgb.to(core::Device::CPU).contiguous();
                 on_frame(req.user_id, rgb_cpu);
             }
+        }
+    }
+
+    std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(
+        const std::filesystem::path& path,
+        const VideoOptions& video_options,
+        const Calibration& fallback_cal,
+        const int tracking_width,
+        const int tracking_height,
+        const std::stop_token stop) {
+        if (stop.stop_requested())
+            return std::nullopt;
+        if (!fallback_cal.source.starts_with("Automatic pinhole"))
+            return std::nullopt;
+        const int nat_w = fallback_cal.width;
+        const int nat_h = fallback_cal.height;
+        if (nat_w < 64 || nat_h < 64 || tracking_width < 32 || tracking_height < 32)
+            return std::nullopt;
+        const double aspect = double(std::max(nat_w, nat_h)) / double(std::min(nat_w, nat_h));
+        if (aspect > 1.85)
+            return std::nullopt;
+
+        try {
+            VideoOptions probe_opts = video_options;
+            probe_opts.causal_replay = false;
+            probe_opts.source_epoch = {};
+            probe_opts.retain_cpu_preview = false;
+            probe_opts.tonemap_preview = false;
+            probe_opts.read_motion_metadata = false;
+            probe_opts.metadata_callback = {};
+
+            Video probe(path, /*max_width=*/512, stop, probe_opts);
+            const int probe_w = probe.width();
+            const int probe_h = probe.height();
+            if (probe_w < 64 || probe_h < 64)
+                return std::nullopt;
+
+            std::vector<core::Tensor> frames;
+            frames.reserve(3);
+            VideoFrame vf;
+            if (probe.next(vf, 0.0) && vf.rgb.is_valid()) {
+                frames.push_back(vf.rgb.device() == core::Device::CPU
+                                     ? vf.rgb.contiguous()
+                                     : vf.rgb.to(core::Device::CPU).contiguous());
+            }
+            const double dur = probe.duration();
+            if (!stop.stop_requested() && std::isfinite(dur) && dur > 2.0) {
+                for (const double frac : {0.20, 0.40}) {
+                    if (stop.stop_requested())
+                        break;
+                    try {
+                        const double target_t = dur * frac;
+                        probe.seek(target_t);
+                        if (probe.next(vf, std::max(0.0, target_t - 0.1)) && vf.rgb.is_valid()) {
+                            frames.push_back(vf.rgb.device() == core::Device::CPU
+                                                 ? vf.rgb.contiguous()
+                                                 : vf.rgb.to(core::Device::CPU).contiguous());
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_DEBUG("Circular fisheye probe seek skipped: {}", e.what());
+                        break;
+                    }
+                }
+            }
+            if (frames.empty())
+                return std::nullopt;
+
+            const CircularFisheyeDetection det = detectSingleLensCircularFisheye(frames);
+            if (!det.detected)
+                return std::nullopt;
+
+            AutoCircularFisheyeProbeResult result;
+            result.detection = det;
+            result.calibration = makeAutoCircularFisheyeCalibration(det, probe_w, probe_h, nat_w, nat_h);
+
+            const double sx_trk = double(tracking_width) / double(probe_w);
+            const double sy_trk = double(tracking_height) / double(probe_h);
+            const double cx_trk = (det.cx + 0.5) * sx_trk - 0.5;
+            const double cy_trk = (det.cy + 0.5) * sy_trk - 0.5;
+            const double r_trk = det.radius * 0.5 * (sx_trk + sy_trk);
+            const double trk_inset = std::max(4.0, 0.015 * double(std::min(tracking_width, tracking_height)));
+            result.tracking_mask =
+                buildCircularApertureMask(tracking_width, tracking_height, cx_trk, cy_trk, r_trk, trk_inset);
+
+            const double sx_nat = double(nat_w) / double(probe_w);
+            const double sy_nat = double(nat_h) / double(probe_h);
+            const double cx_nat = (det.cx + 0.5) * sx_nat - 0.5;
+            const double cy_nat = (det.cy + 0.5) * sy_nat - 0.5;
+            const double r_nat = det.radius * 0.5 * (sx_nat + sy_nat);
+            const double nat_inset = std::max(4.0, 0.008 * double(std::min(nat_w, nat_h)));
+            result.native_mask = buildCircularApertureMask(nat_w, nat_h, cx_nat, cy_nat, r_nat, nat_inset);
+
+            LOG_INFO("Detected single-lens circular fisheye ({}x{}): center=({:.1f},{:.1f}) R={:.1f} px "
+                     "(fit_med={:.2f}px on {} rim pts, init f={:.1f}px)",
+                     nat_w, nat_h, cx_nat, cy_nat, r_nat,
+                     det.fit_median_residual_px * 0.5 * (sx_nat + sy_nat),
+                     det.interior_boundary_points, result.calibration.fx);
+            return result;
+        } catch (const std::exception& e) {
+            LOG_DEBUG("Circular fisheye probe skipped: {}", e.what());
+            return std::nullopt;
         }
     }
 } // namespace lfs::slam

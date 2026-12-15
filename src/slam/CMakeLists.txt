@@ -17,6 +17,7 @@ add_library(lfs_slam STATIC
     rig_frontend.cpp
     rig_self_calibration.cpp
     insv_metadata.cpp
+    gpmf_metadata.cpp
     osmo_metadata.cpp
     tersus_mvp_s1.cpp
     vi_mcap.cpp
@@ -29,7 +30,6 @@ add_library(lfs_slam STATIC
     lidar_inertial_slam.cpp
     rig_session.cpp
     rig_depth.cpp
-    moge_depth.cpp
     sift_matcher.cpp
     engine/imu.cpp
     engine/geometry.cpp

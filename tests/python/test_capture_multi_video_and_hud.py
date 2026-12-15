@@ -92,6 +92,27 @@ def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(captu
     assert ctrl.can_start_slam()
 
 
+@pytest.mark.parametrize(("phase", "retry"), [("starting", True), ("running", False)])
+def test_capture_retry_after_slam_error(capture_modules, phase, retry):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.calibration_path = "rig.json"
+    ctrl.slam_phase = phase
+    ctrl.stage = 4
+    ctrl._sync_timeline_dock = Mock()
+    capture_range = ctrl.capture_range
+
+    ctrl._on_slam_terminal({"phase": "error", "error": "Source could not be decoded"})
+
+    assert ctrl.can_start_slam() is retry
+    assert ctrl.status[4] == ("ready" if retry else "error")
+    assert ctrl.capture_range is capture_range
+    assert ctrl.calibration_path == "rig.json"
+    assert ctrl.error == "Source could not be decoded"
+    if retry:
+        assert ctrl.timeline_mode == "range"
+
+
 @pytest.mark.parametrize("scene_state", ["owned", "empty", "mixed", "replaced", "saved", "start_failure", "cleanup_failure"])
 def test_capture_restarts_after_stop_with_current_range_and_masks(capture_modules, scene_state):
     ctrl = capture_modules.controller.CaptureController()
@@ -274,7 +295,7 @@ def legacy_tracking(capture_modules, monkeypatch):
     publisher = SimpleNamespace(name="", publish=lambda *_: False, render_cache_stats=lambda: {})
     monkeypatch.setattr(lf, "slam", SimpleNamespace(
         Session=lambda: native_session, ScenePublisher=lambda: publisher,
-        RecordingPlayback=Mock, MOGE_PRODUCTION_TOKENS=1500,
+        RecordingPlayback=Mock, DEPTH_PRODUCTION_TOKENS=972,
     ), raising=False)
     panel = capture_modules.legacy.SlamPanel()
     panel._video = "source.mp4"
@@ -2344,3 +2365,62 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
     submitted[0]()
     assert with_videos_calls == [[str(clip_b), str(clip_a)]]
+
+
+def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_modules, tmp_path, monkeypatch):
+    ctrl_mod = capture_modules.controller
+    fake_lf = capture_modules.lf
+
+    cap_dir = tmp_path / "rig_capture"
+    cap_dir.mkdir()
+    clips = [cap_dir / f"cam{i}.mp4" for i in range(3)]
+    for clip in clips:
+        clip.write_bytes(b"mp4")
+    calib = cap_dir / "rig.json"
+    calib.write_text('{"rig_type": "multi_camera", "cameras": []}')
+
+    def fake_classify(paths):
+        assert paths == [str(cap_dir)]
+        return {
+            "videos": [str(c) for c in clips],
+            "calibration": str(calib),
+            "masks": [],
+            "mcap": [],
+            "image_sequences": [],
+            "is_clean_slam_drop": True,
+        }
+
+    monkeypatch.setattr(fake_lf, "get_scene", lambda: None, raising=False)
+    monkeypatch.setattr(fake_lf.slam, "classify_capture_drop", fake_classify, raising=False)
+    monkeypatch.setattr(fake_lf.ui, "set_main_panel_active_tab", lambda *_: None, raising=False)
+    monkeypatch.setattr(fake_lf.ui, "set_panel_enabled", lambda *_: None, raising=False)
+    monkeypatch.setattr(fake_lf.ui, "set_bottom_dock_collapsed", lambda *_: None, raising=False)
+    monkeypatch.setattr(fake_lf.ui, "activate_bottom_dock_tab", lambda *_: None, raising=False)
+
+    for open_arg in (str(cap_dir), [str(cap_dir)]):
+        ctrl = ctrl_mod.CaptureController()
+        opened_arg = []
+        fake_src = SimpleNamespace(
+            kind="video",
+            metadata=lambda: {},
+            lenses=lambda: [{"width": 640, "height": 480, "is_fisheye": True}],
+            frame_times=lambda _l: [0.0],
+            video_paths=[str(c) for c in clips],
+            clips=lambda: [],
+            odometry=lambda: None,
+            lens_count=1,
+            read_preview=lambda *_a: None,
+        )
+        monkeypatch.setattr(
+            fake_lf.capture, "open", lambda p: (opened_arg.append(p), fake_src)[1], raising=False
+        )
+        submitted = []
+        ctrl.pool = SimpleNamespace(
+            submit=lambda fn: (submitted.append(fn), SimpleNamespace(add_done_callback=lambda _cb: None))[1]
+        )
+        ctrl.open(open_arg, initial_stage=1, auto_start=False)
+        assert ctrl.calibration_path == str(calib)
+        assert len(submitted) == 1
+        submitted[0]()
+        assert opened_arg == [[str(c) for c in clips]]
+
