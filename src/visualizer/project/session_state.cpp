@@ -637,6 +637,30 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 required_field("focal_length_mm", &RenderSettings::focal_length_mm),
+                optional_field("haze_enabled", &RenderSettings::haze_enabled),
+                optional_field("haze_mode", &RenderSettings::haze_mode),
+                optional_field("haze_strength", &RenderSettings::haze_strength),
+                optional_field("haze_visibility", &RenderSettings::haze_visibility),
+                optional_field("haze_start", &RenderSettings::haze_start),
+                optional_field("haze_variation", &RenderSettings::haze_variation),
+                optional_field("haze_scale", &RenderSettings::haze_scale),
+                optional_field("haze_turbulence", &RenderSettings::haze_turbulence),
+                optional_field("haze_direction", &RenderSettings::haze_direction),
+                optional_field("haze_speed", &RenderSettings::haze_speed),
+                optional_field("haze_offset_x", &RenderSettings::haze_offset_x),
+                optional_field("haze_offset_z", &RenderSettings::haze_offset_z),
+                optional_vec3_field("haze_color", &RenderSettings::haze_color),
+                optional_field("chromatic_aberration_enabled", &RenderSettings::chromatic_aberration_enabled),
+                optional_field("chromatic_shift", &RenderSettings::chromatic_shift),
+                optional_field("chromatic_edge_bias", &RenderSettings::chromatic_edge_bias),
+                optional_field("chromatic_reverse", &RenderSettings::chromatic_reverse),
+                optional_field("depth_of_field", &RenderSettings::depth_of_field),
+                optional_field("focus_distance", &RenderSettings::focus_distance),
+                optional_field("aperture_fstop", &RenderSettings::aperture_fstop),
+                optional_field("lens_scene_units_per_meter", &RenderSettings::lens_scene_units_per_meter),
+                optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
+                optional_field("show_focus_point", &RenderSettings::show_focus_point),
+                optional_vec3_field("focus_point", &RenderSettings::focus_point),
                 required_field("scaling_modifier", &RenderSettings::scaling_modifier),
                 required_field("antialiasing", &RenderSettings::antialiasing),
                 required_field("mip_filter", &RenderSettings::mip_filter),
@@ -954,6 +978,31 @@ namespace lfs::vis::project {
         // A restored project uses only its own saved projection override. In particular,
         // never carry an unsaved override from the project that was open previously.
         settings.raster_backend_before_equirectangular.reset();
+        const RenderSettings defaults;
+        settings.chromatic_aberration_enabled = defaults.chromatic_aberration_enabled;
+        settings.chromatic_shift = defaults.chromatic_shift;
+        settings.chromatic_edge_bias = defaults.chromatic_edge_bias;
+        settings.haze_enabled = defaults.haze_enabled;
+        settings.haze_mode = defaults.haze_mode;
+        settings.haze_strength = defaults.haze_strength;
+        settings.haze_visibility = defaults.haze_visibility;
+        settings.haze_start = defaults.haze_start;
+        settings.haze_variation = defaults.haze_variation;
+        settings.haze_scale = defaults.haze_scale;
+        settings.haze_turbulence = defaults.haze_turbulence;
+        settings.haze_direction = defaults.haze_direction;
+        settings.haze_speed = defaults.haze_speed;
+        settings.haze_offset_x = defaults.haze_offset_x;
+        settings.haze_offset_z = defaults.haze_offset_z;
+        settings.haze_color = defaults.haze_color;
+        settings.chromatic_reverse = defaults.chromatic_reverse;
+        settings.depth_of_field = defaults.depth_of_field;
+        settings.aperture_fstop = defaults.aperture_fstop;
+        settings.focus_distance = defaults.focus_distance;
+        settings.lens_scene_units_per_meter = defaults.lens_scene_units_per_meter;
+        settings.focus_point_locked = defaults.focus_point_locked;
+        settings.show_focus_point = defaults.show_focus_point;
+        settings.focus_point = defaults.focus_point;
         if (auto status = read_fields(
                 json,
                 settings,

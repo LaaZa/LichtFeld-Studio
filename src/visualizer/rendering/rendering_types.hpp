@@ -298,6 +298,23 @@ namespace lfs::vis {
         }
     };
 
+    inline constexpr float default_chromatic_shift = 0.05f;
+    inline constexpr float max_chromatic_shift = 0.8f;
+    inline constexpr float default_chromatic_edge_bias = 75.0f;
+    inline constexpr glm::vec3 default_haze_color{0.78f, 0.80f, 0.82f};
+
+    constexpr bool hasCameraAtmosphere(const auto& settings) {
+        return settings.haze_enabled && settings.haze_strength > 0.0f;
+    }
+
+    constexpr bool cameraEffectsNeedDepth(const auto& settings) {
+        return settings.depth_of_field || hasCameraAtmosphere(settings);
+    }
+
+    constexpr bool hasChromaticAberration(const auto& settings) {
+        return settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f;
+    }
+
     struct RenderSettings {
         enum class CameraMetricsMode {
             Off = 0,
@@ -307,6 +324,40 @@ namespace lfs::vis {
 
         // Core rendering settings
         float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
+        float haze_speed = 0.0f;
+        // Wind displacement in units of atmosphere range, including a paused view.
+        double haze_offset_x = 0.0;
+        double haze_offset_z = 0.0;
+        glm::vec3 haze_color = default_haze_color;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
+        bool depth_of_field = false;
+        float focus_distance = 5.0f;
+        float aperture_fstop = 4.0f;
+        float lens_scene_units_per_meter = 1.0f;
+        bool focus_point_locked = false;
+        bool show_focus_point = true;
+        glm::vec3 focus_point{0.0f};
+
+        [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
+            if (focus_point_locked) {
+                const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;
+                if (std::isfinite(depth) && depth > 0.0f)
+                    return depth;
+            }
+            return focus_distance;
+        }
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

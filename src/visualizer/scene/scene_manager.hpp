@@ -29,8 +29,10 @@
 #include <glm/vec2.hpp>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -67,6 +69,8 @@ namespace lfs::vis {
 
         [[nodiscard]] bool canClearScene() const;
         [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] bool hasVisiblePointCloud() const;
+        [[nodiscard]] bool hasVisibleSplatModelForRendering() const;
         [[nodiscard]] std::string temporalSplatExportError(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
@@ -204,6 +208,7 @@ namespace lfs::vis {
 
         // Node picking
         [[nodiscard]] std::string pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
+        [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
         [[nodiscard]] std::vector<std::string> pickNodesInScreenRect(
             const glm::vec2& rect_min, const glm::vec2& rect_max,
             const glm::mat4& view, const glm::mat4& proj,
@@ -261,8 +266,27 @@ namespace lfs::vis {
             lfs::io::LoadResult&& load_result,
             bool* storage_adopted = nullptr);
 
-        void loadCheckpointForTraining(const std::filesystem::path& path,
-                                       const lfs::core::param::TrainingParameters& params);
+        struct PreparedTrainingCheckpoint {
+            std::unique_ptr<core::Scene> scene;
+            std::unique_ptr<lfs::training::Trainer> trainer;
+            lfs::core::param::TrainingParameters params;
+            int iteration = 0;
+            size_t num_gaussians = 0;
+        };
+        static PreparedTrainingCheckpoint prepareTrainingCheckpoint(
+            std::unique_ptr<core::Scene> stage, const std::filesystem::path& path,
+            const lfs::core::param::TrainingParameters& overrides, std::stop_token stop);
+        lfs::core::param::TrainingParameters loadCheckpointForTraining(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides);
+        void commitTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint prepared);
+
+    private:
+        static PreparedTrainingCheckpoint restoreTrainingCheckpoint(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides,
+            const std::function<core::Scene&()>& acquire_scene, bool staged, std::stop_token stop = {});
+        void installTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint& prepared);
+
+    public:
         [[nodiscard]] bool clear(bool internal_import = false);
         [[nodiscard]] bool hasTemporalCapture() const;
         [[nodiscard]] bool canDetachTrainingMotion() const;
@@ -388,6 +412,8 @@ namespace lfs::vis {
         void drainGpuForTensorRelease();
 
     private:
+        [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only) const;
         enum class HistoryMode : uint8_t {
             Record,
             RecordFull,
@@ -560,6 +586,7 @@ namespace lfs::vis {
         bool consolidated_compaction_pending_ = false;
 
         [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] bool usesCombinedModelForRendering() const;
         [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
         mutable std::optional<std::uint64_t> visible_temporal_generation_;
         mutable bool visible_temporal_model_ = false;

@@ -52,6 +52,7 @@
 #include "io/project_recovery.hpp"
 #include "io/scene_chapter_adapter.hpp"
 #include "io/splat_chapter.hpp"
+#include "kernels/background_sh.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "lfs/kernels/regularization.cuh"
@@ -1541,7 +1542,7 @@ namespace lfs::training {
         last_morton_size_ = 0;
         last_morton_iter_ = 0;
         setCameraLossHeatmap(nullptr);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        releaseInitializationGlobals();
 
         LOG_DEBUG("Trainer cleanup complete");
     }
@@ -1735,6 +1736,14 @@ namespace lfs::training {
                 }
             }
 
+            // A calibration per image provides no repeated measurements from
+            // which to distinguish radial lens falloff from scene illumination.
+            std::unordered_set<int> camera_ids;
+            for (const auto& [uid, id] : unique_frames)
+                camera_ids.insert(id);
+            const bool independent_intrinsics =
+                exposure_correction && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                !shared_photos && camera_ids.size() == unique_frames.size();
             PPISPConfig config;
             config.lr = params_.optimization.ppisp_lr;
             config.warmup_steps = params_.optimization.ppisp_warmup_steps;
@@ -1743,7 +1752,10 @@ namespace lfs::training {
                     config.warmup_steps == lfs::core::param::OptimizationParameters{}.ppisp_warmup_steps) {
                     config.warmup_steps = std::min(config.warmup_steps, 100);
                 }
-                if (lidar_exposure) {
+                // All faces update one exposure. Advance the optimizer clock
+                // on observations of the photograph, including split views.
+                if (lidar_exposure || independent_intrinsics ||
+                    (has_multiview_undistort && params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere)) {
                     config.final_lr_factor = 0.10;
                     config.sparse_frame_adam = true;
                     config.exposure_lr_scale = std::clamp(static_cast<double>(unique_frames.size()) / 25.0, 2.0, 40.0);
@@ -1770,7 +1782,7 @@ namespace lfs::training {
             for (const auto& [fuid, cam_id] : unique_frames) {
                 ppisp_->register_frame(fuid, cam_id);
             }
-            if (has_multiview_undistort) {
+            if (has_multiview_undistort || independent_intrinsics) {
                 // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces.
                 // Radial image-centered vignetting on each face is physically invalid and causes edge darkening.
                 ppisp_->set_train_vignetting(false);
@@ -3524,6 +3536,11 @@ namespace lfs::training {
             add(trainer.train_dataset_, true);
             add(trainer.val_dataset_, false);
             index.emplace(frames);
+            if (trainer.params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                trainer.params_.optimization.use_exposure_correction &&
+                model->num_cameras() == model->num_frames()) {
+                index->add_pose_neighbors(frames, trainer.sky_capture_radius_);
+            }
         }
 
         void fit(const PPISP& ppisp, float seed_mean) {
@@ -3631,7 +3648,6 @@ namespace lfs::training {
             nvtxNameCudaStreamA(callback_stream_, "lfs.train.callback");
             nvtxNameCudaStreamA(metrics_stream_, "lfs.metrics");
             createSyncPrimitives();
-            PerfBenchCollector::instance().set_timing_stream(training_stream_);
         } catch (...) {
             // A C++ destructor is not invoked when its constructor throws.
             // Roll back every member handle published by this transaction.
@@ -3652,7 +3668,23 @@ namespace lfs::training {
         }
     }
 
+    bool Trainer::hasCompletedFirstTrainingStep() const noexcept {
+        auto state = first_training_step_.load(std::memory_order_acquire);
+        if (state == FirstTrainingStep::Complete)
+            return true;
+        if (state != FirstTrainingStep::Recorded || !first_training_step_event_ ||
+            cudaEventQuery(first_training_step_event_) != cudaSuccess)
+            return false;
+        return first_training_step_.compare_exchange_strong(
+                   state, FirstTrainingStep::Complete,
+                   std::memory_order_acq_rel, std::memory_order_acquire) ||
+               state == FirstTrainingStep::Complete;
+    }
+
     void Trainer::createSyncPrimitives() {
+        LFS_CUDA_TRY(
+            cudaEventCreateWithFlags(&first_training_step_event_, cudaEventDisableTiming),
+            nullptr, "Trainer first-step event creation");
         LFS_CUDA_TRY(
             cudaEventCreateWithFlags(&params_ready_event_, cudaEventDisableTiming),
             nullptr, "Trainer parameter-ready event creation");
@@ -3682,6 +3714,12 @@ namespace lfs::training {
         params_ready_recorded_ = false;
         reader_done_pending_ = 0;
         viewer_release_semaphore_ = nullptr;
+        resetFirstTrainingStep();
+        if (first_training_step_event_) {
+            LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(first_training_step_event_), nullptr,
+                                  "destroy first-training-step event");
+            first_training_step_event_ = nullptr;
+        }
         if (params_ready_event_) {
             LFS_CUDA_LOG_TEARDOWN(cudaEventDestroy(params_ready_event_), nullptr,
                                   "destroy params-ready event");
@@ -4475,6 +4513,33 @@ namespace lfs::training {
     }
 
     namespace {
+        // At depth z the available disparity is proportional to baseline/z.
+        // The angular spacing of the surface samples is proportional to spacing/z.
+        // If spacing exceeds the capture radius, a typical center-to-view
+        // displacement is smaller than one reconstructed neighborhood.
+        size_t suppress_unresolved_seeds(lfs::core::SplatData& model, float radius) {
+            if (!(radius > 0) || model.has_frozen_ranges())
+                return 0;
+            const auto means = model.means().contiguous();
+            const size_t n = means.shape()[0];
+            auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
+            lfs::core::cuda::mean_knn_distances(means, spacing);
+            const auto distances = spacing.cpu().contiguous();
+            auto logits = model.opacity_raw().cpu().contiguous();
+            const float* distance = distances.ptr<float>();
+            float* opacity = logits.ptr<float>();
+            size_t rejected = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (distance[i] > radius) {
+                    opacity[i] = -10.f;
+                    ++rejected;
+                }
+            }
+            if (rejected)
+                model.opacity_raw().copy_from(logits.cuda());
+            return rejected;
+        }
+
         lfs::core::param::TrainingParameters with_colors_only(lfs::core::param::TrainingParameters params) {
             if (params.optimization.colors_only)
                 params.optimization.freeze_all_but_colors();
@@ -4497,10 +4562,83 @@ namespace lfs::training {
         }
     } // namespace
 
+    void Trainer::adoptRestoredScene(lfs::core::Scene& scene) {
+        assert(scene_ && scene.getTrainingModel() == &strategy_->get_model());
+        scene_->setLiveModelMutex(nullptr);
+        scene_ = &scene;
+        scene_->setLiveModelMutex(&render_mutex_);
+        staged_initialization_ = false;
+        activateInitializationGlobals();
+        configureTrainingImageCache();
+    }
+
+    void Trainer::activateInitializationGlobals() {
+        lfs::core::SizeBucketedPool::instance().set_training_active(true);
+        owns_training_pool_budget_ = true;
+        PerfBenchCollector::configure(params_.optimization.perf_bench,
+                                      params_.optimization.perf_bench_warmup);
+        PerfBenchCollector::instance().set_timing_stream(training_stream_);
+    }
+
+    void Trainer::configureTrainingImageCache() {
+        auto& cache_loader = lfs::io::CacheLoader::getInstance(
+            params_.dataset.loading_params.use_cpu_memory);
+        cache_loader.update_cache_params(
+            params_.dataset.loading_params.use_cpu_memory,
+            train_dataset_size_,
+            params_.dataset.loading_params.min_cpu_free_GB,
+            params_.dataset.loading_params.min_cpu_free_memory_ratio,
+            params_.dataset.loading_params.print_cache_status,
+            params_.dataset.loading_params.print_status_freq_num);
+    }
+
+    void Trainer::releaseInitializationGlobals() {
+        if (owns_training_pool_budget_) {
+            lfs::core::SizeBucketedPool::instance().set_training_active(false);
+            owns_training_pool_budget_ = false;
+        }
+    }
+
+    void Trainer::publishInitialTrainingState(const bool reporting_best_effort) {
+        if (evaluator_->is_enabled()) {
+            try {
+                evaluator_->write_training_config(params_);
+            } catch (const std::exception& e) {
+                if (!reporting_best_effort)
+                    throw;
+                LOG_WARN("Checkpoint restored, but writing its training config failed: {}", e.what());
+            }
+            std::string unreachable;
+            for (const size_t step : lfs::training::unreachable_eval_steps(
+                     params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
+                unreachable += (unreachable.empty() ? "" : ", ") + lfs::core::format_count(step);
+            if (!unreachable.empty()) {
+                LOG_WARN("Evaluation steps beyond the last iteration {} never run: {}",
+                         lfs::core::format_count(get_total_iterations()), unreachable);
+            }
+        }
+
+        // Expose initial snapshot for Python control (iteration 0)
+        {
+            lfs::training::HookContext ctx{
+                .iteration = current_iteration_.load(),
+                .loss = current_loss_.load(),
+                .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
+                .is_refining = strategy_ ? strategy_->is_refining(current_iteration_.load()) : false,
+                .trainer = this};
+            lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
+            lfs::training::CommandCenter::instance().update_snapshot(
+                ctx, get_total_iterations(), is_paused_.load(), is_running_.load(), stop_requested_.load(),
+                lfs::training::TrainingPhase::SafeControl);
+        }
+    }
+
     std::expected<void, std::string> Trainer::initialize(
         const lfs::core::param::TrainingParameters& params,
         std::vector<std::shared_ptr<core::Camera>> capture_cameras,
-        std::optional<TemporalInitialization> temporal) {
+        std::optional<TemporalInitialization> temporal,
+        const bool defer_initial_publication) {
+        staged_initialization_ = defer_initial_publication;
         if (temporal && !params.temporal_training)
             return std::unexpected("Temporal initialization requires temporal training mode");
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
@@ -4533,10 +4671,6 @@ namespace lfs::training {
 
         LOG_INFO("Initializing trainer with {} iterations", params.optimization.iterations);
 
-        // Engage the tight training bucket-cache budget in both CLI and GUI
-        // before strategy/optimizer allocations commit long-lived tensors.
-        lfs::core::SizeBucketedPool::instance().set_training_active(true);
-
         try {
             params_ = with_colors_only(params);
             params_.optimization.bg_modulation =
@@ -4546,10 +4680,9 @@ namespace lfs::training {
                          params_.optimization.ppisp_warmup_steps, params_.optimization.exposure_correction_grid_start_iter);
             depth_anchor_seed_.reset();
 
-            // Wire CLI instruments (replaces former env flags).
-            PerfBenchCollector::configure(
-                params_.optimization.perf_bench,
-                params_.optimization.perf_bench_warmup);
+            // A staged startup trainer does not yet own process-wide training state.
+            if (!defer_initial_publication)
+                activateInitializationGlobals();
 
             if (params_.optimization.enable_sparsity) {
                 const size_t stop_refine_limit = static_cast<size_t>(std::max(0, get_regular_iterations()));
@@ -4838,10 +4971,20 @@ namespace lfs::training {
                         skybox_disable_nullspace_reg_ = summary.narrow_sky;
                     }
                     if (!sky.is_closed_black()) {
-                        const bool use_prior_gate = !params_.optimization.use_lidar_priors && sky.has_sky_prior();
-                        sky.enable_residual_map(use_prior_gate, /*width=*/1024, /*height=*/256,
+                        if (!params_.optimization.use_lidar_priors && !sky_masks && strategy_ &&
+                            !params_.optimization.random && !params_.init_path) {
+                            sky.set_sfm_support(train_dataset_->get_cameras(), strategy_->get_model().means());
+                            if (sky.has_sfm_support())
+                                skybox_disable_nullspace_reg_ = true;
+                        }
+                        const bool use_prior_gate = !sky.has_sfm_support() &&
+                                                    !params_.optimization.use_lidar_priors && sky.has_sky_prior();
+                        sky.enable_residual_map(use_prior_gate, /*width=*/1024, sky.has_sfm_support() ? 512 : 256,
                                                 /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
-                        if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
+                        if (sky.has_sfm_support()) {
+                            const auto rejected = suppress_unresolved_seeds(strategy_->get_model(), sky_capture_radius_);
+                            LOG_INFO("SfM parallax support rejected {} isolated seeds", rejected);
+                        } else if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
                             auto& model = strategy_->get_model();
                             const size_t suppressed = sky.filter_sfm_sky_init_points(
                                 model.means(), model.sh0(), model.opacity_raw(),
@@ -4860,7 +5003,7 @@ namespace lfs::training {
                             : std::max(30.0f, 4.0f * sky_capture_radius_);
                     strategy_->set_blob_seed_reject_filter(
                         [this, min_blob_sky_dist](const float pos[3], const float rgb[3]) {
-                            return skybox_ && !skybox_->is_closed_black() &&
+                            return skybox_ && !skybox_->is_closed_black() && !skybox_->has_sfm_support() &&
                                    skybox_->is_sky_prior_point(pos, rgb, sky_capture_center_,
                                                                min_blob_sky_dist);
                         });
@@ -4901,27 +5044,24 @@ namespace lfs::training {
                 background_ = background_.to(lfs::core::Device::CUDA);
             }
 
-            // Initialize image cache loader before any code path that calls getInstance()
-            auto& cache_loader = lfs::io::CacheLoader::getInstance(
-                params_.dataset.loading_params.use_cpu_memory);
-            cache_loader.update_cache_params(
-                params_.dataset.loading_params.use_cpu_memory,
-                train_dataset_size_,
-                params_.dataset.loading_params.min_cpu_free_GB,
-                params_.dataset.loading_params.min_cpu_free_memory_ratio,
-                params_.dataset.loading_params.print_cache_status,
-                params_.dataset.loading_params.print_status_freq_num);
+            if (!defer_initial_publication)
+                configureTrainingImageCache();
+
+            const auto load_background_image = [defer_initial_publication](const auto& path, const lfs::io::LoadParams& load_params) {
+                return defer_initial_publication
+                           ? lfs::io::load_rgb_image_cpu_decoded(path, load_params)
+                           : lfs::io::CacheLoader::getInstance().load_cached_image(path, load_params);
+            };
 
             // Load background image if specified
             if (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Image &&
                 !params_.optimization.bg_image_path.empty()) {
                 try {
-                    auto& loader = lfs::io::CacheLoader::getInstance();
                     lfs::io::LoadParams load_params{
                         .resize_factor = 1,
                         .max_width = 0, // No max width limit
                         .cuda_stream = nullptr};
-                    bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                    bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                     if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                         bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                     }
@@ -4954,7 +5094,7 @@ namespace lfs::training {
             // Initialize the evaluator - it handles all metrics internally
             if (params_.optimization.eval_green_infill && !lfs::core::param::eval_green_infill_mesh(params_.optimization))
                 return std::unexpected(std::string(lfs::core::param::kEvalGreenInfillNeedsMesh));
-            evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_);
+            evaluator_ = std::make_unique<lfs::training::MetricsEvaluator>(params_, defer_initial_publication);
             if (lpips_weights_preparer_)
                 evaluator_->set_lpips_weights_preparer(lpips_weights_preparer_);
             const glm::vec3 origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3{0.0f};
@@ -5040,9 +5180,8 @@ namespace lfs::training {
                                 params_.optimization.bg_image_path)));
                     }
                     try {
-                        auto& loader = lfs::io::CacheLoader::getInstance();
                         lfs::io::LoadParams load_params{.resize_factor = 1, .max_width = 0, .cuda_stream = nullptr};
-                        bg_image_base_ = loader.load_cached_image(params_.optimization.bg_image_path, load_params);
+                        bg_image_base_ = load_background_image(params_.optimization.bg_image_path, load_params);
                         if (bg_image_base_.device() != lfs::core::Device::CUDA) {
                             bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
                         }
@@ -5074,31 +5213,8 @@ namespace lfs::training {
             if (current_iteration_ > 0) {
                 LOG_INFO("Starting from iteration: {}", current_iteration_.load());
             }
-            if (evaluator_->is_enabled()) {
-                evaluator_->write_training_config(params_);
-                std::string unreachable;
-                for (const size_t step : lfs::training::unreachable_eval_steps(
-                         params_.optimization.eval_steps, static_cast<size_t>(get_total_iterations())))
-                    unreachable += (unreachable.empty() ? "" : ", ") + lfs::core::format_count(step);
-                if (!unreachable.empty()) {
-                    LOG_WARN("Evaluation steps beyond the last iteration {} never run: {}",
-                             lfs::core::format_count(get_total_iterations()), unreachable);
-                }
-            }
-
-            // Expose initial snapshot for Python control (iteration 0)
-            {
-                lfs::training::HookContext ctx{
-                    .iteration = current_iteration_.load(),
-                    .loss = current_loss_.load(),
-                    .num_gaussians = strategy_ ? reported_gaussian_count(strategy_->get_model()) : 0,
-                    .is_refining = strategy_ ? strategy_->is_refining(current_iteration_.load()) : false,
-                    .trainer = this};
-                lfs::training::CommandCenter::instance().set_phase(lfs::training::TrainingPhase::SafeControl);
-                lfs::training::CommandCenter::instance().update_snapshot(
-                    ctx, get_total_iterations(), is_paused_.load(), is_running_.load(), stop_requested_.load(),
-                    lfs::training::TrainingPhase::SafeControl);
-            }
+            if (!defer_initial_publication)
+                publishInitialTrainingState();
 
             // Execute configured Python scripts to register iteration callbacks
             if (!python_scripts_.empty()) {
@@ -5215,8 +5331,9 @@ namespace lfs::training {
     Trainer::~Trainer() {
         shutdown();
         // The step measurement must not outlive the training that made it.
-        lfs::core::set_measured_frame_headroom_bytes(0);
-        lfs::core::SizeBucketedPool::instance().set_training_active(false);
+        if (!staged_initialization_)
+            lfs::core::set_measured_frame_headroom_bytes(0);
+        releaseInitializationGlobals();
     }
 
     void Trainer::prewarm_image_decoders() {
@@ -5516,7 +5633,8 @@ namespace lfs::training {
         }
         stop_requested_ = true;
 
-        lfs::core::image_io::wait_for_pending_saves();
+        if (!staged_initialization_)
+            lfs::core::image_io::wait_for_pending_saves();
 
         if (callback_stream_) {
             LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(callback_stream_), callback_stream_,
@@ -5639,7 +5757,7 @@ namespace lfs::training {
             training_stream_ = nullptr;
         }
 
-        if (!exiting_headless) {
+        if (!exiting_headless && !staged_initialization_) {
             // Never let a
             // poisoned CUDA context turn arena full_reset into std::terminate.
             try {
@@ -6106,6 +6224,8 @@ namespace lfs::training {
         result.last_path = last_project_snapshot_path_;
         result.last_writer_error =
             last_project_writer_error_;
+        result.last_writer_typed_error =
+            last_project_writer_typed_error_;
         const auto step_metrics =
             project_step_regression_.metrics();
         result.pre_snapshot_step_mean_ms =
@@ -6515,6 +6635,7 @@ namespace lfs::training {
         {
             std::lock_guard lock(project_snapshot_mutex_);
             last_project_writer_error_.clear();
+            last_project_writer_typed_error_.reset();
         }
         prepared_project_snapshot_.emplace(
             std::move(*prepared));
@@ -7966,6 +8087,7 @@ namespace lfs::training {
                         if (writer_result) {
                             last_project_writer_error_
                                 .clear();
+                            last_project_writer_typed_error_.reset();
                             last_completed_project_request_id_ =
                                 std::max(
                                     last_completed_project_request_id_,
@@ -8994,7 +9116,7 @@ namespace lfs::training {
                                         .mask = lidar_fg_mask_,
                                         .segment_and_ignore = false};
                                 }
-                            } else if (!skybox_mask && !use_lidar_solid_sky_mask && skybox.has_sky_prior()) {
+                            } else if (!skybox_mask && !use_lidar_solid_sky_mask && (skybox.has_sky_prior() || skybox.has_sfm_support())) {
                                 // SfM 3-state foreground/sky separation: seal eroded FG (ground, objects,
                                 // mountains, valley fog) over random background, block all non-sky gradients
                                 // into BackgroundSH backward, and keep silhouettes/clouds clean over sky.
@@ -10861,6 +10983,7 @@ namespace lfs::training {
                                 }
                             }
                         } else if (run_fastgs_gaussian_backward && !lidar_solid_labels_valid && sfm_seal_labels_valid &&
+                                   skybox_ && !skybox_->has_sfm_support() &&
                                    !in_popspa && !in_sparsification &&
                                    (cam->is_undistort_prepared() ||
                                     cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
@@ -12035,6 +12158,21 @@ namespace lfs::training {
                                               skybox_bwd_mask ? &*skybox_bwd_mask : nullptr);
                             skybox_grad_accumulated = true;
                             nvtxRangePop();
+                        }
+
+                        if (sfm_seal_labels_valid && skybox_ && skybox_->has_sfm_support() &&
+                            output.alpha.is_valid() && sfm_seal_depth_buffer_.numel() == output.alpha.numel() &&
+                            raster_grad.numel() == 3 * output.alpha.numel() && !in_popspa && !in_sparsification &&
+                            (!tile_grad_alpha.is_valid() || tile_grad_alpha.numel() == output.alpha.numel())) {
+                            if (!tile_grad_alpha.is_valid())
+                                tile_grad_alpha = lfs::core::Tensor::zeros_like(output.alpha);
+                            auto* error = tile_error_map.is_valid() && tile_error_map.numel() == output.alpha.numel()
+                                              ? tile_error_map.ptr<float>()
+                                              : nullptr;
+                            kernels::launch_sfm_ray_gradients(
+                                sfm_seal_depth_buffer_.ptr<float>(), output.alpha.ptr<float>(), raster_grad.ptr<float>(),
+                                tile_grad_alpha.ptr<float>(), error, static_cast<int>(output.alpha.numel()), skybox_->refinement_weight(),
+                                lfs::core::getCurrentCUDAStream());
                         }
 
                         current_phase = StepPhase::Backward;
@@ -13243,6 +13381,27 @@ namespace lfs::training {
             })));
         }
 
+        // Recover the fixed support from the original reconstruction on resume.
+        // The fitted Gaussian centers would feed opacity errors back into the prior.
+        if (skybox_active() && skybox_ && !skybox_->has_sfm_support() && train_dataset_ &&
+            current_iteration_.load() > 0 && !params_.optimization.use_lidar_priors &&
+            !params_.optimization.random && !params_.init_path && !has_skybox_segment_masks()) {
+            auto cloud = scene_ ? scene_->getInitialPointCloud() : nullptr;
+            if (!cloud || !cloud->means.is_valid()) {
+                const auto origin = scene_ ? scene_->getTrainingDataOrigin() : glm::vec3(0.f);
+                if (auto loaded = loadInitialPointCloud(params_, origin))
+                    cloud = *loaded;
+            }
+            if (cloud && cloud->means.is_valid()) {
+                skybox_->set_sfm_support(train_dataset_->get_cameras(),
+                                         cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32));
+                if (skybox_->has_sfm_support())
+                    skybox_disable_nullspace_reg_ = true;
+            } else {
+                LOG_WARN("Original SfM support unavailable on resume, retaining the saved directional prior");
+            }
+        }
+
         // An existing --save-project-at-iter file fails the run before it trains.
         if (saves_standalone_projects()) {
             bool saves_at_steps = false;
@@ -13909,6 +14068,11 @@ namespace lfs::training {
                                       ? StepDisposition::Continue
                                       : StepDisposition::Stop;
                 } else {
+                    if (first_training_step_.load(std::memory_order_relaxed) == FirstTrainingStep::NotRecorded) {
+                        LFS_CUDA_TRY(cudaEventRecord(first_training_step_event_, training_stream_),
+                                     training_stream_, "record first completed training step");
+                        first_training_step_.store(FirstTrainingStep::Recorded, std::memory_order_release);
+                    }
                     oom_steps_in_a_row = 0;
                     observe_training_step_duration(
                         iter, training_step_ms,
@@ -14965,7 +15129,9 @@ namespace lfs::training {
                     ppisp_->set_color_lr_scale(std::clamp(nf / 150.0, 1.0, 6.0));
                 }
             }
-            if (has_multiview_undistort_views()) {
+            if (has_multiview_undistort_views() ||
+                (skybox_active() && params_.optimization.use_exposure_correction &&
+                 ppisp_->num_cameras() == ppisp_->num_frames())) {
                 ppisp_->set_train_vignetting(false);
             }
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();

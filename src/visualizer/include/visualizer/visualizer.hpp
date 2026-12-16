@@ -23,7 +23,8 @@
 
 namespace lfs::core {
     class Scene;
-}
+    class Tensor;
+} // namespace lfs::core
 
 namespace lfs::core::param {
     struct TrainingParameters;
@@ -32,6 +33,7 @@ namespace lfs::core::param {
 namespace lfs::vis {
     class SceneManager;
     class RenderingManager;
+    struct ExportImageRequest;
 
     enum class GraphicsBackend {
         Vulkan,
@@ -200,8 +202,18 @@ namespace lfs::vis {
         // platform user-config directory.
         std::optional<std::filesystem::path>
             project_lifecycle_settings_path;
-        // Invoked once on the main thread right after the window becomes visible.
-        std::function<void()> on_window_shown;
+        struct DeferredStartup {
+            enum class GpuStatus { Pending,
+                                   Ready,
+                                   Failed };
+            std::function<void()> prepare_gpu;
+            std::function<GpuStatus()> gpu_status;
+            std::function<void()> cancel_gpu;
+            std::function<void(bool)> on_finished;
+            bool defer_first_training_preview = false;
+            bool block_input_during_gpu_preparation = true;
+        };
+        std::optional<DeferredStartup> deferred_startup;
     };
 
     class LFS_VIS_API Visualizer {
@@ -226,6 +238,8 @@ namespace lfs::vis {
         virtual RenderingManager* getRenderingManager() = 0;
 
         virtual bool postWork(WorkItem work) = 0;
+        // Viewer-thread capture. An empty result means the composited path is ineligible.
+        virtual std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest&, int) { return {}; }
         // Drain viewer-owned work while an explicit project operation waits
         // for a worker. Normal frames drain this queue from update().
         virtual bool pumpPostedWorkForProjectWrite() { return false; }

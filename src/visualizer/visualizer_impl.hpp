@@ -116,6 +116,9 @@ namespace lfs::vis {
         void set_evaluation_weights_preparer(
             std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) override;
         std::expected<void, std::string> startTraining() override;
+        [[nodiscard]] bool isPreparingStartupGpu() const;
+        [[nodiscard]] bool startupBlocksInput() const;
+        [[nodiscard]] bool isPreparingTrainingPreview() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
@@ -238,6 +241,7 @@ namespace lfs::vis {
         [[nodiscard]] const JobRegistry& jobs() const noexcept {
             return job_registry_;
         }
+        [[nodiscard]] std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest& export_request, int supersampling) override;
         const Viewport& getViewport() const { return viewport_; }
         Viewport& getViewport() { return viewport_; }
         [[nodiscard]] lfs::Result<
@@ -333,6 +337,8 @@ namespace lfs::vis {
         friend void installSessionTestInputController(VisualizerImpl& viewer);
         friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
+        friend class VisualizerImplResetTest_StartupReadinessDefersSceneAndServices_Test;
+        friend class VisualizerImplResetTest_ClosingStartupCancelsPreparationBeforeServices_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;
         friend class VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
@@ -527,6 +533,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
         friend class VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
         friend class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersDatasetLoad_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersSplatLoadUntilTrainerStops_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersWholeBatchInOrder_Test;
@@ -575,6 +582,13 @@ namespace lfs::vis {
         // Main loop callbacks
         bool initialize();
         void update();
+        [[nodiscard]] bool trainingPreviewDeferred() const;
+        [[nodiscard]] bool startupLoadPending() const;
+        void startStartupGpuPreparation();
+        void advanceStartupLoad();
+        void finishStartupLoad();
+        void openStartupProjectIfNeeded();
+        void clearPendingStartupScenePaths();
         void render();
         void shutdown();
         bool allowclose();
@@ -726,7 +740,18 @@ namespace lfs::vis {
         };
 
         // Options
+        enum class StartupPhase { WaitingForFirstPresent,
+                                  PreparingGpu,
+                                  LoadingScene,
+                                  RestoringCheckpoint,
+                                  Ready,
+                                  Failed,
+                                  Cancelled };
         ViewerOptions options_;
+        StartupPhase startup_phase_;
+        std::optional<std::filesystem::path> pending_startup_camera_import_;
+        std::optional<std::filesystem::path> pending_startup_checkpoint_;
+        std::chrono::steady_clock::time_point startup_first_present_deadline_{};
 
         // Core components
         Viewport viewport_;
@@ -739,8 +764,11 @@ namespace lfs::vis {
         std::optional<RenderSettings> vr_saved_settings_;
         std::unique_ptr<InputController> input_controller_;
         std::unique_ptr<RenderingManager> rendering_manager_;
+        std::unique_ptr<ViewportInteropService> offscreen_interop_;
         DemandToken gui_animation_demand_;
         DemandToken python_animation_demand_;
+        DemandToken atmosphere_animation_demand_;
+        std::optional<FrameClock::time_point> last_atmosphere_present_;
         std::unique_ptr<SceneManager> scene_manager_;
         // Reads the scene; declared after it so it is destroyed first.
         std::unique_ptr<shaders::ShaderService> shader_service_;
@@ -822,6 +850,7 @@ namespace lfs::vis {
         bool motion_only_wake_skipped_ = false;
         std::uint64_t last_rendered_view_fingerprint_ = 0;
         bool has_rendered_view_fingerprint_ = false;
+        bool training_preview_deferred_ = false;
         std::string last_wake_reason_ = "startup";
         std::string last_wake_timeout_source_ = "none";
         FrameDemand last_frame_demand_{};

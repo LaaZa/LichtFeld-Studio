@@ -394,6 +394,18 @@ if(BUILD_VISUALIZER_TESTS)
         --gtest_filter=TemporalAutoScheduleTest.*)
     set_tests_properties(lichtfeld.temporal_auto_schedule_gpu PROPERTIES
         LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.standalone_checkpoint_binding_gpu COMMAND lichtfeld_visualizer_tests
+        --gtest_filter=VisualizerImplResetTest.StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure)
+    set_tests_properties(lichtfeld.standalone_checkpoint_binding_gpu PROPERTIES
+        LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.ptx_first_training_progress_gpu COMMAND lichtfeld_visualizer_tests
+        --gtest_filter=VisualizerImplResetTest.FirstTrainingProgressTracksSessionTransitions)
+    set_tests_properties(lichtfeld.ptx_first_training_progress_gpu PROPERTIES
+        LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    add_test(NAME lichtfeld.ptx_checkpoint_restore_gpu COMMAND lichtfeld_visualizer_tests
+        --gtest_filter=VisualizerImplResetTest.StartupCheckpointCanRestartAfterCancellationAndFailure:VisualizerImplResetTest.StartupCheckpointPublishesOnlyIntoTheOriginalEmptySession)
+    set_tests_properties(lichtfeld.ptx_checkpoint_restore_gpu PROPERTIES
+        LABELS "gpu;training" TIMEOUT 220 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     add_test(NAME lichtfeld.mcp_scene_export_gpu COMMAND lichtfeld_visualizer_tests
         --gtest_filter=McpSceneExportTest.*)
     set_tests_properties(lichtfeld.mcp_scene_export_gpu PROPERTIES
@@ -2500,7 +2512,7 @@ if(TARGET lfs_slam)
 
     add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
     target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam GTest::gtest_main CUDA::cudart)
+    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam lfs_video lfs_preprocessing GTest::gtest_main CUDA::cudart)
     target_compile_features(slam_native_engine_tests PRIVATE cxx_std_23)
     add_test(NAME slam_native_engine_tests COMMAND $<TARGET_FILE:slam_native_engine_tests> --gtest_color=no)
     set_tests_properties(slam_native_engine_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cuda" TIMEOUT 120)

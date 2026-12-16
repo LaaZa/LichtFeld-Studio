@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include "core/checkpoint_format.hpp"
+#include "core/cuda/memory_arena.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -1848,10 +1849,14 @@ namespace lfs::vis {
         EXPECT_EQ(before->find_dataset_source(*asset), nullptr);
         viewer.getTrainer()->set_trainer_project_save_policy(
             {.on_completion = true, .on_stop_or_error = false, .at_step_boundaries = false});
+        EXPECT_FALSE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
         ASSERT_TRUE(viewer.startTraining());
         ASSERT_TRUE(wait([&] {
             return viewer.getTrainerManager()->isFinished() && !viewer.getTrainerManager()->isCompletionPending();
         }));
+        EXPECT_TRUE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
+        viewer.getTrainer()->resetFirstTrainingStep();
+        EXPECT_FALSE(viewer.getTrainer()->hasCompletedFirstTrainingStep());
         const auto undo_count = op::undoHistory().undoCount();
         const auto undo = op::undoHistory().undo();
         EXPECT_FALSE(undo.success);
@@ -8735,6 +8740,51 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         tasks.import_state_.job = {};
     }
 
+    TEST_F(VisualizerImplResetTest, FirstTrainingProgressTracksSessionTransitions) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        VisualizerImpl viewer(projectOptions());
+        auto& scene = viewer.getScene();
+        const auto cameras = scene.addGroup("Train cameras");
+        scene.addCamera("camera.png", cameras, make_project_request_test_camera());
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        auto* const trainer = viewer.getTrainer();
+        auto& machine = manager->state_machine_;
+
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+        if (machine.getState() == TrainingState::Idle) {
+            ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        }
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        manager->completion_pending_.store(true, std::memory_order_release);
+        const auto reset_completion = [](TrainerManager* owner) {
+            owner->completion_pending_.store(false, std::memory_order_release);
+        };
+        std::unique_ptr<TrainerManager, decltype(reset_completion)> completion_guard(manager, reset_completion);
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Running));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Paused));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        trainer->is_paused_.store(true);
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+        trainer->is_paused_.store(false);
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Running));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Stopping));
+        ASSERT_TRUE(machine.transitionToFinished(FinishReason::Error));
+        EXPECT_FALSE(manager->isWaitingForFirstTrainingProgress());
+
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        trainer->resetFirstTrainingStep();
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+        EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
+    }
+
     TEST_F(VisualizerImplResetTest, DirectSplatLoadRejectsActiveTrainingWithoutConsent) {
         for (const auto state : {TrainingState::Starting, TrainingState::Running, TrainingState::Paused}) {
             SCOPED_TRACE(static_cast<int>(state));
@@ -9234,6 +9284,88 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }));
         EXPECT_FALSE(tasks.hasPendingMainThreadCompletions());
         EXPECT_TRUE(viewer.getScene().getNodes().empty());
+    }
+
+    TEST_F(VisualizerImplResetTest, StartupCheckpointCanRestartAfterCancellationAndFailure) {
+        VisualizerImpl viewer(projectOptions());
+        auto& loader = *viewer.getDataLoader();
+        const auto missing = temporary_.path / "missing.ckpt";
+
+        loader.startStartupCheckpoint(missing);
+        loader.discardStartupCheckpoint();
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+
+        loader.startStartupCheckpoint(missing);
+        std::optional<lfs::Status> result;
+        ASSERT_TRUE(waitUntil([&] {
+            if (!result)
+                result = loader.pollStartupCheckpoint(true);
+            return result.has_value();
+        }));
+        EXPECT_FALSE(result->has_value());
+        EXPECT_TRUE(viewer.getScene().getNodes().empty());
+        EXPECT_FALSE(loader.pollStartupCheckpoint(true));
+    }
+
+    TEST_F(VisualizerImplResetTest, StartupCheckpointPublishesOnlyIntoTheOriginalEmptySession) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        const auto dataset = temporary_.path / "dataset";
+        write_minimal_transforms_dataset(dataset);
+        const auto checkpoint = temporary_.path / "startup.resume";
+        const auto payload = make_training_autosave_checkpoint_payload(core::generate_uuid_v4(), dataset);
+        std::vector<std::byte> bytes(payload.size());
+        ASSERT_TRUE(payload.read_at(0, bytes));
+        lfs::test::licht::write_file_bytes(checkpoint, bytes);
+
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.no_download = true;
+        params.dataset.output_path = temporary_.path / "output";
+        viewer.setParameters(params);
+        auto& loader = *viewer.getDataLoader();
+        auto& scene = viewer.getScene();
+        const auto poll = [&](const bool session_empty) {
+            std::optional<lfs::Status> result;
+            EXPECT_TRUE(waitUntil([&] {
+                if (!result)
+                    result = loader.pollStartupCheckpoint(session_empty);
+                return result.has_value();
+            },
+                                  std::chrono::seconds(90)));
+            return result;
+        };
+
+        loader.startStartupCheckpoint(checkpoint);
+        const auto existing = scene.addGroup("Project opened during restore");
+        ASSERT_NE(existing, core::NULL_NODE);
+        const auto previous_headroom = core::measured_frame_headroom_bytes();
+        constexpr size_t reserved_headroom = 64 * 1024 * 1024;
+        core::set_measured_frame_headroom_bytes(reserved_headroom);
+        const auto rejected = poll(false);
+        const auto retained_headroom = core::measured_frame_headroom_bytes();
+        core::set_measured_frame_headroom_bytes(previous_headroom);
+        EXPECT_EQ(retained_headroom, reserved_headroom);
+        ASSERT_TRUE(rejected.has_value());
+        ASSERT_FALSE(*rejected);
+        EXPECT_EQ(rejected->error().code(), lfs::ErrorCode::FailedPrecondition);
+        EXPECT_NE(scene.getNodeById(existing), nullptr);
+        EXPECT_EQ(viewer.getTrainer(), nullptr);
+
+        ASSERT_TRUE(viewer.getSceneManager()->clear());
+        const auto render_before = scene.renderGeneration();
+        const auto cameras_before = scene.cameraTrainingGeneration();
+        loader.startStartupCheckpoint(checkpoint);
+        const auto committed = poll(true);
+        ASSERT_TRUE(committed.has_value());
+        ASSERT_TRUE(*committed) << lfs::format_for_developer(committed->error());
+        ASSERT_NE(viewer.getTrainer(), nullptr);
+        EXPECT_EQ(viewer.getTrainer()->get_current_iteration(), 11);
+        EXPECT_NE(scene.getTrainingModel(), nullptr);
+        EXPECT_GT(scene.renderGeneration(), render_before);
+        EXPECT_GT(scene.cameraTrainingGeneration(), cameras_before);
     }
 
     TEST_F(VisualizerImplResetTest, FailedProjectOpenPreservesQueuedDrop) {
@@ -17580,6 +17712,93 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }
     }
 
+    TEST_F(VisualizerImplResetTest, StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure) {
+        if (!cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        const auto destination = temporary_.path / "standalone-first-bind.licht";
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        viewer.input_controller_ = std::make_unique<InputController>(nullptr, viewer.getViewport());
+        auto* const lifecycle = viewer.project_lifecycle_.get();
+        ASSERT_FALSE(lifecycle->hasSourcePath());
+
+        auto& scene = viewer.getScene();
+        const auto cameras = scene.addGroup("Train cameras");
+        scene.addCamera("camera.png", cameras, make_project_request_test_camera());
+        const auto model = scene.addSplat("Train model", lfs::test::licht::make_splat(2));
+        ASSERT_NE(model, lfs::core::NULL_NODE);
+        scene.setTrainingModelNode(model);
+        const auto model_uuid = scene.getTrainingModelNodeUuid();
+        auto* const splat = scene.getTrainingModel();
+        ASSERT_NE(splat, nullptr);
+
+        auto restored = std::make_unique<lfs::training::Trainer>(scene);
+        auto params = restored->getParams();
+        params.resume_checkpoint = temporary_.path / "standalone.resume";
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.max_cap = 2;
+        params.optimization.sh_degree = 0;
+        restored->setParams(params);
+        restored->strategy_ = std::make_unique<lfs::training::MCMC>(*splat);
+        restored->strategy_->initialize(params.optimization);
+        const auto snapshot_ready = restored->initialize_project_snapshot_service();
+        ASSERT_TRUE(snapshot_ready) << lfs::format_for_developer(snapshot_ready.error());
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainerFromCheckpoint(std::move(restored), 0);
+        ASSERT_TRUE(manager->isPausedAtCheckpointBaseline());
+        auto* const trainer = viewer.getTrainer();
+
+        {
+            auto lease = lfs::io::project::WriterLockLease::acquire(destination);
+            ASSERT_TRUE(lease) << lfs::format_for_developer(lease.error());
+            const auto failed = lifecycle->bindUntitledSessionToMaster(destination, false);
+            ASSERT_FALSE(failed);
+            const auto metrics = trainer->get_project_snapshot_metrics();
+            EXPECT_GT(metrics.last_failed_request_id, 0u);
+            EXPECT_NE(metrics.last_writer_error.find("writer_lock"), std::string::npos)
+                << metrics.last_writer_error;
+            EXPECT_FALSE(lifecycle->hasSourcePath());
+            EXPECT_FALSE(lfs::core::native_fs::exists(destination));
+            EXPECT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
+            EXPECT_EQ(viewer.getTrainer(), trainer);
+            EXPECT_EQ(scene.getTrainingModelNodeUuid(), model_uuid);
+            const auto edit = lifecycle->prepareForEditModeTransition();
+            ASSERT_FALSE(edit);
+            EXPECT_NE(lfs::format_for_developer(edit.error()).find("writer_lock"), std::string::npos);
+            EXPECT_TRUE(manager->isPausedAtCheckpointBaseline());
+        }
+
+        // Verify AlreadyExists propagates through startTrainingWrite for
+        // filename-collision retries when replacement is disallowed.
+        {
+            const auto occupied = temporary_.path / "occupied_standalone.licht";
+            {
+                std::ofstream out(lfs::core::native_fs::native_path(occupied), std::ios::binary);
+                out << "occupied";
+            }
+            const auto collision = lifecycle->bindUntitledSessionToMaster(occupied, false);
+            ASSERT_FALSE(collision);
+            EXPECT_EQ(collision.error().code(), lfs::ErrorCode::AlreadyExists);
+            EXPECT_FALSE(lifecycle->hasSourcePath());
+        }
+
+        const auto saved = lifecycle->bindUntitledSessionToMaster(destination, false);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        ASSERT_TRUE(lifecycle->hasSourcePath());
+        auto document = lfs::io::project::ProjectDocument::open(destination);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        const auto checkpoint = document->bound_checkpoint_uuid();
+        ASSERT_TRUE(checkpoint && *checkpoint);
+        const auto training_model = document->scene_graph().training_model_uuid();
+        ASSERT_TRUE(training_model && *training_model);
+        EXPECT_EQ(**training_model, scene.getTrainingModelNodeUuid());
+        EXPECT_EQ(viewer.getTrainer(), trainer);
+        EXPECT_TRUE(manager->isPausedAtCheckpointBaseline());
+        const auto edit_ready = lifecycle->prepareForEditModeTransition();
+        ASSERT_TRUE(edit_ready) << lfs::format_for_developer(edit_ready.error());
+    }
+
     TEST_F(VisualizerImplResetTest,
            SaveWhilePausedTrainingRoutesThroughLiveTrainer) {
         // Treating completion_pending_ as "publishing the final
@@ -24468,7 +24687,7 @@ namespace lfs::vis {
                     const auto stride = static_cast<size_t>(3 * ((degree + 1) * (degree + 1) - 1));
                     ASSERT_EQ(decoded.numel(), static_cast<size_t>(test.rows) * stride);
                     for (size_t i = 0; i < decoded.numel(); ++i)
-                        EXPECT_NEAR(decoded.ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
+                        EXPECT_NEAR(decoded.template ptr<float>()[i], coefficient(i % stride), 0.007f) << "Coefficient " << i;
                 } else if (!test.rotated) {
                     expectPackedCoefficient(*exported);
                 }
@@ -24531,7 +24750,7 @@ namespace lfs::vis {
             }
             ASSERT_EQ(actual.numel(), expected.numel());
             for (size_t i = 0; i < actual.numel(); ++i)
-                EXPECT_NEAR(actual.ptr<float>()[i], expected.ptr<float>()[i], 0.007f) << "Coefficient " << i;
+                EXPECT_NEAR(actual.template ptr<float>()[i], expected.template ptr<float>()[i], 0.007f) << "Coefficient " << i;
         };
         ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SOG, ".sog", [](const auto& data, const auto& path) { return io::save_sog(data, {.output_path = path, .kmeans_iterations = 10}); }, [](const auto& path) { return io::load_sog(path); }));
         ASSERT_NO_FATAL_FAILURE(verify(ExportFormat::SPZ, ".spz", [](const auto& data, const auto& path) { return io::save_spz(data, {.output_path = path}); }, [](const auto& path) { return io::load_spz(path); }));
@@ -24664,6 +24883,122 @@ namespace lfs::vis {
         ASSERT_EQ(completion.wait_for(std::chrono::seconds(0)), std::future_status::ready);
         EXPECT_EQ(completion.get(), "Export cancelled by user");
         EXPECT_TRUE(std::filesystem::is_empty(output));
+    }
+
+    TEST_F(VisualizerImplResetTest, StartupReadinessDefersSceneAndServices) {
+        using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
+        for (const auto outcome : {GpuStatus::Ready, GpuStatus::Failed}) {
+            SCOPED_TRACE(static_cast<int>(outcome));
+            int started = 0;
+            auto gpu_status = GpuStatus::Pending;
+            std::vector<bool> completions;
+            auto options = projectOptions();
+            options.deferred_startup = ViewerOptions::DeferredStartup{
+                .prepare_gpu = [&] { ++started; },
+                .gpu_status = [&] { return gpu_status; },
+                .on_finished = [&](bool success) { completions.push_back(success); },
+            };
+            VisualizerImpl viewer(options);
+
+            viewer.advanceStartupLoad();
+            EXPECT_EQ(started, 0);
+            EXPECT_TRUE(viewer.startupLoadPending());
+            viewer.startStartupGpuPreparation();
+            viewer.startStartupGpuPreparation();
+            EXPECT_EQ(started, 1);
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+            EXPECT_TRUE(viewer.isPreparingStartupGpu());
+            EXPECT_TRUE(completions.empty());
+
+            gpu_status = outcome;
+            viewer.advanceStartupLoad();
+            EXPECT_FALSE(viewer.isPreparingStartupGpu());
+            viewer.finishStartupLoad();
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+            EXPECT_EQ(completions, std::vector<bool>{outcome == GpuStatus::Ready});
+            EXPECT_EQ(viewer.startupLoadPending(), outcome == GpuStatus::Failed);
+            EXPECT_EQ(viewer.getWindowManager()->shouldClose(), outcome == GpuStatus::Failed);
+        }
+
+        // Default-constructed DeferredStartup callbacks must not throw, and input dispatch must block
+        // pointer/keyboard events while startup input blocking is active.
+        auto default_options = projectOptions();
+        default_options.deferred_startup = ViewerOptions::DeferredStartup{
+            .block_input_during_gpu_preparation = true,
+        };
+        VisualizerImpl default_viewer(default_options);
+        auto* const gui = default_viewer.getGuiManager();
+        ASSERT_NE(gui, nullptr);
+        ASSERT_TRUE(gui->isStartupLoadPending());
+        for (const SDL_EventType type : {SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP,
+                                         SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL,
+                                         SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                                         SDL_EVENT_TEXT_INPUT, SDL_EVENT_TEXT_EDITING}) {
+            SDL_Event event{};
+            event.type = type;
+            EXPECT_TRUE(gui->dispatchInputEvent(event).consumed) << "event type " << static_cast<int>(type);
+        }
+        default_viewer.startStartupGpuPreparation();
+        default_viewer.advanceStartupLoad();
+        default_viewer.finishStartupLoad();
+        EXPECT_FALSE(gui->isStartupLoadPending());
+
+        SDL_Event key_event{};
+        key_event.type = SDL_EVENT_KEY_DOWN;
+        EXPECT_FALSE(gui->dispatchInputEvent(key_event).consumed);
+    }
+
+    TEST_F(VisualizerImplResetTest, BackgroundWarmupKeepsOrdinaryStartupInputAvailable) {
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .prepare_gpu = [] {},
+            .gpu_status = [] { return ViewerOptions::DeferredStartup::GpuStatus::Pending; },
+            .block_input_during_gpu_preparation = false,
+        };
+        VisualizerImpl viewer(options);
+        ASSERT_TRUE(viewer.isPreparingStartupGpu());
+        EXPECT_FALSE(viewer.getGuiManager()->isStartupLoadPending());
+
+        core::param::TrainingParameters params;
+        params.dataset.data_path = temporary_.path / "dataset";
+        viewer.setParameters(params);
+        EXPECT_TRUE(viewer.getGuiManager()->isStartupLoadPending());
+    }
+
+    TEST_F(VisualizerImplResetTest, ClosingStartupCancelsPreparationBeforeServices) {
+        for (const bool preparation_started : {false, true}) {
+            SCOPED_TRACE(preparation_started);
+            bool started = false;
+            bool cancelled = false;
+            bool shutdown_called = false;
+            auto options = projectOptions();
+            options.deferred_startup = ViewerOptions::DeferredStartup{
+                .prepare_gpu = [&] { started = true; },
+                .gpu_status = [] { return ViewerOptions::DeferredStartup::GpuStatus::Pending; },
+                .cancel_gpu = [&] { cancelled = true; },
+                .on_finished = [](bool) { ADD_FAILURE() << "Startup completed after shutdown"; },
+            };
+            VisualizerImpl viewer(options);
+            if (preparation_started)
+                viewer.startStartupGpuPreparation();
+            viewer.setShutdownRequestedCallback([&] {
+                shutdown_called = true;
+                EXPECT_EQ(cancelled, preparation_started);
+            });
+
+            viewer.beginShutdown();
+            viewer.startStartupGpuPreparation();
+            viewer.advanceStartupLoad();
+            viewer.finishStartupLoad();
+
+            EXPECT_TRUE(shutdown_called);
+            EXPECT_EQ(started, preparation_started);
+            EXPECT_EQ(cancelled, preparation_started);
+            EXPECT_FALSE(viewer.isPreparingStartupGpu());
+            viewer.setShutdownRequestedCallback({});
+        }
     }
 
     TEST_F(VisualizerImplResetTest, AprilTagJobRequestOwnsCompletionAcrossRestart) {

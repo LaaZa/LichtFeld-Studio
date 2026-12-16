@@ -121,6 +121,7 @@
 #include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -147,8 +148,40 @@ namespace lfs::vis::gui {
         return renderer ? renderer->previewTextureStatus(source) : PreviewTextureStatus::Unknown;
     }
     RmlUIManager::InputDispatchResult GuiManager::dispatchInputEvent(const SDL_Event& event) {
-        if (auto* window = rmlui_manager_.mainWindow())
-            rml_menu_bar_.onWindowPointerEvent(event, SDL_GetWindowID(window));
+        const bool startup_blocks_input =
+            isStartupLoadPending() && !isModalWindowOpen() &&
+            (!rml_modal_overlay_ || !rml_modal_overlay_->hasPendingRequest());
+        if (auto* window = rmlui_manager_.mainWindow()) {
+            const auto window_id = SDL_GetWindowID(window);
+            rml_menu_bar_.onWindowPointerEvent(event, window_id);
+            if (!startup_blocks_input || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                rml_menu_bar_.cancelStartupWindowControlPress();
+            } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                       event.button.windowID == window_id && event.button.button == SDL_BUTTON_LEFT) {
+                const auto scale = input::windowPixelScale(window);
+                if (rml_menu_bar_.handleStartupWindowControlPointer(
+                        event.button.x * scale.x, event.button.y * scale.y,
+                        event.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
+                    return {.consumed = true};
+            }
+        } else if (!startup_blocks_input) {
+            rml_menu_bar_.cancelStartupWindowControlPress();
+        }
+        if (startup_blocks_input) {
+            switch (event.type) {
+            case SDL_EVENT_MOUSE_MOTION:
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+            case SDL_EVENT_MOUSE_WHEEL:
+            case SDL_EVENT_KEY_DOWN:
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_TEXT_EDITING:
+                return {.consumed = true};
+            default:
+                break;
+            }
+        }
         return rmlui_manager_.dispatchInputEvent(event);
     }
 
@@ -4765,6 +4798,11 @@ namespace lfs::vis::gui {
                     rendering_manager.setPivotAnimationEndTime(
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(remaining_ms));
                 }
+                if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
+                    RenderingManager::viewportDepthOfFieldActive(settings, scene_manager) &&
+                    (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
+                    appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
+                }
                 if (settings.show_pivot || pivot_animation_active) {
                     const float opacity = settings.show_pivot
                                               ? 1.0f
@@ -6644,6 +6682,80 @@ namespace lfs::vis::gui {
                   PanelSpace::ViewportOverlay, 950);
     }
 
+    static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
+        CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
+                                   .pupil_radius = settings.depth_of_field
+                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
+                                                             (2000.f * settings.aperture_fstop)
+                                                       : 0.0f,
+                                   .focal_length_mm = settings.focal_length_mm,
+                                   .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                                   .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
+                                                                            : lfs::rendering::DEFAULT_FAR_PLANE,
+                                   .chromatic = hasChromaticAberration(settings)
+                                                    ? glm::vec2(settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f),
+                                                                settings.chromatic_edge_bias * 0.01f)
+                                                    : glm::vec2(0.0f)};
+        if (hasCameraAtmosphere(settings)) {
+            const bool fog = settings.haze_mode == 1;
+            const auto pose = glm::inverse(view);
+            const auto rotation = glm::quat_cast(glm::mat3(pose));
+            const glm::vec3 wind{settings.haze_offset_x, 0.0, settings.haze_offset_z};
+            effects.air = {settings.haze_color, settings.haze_strength * (fog ? 0.01f : 0.0035f)};
+            effects.atmosphere = {settings.haze_start, (fog ? -1.0f : 1.0f) / settings.haze_visibility,
+                                  settings.haze_scale * 0.01f, settings.haze_turbulence * 0.01f};
+            effects.camera_rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
+            effects.atmosphere_origin = {glm::vec3(pose[3]) / settings.haze_visibility - wind,
+                                         settings.haze_variation * 0.01f};
+        }
+        return effects;
+    }
+
+    static void bindViewportSceneLayers(VulkanViewportPassParams& params,
+                                        RenderingManager::VulkanMeshFrame& mesh_frame) {
+        params.mesh_view_projection = mesh_frame.view_projection;
+        params.mesh_camera_position = mesh_frame.camera_position;
+        params.mesh_camera_backward = mesh_frame.camera_backward;
+        params.mesh_depth_view = mesh_frame.depth_view;
+        params.mesh_depth_view_min = mesh_frame.depth_view_min;
+        params.mesh_depth_view_max = mesh_frame.depth_view_max;
+        params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
+        params.mesh_items = std::move(mesh_frame.items);
+        params.mesh_panels = std::move(mesh_frame.panels);
+        params.environment = std::move(mesh_frame.environment);
+        params.depth_blit = mesh_frame.depth_blit;
+        params.split_view = std::move(mesh_frame.split_view);
+    }
+
+    static void matchViewportOpticsDepth(VulkanViewportPassParams& params,
+                                         const RenderingManager::VulkanMeshFrame& mesh_frame) {
+        const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
+                                     params.scene_image;
+        const bool matched_color = mesh_frame.dof_color_generation != 0 &&
+                                   (mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                        ? params.external_scene_image_view == mesh_frame.dof_color_view &&
+                                              params.external_scene_image_generation == mesh_frame.dof_color_generation
+                                        : params.scene_image &&
+                                              params.scene_source_generation == mesh_frame.dof_color_generation);
+        const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+                                   !params.depth_blit.depth_is_ndc &&
+                                   params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
+                                   params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
+        // The scene capture still reads the composed frame if depth is missing.
+        params.camera_dof_depth_ready = has_scene_image
+                                            ? matched_color && matched_depth
+                                            : params.depth_blit.external_image_view == VK_NULL_HANDLE;
+    }
+
+    void GuiManager::bindViewportScene(VulkanViewportPassParams& params, RenderingManager& rendering,
+                                       std::size_t frame_slot, bool export_locked) const {
+        auto mesh_frame = rendering.getVulkanMeshFrame();
+        bindViewportSceneLayers(params, mesh_frame);
+        // Bind interop after scene layers because split stitching reads split_view.
+        rendering.bindViewportInteropParams(params, frame_slot, export_locked);
+        matchViewportOpticsDepth(params, mesh_frame);
+    }
+
     VulkanViewportPassParams GuiManager::buildVulkanViewportParams(const VkExtent2D extent,
                                                                    const std::size_t frame_slot) const {
         const bool has_viewport_layout =
@@ -6662,6 +6774,11 @@ namespace lfs::vis::gui {
             const auto settings = rendering_manager->getSettings();
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
+            const auto* const scene = viewer_->getSceneManager();
+            params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
+            if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
+                params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
+            }
             params.background_color = settings.background_color;
             params.grid_enabled =
                 settings.show_grid &&
@@ -6759,25 +6876,7 @@ namespace lfs::vis::gui {
             if (export_locked)
                 params.surface_hover.reset();
 
-            // Pull GPU mesh / environment frame populated by renderVulkanFrame.
-            // vulkan_viewport_pass rasterizes these on the GPU.
-            auto mesh_frame = rendering_manager->getVulkanMeshFrame();
-            params.mesh_view_projection = mesh_frame.view_projection;
-            params.mesh_camera_position = mesh_frame.camera_position;
-            params.mesh_camera_backward = mesh_frame.camera_backward;
-            params.mesh_depth_view = mesh_frame.depth_view;
-            params.mesh_depth_view_min = mesh_frame.depth_view_min;
-            params.mesh_depth_view_max = mesh_frame.depth_view_max;
-            params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
-            params.mesh_items = std::move(mesh_frame.items);
-            params.mesh_panels = std::move(mesh_frame.panels);
-            params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = std::move(mesh_frame.depth_blit);
-            params.split_view = std::move(mesh_frame.split_view);
-            // Late bind: interop-owned scene / depth-blit / split-view fields. Must
-            // run after params.split_view is populated (split stitching is gated on
-            // params.split_view.enabled).
-            rendering_manager->bindViewportInteropParams(params, frame_slot, export_locked);
+            bindViewportScene(params, *rendering_manager, frame_slot, export_locked);
         }
 
         // Use the same window-relative snapshot as cursor selection and hit tests.
@@ -6890,6 +6989,59 @@ namespace lfs::vis::gui {
         }
 
         return params;
+    }
+
+    namespace {
+        bool bindViewportFrameInterop(VulkanContext& context, const VulkanContext::Frame& frame,
+                                      ViewportInteropService& interop) {
+            // Interop image barriers must be recorded outside dynamic rendering (#1575).
+            const bool finished = context.finishActiveRendering(frame.command_buffer);
+            if (finished)
+                interop.recordFrameBarriers(frame.command_buffer, context);
+            const bool restarted = finished && context.restartActiveRendering(frame.command_buffer, frame);
+            const auto completion = interop.frameCompletion();
+            LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
+            const bool synchronized = completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
+                                      context.addFrameTimelineWait(completion.semaphore, completion.value,
+                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            return restarted && synchronized;
+        }
+    } // namespace
+
+    bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
+                                             ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
+                                             const RenderSettings& settings, const glm::mat4& view,
+                                             std::uint32_t render_scale) {
+        if (!bindViewportFrameInterop(context, frame, interop))
+            return false;
+        VulkanViewportPassParams params{};
+        params.frame_slot = frame.frame_slot;
+        params.viewport_size = {frame.extent.width, frame.extent.height};
+        params.framebuffer_scale = {1.f, 1.f};
+        params.background_color = settings.background_color;
+        params.camera_effects_frame = &frame;
+        params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
+        params.camera_dof = viewportOptics(settings, view);
+        params.camera_dof.render_scale = static_cast<float>(render_scale);
+        bindViewportSceneLayers(params, mesh);
+        interop.bindViewportParams(params, frame.frame_slot, false, false);
+        matchViewportOpticsDepth(params, mesh);
+        if (params.camera_dof.needsDepth() && (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame)))
+            return false;
+        if (!vulkan_viewport_pass_)
+            vulkan_viewport_pass_ = std::make_unique<VulkanViewportPass>();
+        if (!vulkan_viewport_pass_->init(context))
+            return false;
+        bool recorded = false;
+        params.camera_effects_recorded = &recorded;
+        vulkan_viewport_pass_->prepare(context, params);
+        vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params);
+        return recorded;
+    }
+
+    void GuiManager::releaseOffscreenViewportScratch(const std::size_t frame_slot) {
+        if (vulkan_viewport_pass_)
+            vulkan_viewport_pass_->releaseOffscreenResources(frame_slot);
     }
 
     void GuiManager::recordVulkanViewport(VkCommandBuffer command_buffer,
@@ -7437,7 +7589,7 @@ namespace lfs::vis::gui {
         bool context_menu_open = false;
         bool startup_overlay_blocking = startup_overlay_.blocksUnderlayInput();
         bool startup_overlay_blocks_pointer = false;
-        bool block_underlay_input = startup_overlay_blocking;
+        bool block_underlay_input = isStartupBlockingInput();
         {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_state", 0.25);
             rmlui_manager_.serviceEmojiFont();
@@ -7627,9 +7779,10 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.frame_input", 0.25);
             frame_input = buildPanelInputFromSDL(sdl_input);
             startup_overlay_input = frame_input;
-            if (modal_overlay_open || modal_overlay_pending || context_menu_open)
+            const bool startup_import_pending = isStartupLoadPending();
+            if (modal_overlay_open || modal_overlay_pending || context_menu_open || startup_import_pending)
                 startup_overlay_input = maskInputForBlockedUi(std::move(startup_overlay_input));
-            if (startup_overlay_blocking)
+            if (startup_overlay_blocking || startup_import_pending)
                 frame_input = maskInputForBlockedUi(std::move(frame_input));
             else if (startup_overlay_blocks_pointer || menu_blocks_underlay_pointer)
                 frame_input = maskPointerInputForUnderlay(std::move(frame_input));
@@ -8462,7 +8615,7 @@ namespace lfs::vis::gui {
             published_gt_metrics_overlay_config_ = gt_metrics_config;
         }
         const auto update_vram_hud_overlay = [&]() {
-            if (!isVramHudOverlayVisible()) {
+            if (!isVramHudOverlayVisible() || viewer_->isPreparingStartupGpu()) {
                 perf_sampler_.stop();
                 if (perf_hud_visible_published_) {
                     app_store().perf_hud.set(AppStore::PerfHud{});
@@ -8474,11 +8627,12 @@ namespace lfs::vis::gui {
 
             const auto* rendering = viewer_->getRenderingManager();
             const bool idle = rendering && rendering->isFpsIdleFrame();
-            if (idle)
+            if (idle || viewer_->isPreparingTrainingPreview())
                 perf_sampler_.stop();
             else
                 perf_sampler_.start();
             const auto now = std::chrono::steady_clock::now();
+            rml_status_bar_.pollGpuMemoryQuery(now, viewer_);
             if (!vram_hud_sample_policy::shouldPublish(perf_hud_visible_published_,
                                                        last_hud_expanded_ != perf_hud_expanded_,
                                                        now,
@@ -8489,7 +8643,7 @@ namespace lfs::vis::gui {
 
             {
                 RmlViewportOverlay::VramHudOverlayState overlay;
-                const auto memory = queryGpuMemory();
+                const auto memory = cachedGpuMemory();
                 auto perf_snapshot = std::make_shared<AppStore::PerfHudSnapshot>();
                 perf_snapshot->vram_process_bytes = memory.process_used;
                 perf_snapshot->vram_used_bytes = memory.total_used;
@@ -8514,13 +8668,14 @@ namespace lfs::vis::gui {
                 auto& profiler = lfs::diagnostics::VramProfiler::instance();
                 if (profiler.enabled()) {
                     LOG_TIMER("gui_render.vram_hud_sample");
-                    profiler.sampleCudaMemory();
                     // Design trap 4: process memory + VMA must land BEFORE the
                     // single snapshot used for both the strip badge and Ledger tab.
-                    profiler.updateProcessMemory(memory.process_used,
-                                                 memory.total_used,
-                                                 memory.total,
-                                                 memory.device_name);
+                    if (memory.total != 0) {
+                        profiler.updateProcessMemory(memory.process_used,
+                                                     memory.total_used,
+                                                     memory.total,
+                                                     memory.device_name);
+                    }
                     if (auto* const wm = viewer_ ? viewer_->getWindowManager() : nullptr) {
                         if (auto* const vk = wm->getVulkanContext()) {
                             const auto rmlui_vma = rmlui_manager_.getVulkanRenderInterface()
@@ -8986,35 +9141,8 @@ namespace lfs::vis::gui {
                            vulkan_context->beginFrame(clear_value, frame);
             }
             if (begin_ok) {
-                if (rendering) {
-                    // #1575: GENERAL→READ_ONLY barriers + CUDA S2 waits on the frame
-                    // submit, before any sampling of interop images (slot B).
-                    // beginFrame opens dynamic rendering, while image layout
-                    // transitions are forbidden inside that scope. Bracket
-                    // the interop barrier recording with an explicit end/restart.
-                    if (!vulkan_context->finishActiveRendering(frame.command_buffer)) {
-                        LOG_ERROR("Unable to close dynamic rendering before viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    rendering->viewportInterop().recordFrameBarriers(frame.command_buffer,
-                                                                     *vulkan_context);
-                    if (!vulkan_context->restartActiveRendering(frame.command_buffer, frame)) {
-                        LOG_ERROR("Unable to restart dynamic rendering after viewport interop barriers: {}",
-                                  vulkan_context->lastError());
-                    }
-                    const auto completion = rendering->viewportInterop().frameCompletion();
-                    if (completion.semaphore != VK_NULL_HANDLE && completion.value != 0) {
-                        LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
-                        // VkSplat color/split/depth outputs are first consumed only by
-                        // fragment sampling in the viewport pass graph. Earlier graphics
-                        // work can proceed while the async compute submission finishes.
-                        if (!vulkan_context->addFrameTimelineWait(completion.semaphore,
-                                                                  completion.value,
-                                                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)) {
-                            LOG_ERROR("Unable to wait on VkSplat frame completion timeline: {}",
-                                      vulkan_context->lastError());
-                        }
-                    }
+                if (rendering && !bindViewportFrameInterop(*vulkan_context, frame, rendering->viewportInterop())) {
+                    LOG_ERROR("Unable to bind viewport interop to the frame: {}", vulkan_context->lastError());
                 }
                 // Mark the due refresh consumed before buildVulkanViewportParams
                 // can re-arm the timer for a partial upload batch.
@@ -9023,6 +9151,7 @@ namespace lfs::vis::gui {
                 {
                     LOG_TIMER_THRESHOLD("gui_render.buildVulkanViewportParams", 0.25);
                     viewport_params = buildVulkanViewportParams(frame.extent, frame.frame_slot);
+                    viewport_params.camera_effects_frame = &frame;
                 }
                 if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr) {
                     const auto& input = window_manager->frameInput();
@@ -9048,7 +9177,7 @@ namespace lfs::vis::gui {
                         VulkanContext* context;
                         const VulkanContext::Frame* frame;
                     } scene_capture_context{vulkan_context, &frame};
-                    const bool capture_armed = !viewport_params.mesh_items.empty() && viewer_ &&
+                    const bool capture_armed = viewport_params.needsComposedSceneCapture() && viewer_ &&
                                                viewer_->hasActiveSceneCaptureJob();
                     if (capture_armed) {
                         vulkan_context->requestSceneCapture();
@@ -9651,7 +9780,7 @@ namespace lfs::vis::gui {
     }
 
     GuiHitTestResult GuiManager::hitTestPointer(const double x, const double y) const {
-        if (isCapturingInput() || isModalWindowOpen() || startup_overlay_.blocksUnderlayInput() ||
+        if (isCapturingInput() || isModalWindowOpen() || isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen())) {
             return {.blocks_pointer = true, .takes_keyboard_focus = true};
         }
@@ -9693,7 +9822,7 @@ namespace lfs::vis::gui {
         const bool modal_open =
             isCapturingInput() ||
             isModalWindowOpen() ||
-            startup_overlay_.blocksUnderlayInput() ||
+            isStartupBlockingInput() ||
             (global_context_menu_ && global_context_menu_->isOpen()) ||
             rmlui_manager_.wantsModalKeyboardCapture() ||
             isViewportExportLocked() ||
@@ -10234,7 +10363,7 @@ namespace lfs::vis::gui {
             return false;
 
         const bool ui_popup_open = global_context_menu_ && global_context_menu_->isOpen();
-        if (isCapturingInput() || ui_popup_open || startup_overlay_.blocksUnderlayInput() || drag_drop_hovering_) {
+        if (isCapturingInput() || ui_popup_open || isStartupBlockingInput() || drag_drop_hovering_) {
             return true;
         }
 
@@ -10538,7 +10667,7 @@ namespace lfs::vis::gui {
             return true;
         if (rml_bottom_dock_.needsAnimationFrame())
             return true;
-        if (rml_status_bar_.animationFrameDue(now))
+        if (!ui_hidden_ && rml_status_bar_.animationFrameDue(now))
             return true;
         if (!python::is_plugin_preload_running() &&
             PanelRegistry::instance().needsAnimationFrameForVisiblePanels(
@@ -10601,7 +10730,7 @@ namespace lfs::vis::gui {
                 result += ',';
             result += bottom_dock_demand;
         }
-        add(rml_status_bar_.animationFrameDue(now), "status_bar");
+        add(!ui_hidden_ && rml_status_bar_.animationFrameDue(now), "status_bar");
 
         if (!python::is_plugin_preload_running()) {
             const auto panel_sources = PanelRegistry::instance().describeAnimationDemand(
@@ -10673,8 +10802,8 @@ namespace lfs::vis::gui {
 
         result = min_delay(result, rml_viewport_overlay_.nextScheduledUpdateDelay(),
                            "viewport_overlay");
-        result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now),
-                           "status_bar");
+        if (!ui_hidden_)
+            result = min_delay(result, rml_status_bar_.secondsUntilAnimationFrame(now), "status_bar");
 
         if (camera_thumbnail_refresh_pending_.load(std::memory_order_acquire)) {
             const auto due_ns = camera_thumbnail_refresh_due_ns_.load(std::memory_order_acquire);
@@ -10693,6 +10822,14 @@ namespace lfs::vis::gui {
 
     bool GuiManager::isViewportExportLocked() const {
         return (async_tasks_.isExporting() && !async_tasks_.isDragExport()) || async_tasks_.isExportingVideo();
+    }
+
+    bool GuiManager::isStartupBlockingInput() const {
+        return startup_overlay_.blocksUnderlayInput() || isStartupLoadPending();
+    }
+
+    bool GuiManager::isStartupLoadPending() const {
+        return viewer_ && viewer_->startupBlocksInput();
     }
 
     void GuiManager::setStartupPluginLoadState(const bool started,

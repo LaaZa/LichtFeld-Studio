@@ -1580,7 +1580,7 @@ def capture_viewport() -> ViewportRender | None:
     Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)
     """
 
-def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True) -> dict:
+def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, dof_supersampling: int = 1) -> dict:
     """
     Export the active viewport image to PNG or JPEG.
 
@@ -1592,6 +1592,9 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+        dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+            requested output size and require an opaque export with active depth of field
+            in a single supported perspective viewport, with no training in progress or paused.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.
@@ -1766,6 +1769,20 @@ class RenderSettings:
     def __dir__(self) -> list: ...
 
 def get_render_settings() -> RenderSettings | None: ...
+
+def begin_viewport_focus_pick() -> bool:
+    """Arm the next viewport click to lock the camera focus point."""
+
+def viewport_depth_of_field_eligible() -> bool:
+    """Return whether the current viewport mode supports depth of field."""
+
+def viewport_focus_state() -> tuple[bool, bool, float]:
+    """
+    Return whether focus is locked, whether a pick is pending, and the axial distance.
+    """
+
+def release_viewport_focus_point() -> bool:
+    """Release the picked point and return to the manual focus distance."""
 
 def get_lod_stats() -> dict:
     """

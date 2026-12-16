@@ -81,6 +81,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
     class VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
     class VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -96,6 +97,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
     class VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
     class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+    class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
     class VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
 } // namespace lfs::vis
 
@@ -194,6 +196,7 @@ namespace lfs::training {
             TrainingSnapshotServiceMetrics capture;
             std::filesystem::path last_path;
             std::string last_writer_error;
+            std::optional<lfs::Error> last_writer_typed_error;
             double pre_snapshot_step_mean_ms = 0.0;
             double post_resume_step_mean_ms = 0.0;
             double post_resume_step_regression_percent = 0.0;
@@ -250,7 +253,13 @@ namespace lfs::training {
         std::expected<void, std::string> initialize(
             const lfs::core::param::TrainingParameters& params,
             std::vector<std::shared_ptr<core::Camera>> capture_cameras = {},
-            std::optional<TemporalInitialization> temporal = std::nullopt);
+            std::optional<TemporalInitialization> temporal = std::nullopt,
+            bool defer_initial_publication = false);
+
+        // A staged checkpoint keeps the model and camera objects when the
+        // graph is transferred to the live scene.
+        void adoptRestoredScene(lfs::core::Scene& scene);
+        void publishInitialTrainingState(bool reporting_best_effort = false);
 
         [[nodiscard]] std::optional<core::TemporalSplatTimeRange> temporal_observation_range() const { return temporal_range_; }
 
@@ -334,8 +343,11 @@ namespace lfs::training {
         double activeTemporalSeconds() const { return active_temporal_seconds_.load(std::memory_order_relaxed); }
         TemporalFrameProgress activeTemporalFrame() const { return active_temporal_frame_.load(std::memory_order_relaxed); }
         int get_current_iteration() const { return current_iteration_.load(); }
-        // A paused step has not run yet. Report the model's completed step,
-        // while retaining the executing iteration for hooks and schedules.
+        [[nodiscard]] bool hasCompletedFirstTrainingStep() const noexcept;
+        void resetFirstTrainingStep() noexcept {
+            first_training_step_.store(FirstTrainingStep::NotRecorded, std::memory_order_release);
+        }
+
         int get_progress_iteration() const {
             return is_running() ? project_snapshot_iteration() : get_current_iteration();
         }
@@ -570,6 +582,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_TemporaryPauseRequestIsObservedAtNextSafePoint_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class lfs::vis::VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsRoutesThroughFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_InfoSurvivesFailedTerminalSnapshotAftermath_Test;
         friend class lfs::vis::VisualizerImplResetTest_AdoptCompletedTrainingSnapshotSkipsOpenWhenCountersEqual_Test;
@@ -585,6 +598,7 @@ namespace lfs::training {
         friend class lfs::vis::VisualizerImplResetTest_FailedFreshTrainingStartSaveAsPreservesSourceHistory_Test;
         friend class lfs::vis::VisualizerImplResetTest_CompletedAutoCreatedTrainingSavesRealMasterOnClose_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class lfs::vis::VisualizerImplResetTest_FinishedTrainingStartReportsOverwriteConflict_Test;
         friend class lfs::vis::project::ProjectLifecycle;
         friend struct TrainerBilateralGridTestAccess;
@@ -1345,6 +1359,11 @@ namespace lfs::training {
         std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
+        void activateInitializationGlobals();
+        void configureTrainingImageCache();
+        void releaseInitializationGlobals();
+        bool owns_training_pool_budget_ = false;
+        bool staged_initialization_ = false;
         std::atomic<bool> initialized_{false};
         std::atomic<bool> shutdown_complete_{false};
 
@@ -1427,6 +1446,11 @@ namespace lfs::training {
         };
         std::array<LossReadbackSlot, LOSS_RING> loss_slots_{};
         size_t loss_slot_head_ = 0;
+        cudaEvent_t first_training_step_event_ = nullptr;
+        enum class FirstTrainingStep { NotRecorded,
+                                       Recorded,
+                                       Complete };
+        mutable std::atomic<FirstTrainingStep> first_training_step_{FirstTrainingStep::NotRecorded};
 
         // Always-compiled fault-injection seam used only by the OOM
         // recovery tests. Empty in production, where cudaDeviceSynchronize is
