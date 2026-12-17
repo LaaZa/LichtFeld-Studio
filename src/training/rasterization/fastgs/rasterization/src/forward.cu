@@ -4,6 +4,7 @@
 
 #include "buffer_utils.h"
 #include "core/crash_handler.hpp"
+#include "core/cuda/radix_sort.cuh"
 #include "forward.h"
 #include "helper_math.h"
 #include "kernels_forward.cuh"
@@ -144,6 +145,38 @@ std::uint64_t fast_lfs::rasterization::n_instances_fallback_sync_count() noexcep
 }
 
 void fast_lfs::rasterization::reset_n_instances_fallback_sync_count() noexcept {
+}
+
+size_t fast_lfs::rasterization::query_tile_lpt_sort_cub_bytes(const int n_tiles) {
+    size_t cub_bytes = 0;
+    LFS_CUDA_CHECK_MSG(
+        lfs::core::cuda::DeviceRadixSort::SortPairsDescending(
+            nullptr, cub_bytes,
+            static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+            static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+            n_tiles, 0, 32),
+        "FastGS tile LPT workspace query (n_tiles={})", n_tiles);
+    return cub_bytes;
+}
+
+void fast_lfs::rasterization::sort_tile_lpt_pairs_descending(
+    void* cub_workspace,
+    size_t cub_bytes,
+    const uint* tile_counts_in,
+    uint* tile_counts_out,
+    const uint* tile_ids_in,
+    uint* tile_order,
+    const int n_tiles,
+    const int count_bits,
+    cudaStream_t stream,
+    const char* context) {
+    LFS_CUDA_CHECK_MSG(
+        lfs::core::cuda::DeviceRadixSort::SortPairsDescending(
+            cub_workspace, cub_bytes,
+            tile_counts_in, tile_counts_out,
+            tile_ids_in, tile_order,
+            n_tiles, 0, count_bits, stream),
+        "{}", context);
 }
 
 void fast_lfs::rasterization::set_warp_cull_mode_for_testing(int mode) noexcept {
@@ -412,7 +445,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     static_cast<uint*>(nullptr));
                 size_t cub_bytes = 0;
                 check_cuda_with_fastgs_status(
-                    cub::DeviceRadixSort::SortPairs(
+                    lfs::core::cuda::DeviceRadixSort::SortPairs(
                         nullptr,
                         cub_bytes,
                         query_keys,
@@ -477,7 +510,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 sync_fastgs_phase_if_requested("create_instances", forward_status, "create_instances", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
                 check_cuda_with_fastgs_status(
-                    cub::DeviceRadixSort::SortPairs(
+                    lfs::core::cuda::DeviceRadixSort::SortPairs(
                         sort_workspace.cub_workspace(),
                         sort_workspace.cub_workspace_bytes,
                         keys,
@@ -532,7 +565,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                   static_cast<uint64_t>(n_instances) >= 2ull * static_cast<uint64_t>(n_visible)));
             if (depth_ordered) {
                 size_t depth_cub_bytes = 0;
-                LFS_CUDA_CHECK_MSG(cub::DeviceRadixSort::SortPairs(
+                LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
                                        nullptr, depth_cub_bytes,
                                        static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
                                        static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
@@ -565,7 +598,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 kernels::forward::iota_u32_cu<<<div_round_up(static_cast<uint>(n_visible), 256u), 256, 0, stream>>>(
                     work_in, static_cast<uint>(n_visible));
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.depth_work_iota");
-                LFS_CUDA_CHECK_MSG(cub::DeviceRadixSort::SortPairs(
+                LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
                                        depth_scratch, depth_cub_bytes, per_primitive_buffers.depth_keys, sorted_depth,
                                        work_in, depth_work_order, n_visible, 0, 32, stream),
                                    "FastGS stable visible-depth sort");
@@ -659,7 +692,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         const int count_bits = std::max(1, extract_end_bit(static_cast<uint>(n_instances)));
         size_t cub_bytes = per_tile_buffers.tile_sort_cub_bytes;
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortPairsDescending(
+            lfs::core::cuda::DeviceRadixSort::SortPairsDescending(
                 per_tile_buffers.tile_sort_cub, cub_bytes,
                 per_tile_buffers.tile_counts_in, per_tile_buffers.tile_counts_out,
                 per_tile_buffers.tile_ids_in, per_tile_buffers.tile_order,

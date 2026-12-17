@@ -260,6 +260,10 @@ namespace lfs::training::mrnf_strategy {
         size_t temp_bytes,
         void* stream = nullptr);
 
+    void launch_update_opportunities(float* error, float* mass, float* views,
+                                     float* window_error, const float* window_mass,
+                                     const float* window_views, float history, size_t n);
+
     // Need-guided growth: turns the refine window's error into NEED in place,
     //   need = min(error / error_scale, error_max)^power; non-positive and NaN errors give 0.
     void launch_fold_need(
@@ -267,6 +271,16 @@ namespace lfs::training::mrnf_strategy {
         float error_scale,
         float error_max,
         float power,
+        size_t N,
+        void* stream = nullptr);
+
+    // Peak-salience victim ranking: ranked[i] = cov[i]^cov_alpha * max(blend_peak[i], 1e-6)^peak_beta.
+    // Protects small high-opacity detail splats (wires, foliage, text) while recycling large faint blobs.
+    void launch_peak_salience_rank(
+        float* ranked_inout,
+        const float* blend_peak,
+        float cov_alpha,
+        float peak_beta,
         size_t N,
         void* stream = nullptr);
 

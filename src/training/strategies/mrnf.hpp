@@ -25,6 +25,8 @@ namespace lfs::training::sh_value {
 
 class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
 class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+class MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+class MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -35,6 +37,7 @@ class MRNFStrategyTest_GrowthExchangeMatchesDemandWithoutDeletingParents_Test;
 class MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
 class MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
 class MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
+class MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
 class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
@@ -204,6 +207,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
         friend class ::MRNFStrategyTest_NeedGuidedGrowthAtTheCap_Test;
         friend class ::MRNFStrategyTest_RefineErrorIsTheCompressedViewMean_Test;
+        friend class ::MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
         friend class ::MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
         friend class ::MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
@@ -214,6 +218,8 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
         friend class ::MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
         friend class ::MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+        friend class ::MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+        friend class ::MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
@@ -230,6 +236,12 @@ namespace lfs::training {
             return _params && _params->use_lidar_priors &&
                    _params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f;
         }
+        // Grow across windows if a pass outlasts the base peak half-life.
+        static constexpr size_t base_peak_half_life = 800;
+        static constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
+        [[nodiscard]] bool persistent_growth() const;
+        [[nodiscard]] lfs::core::Tensor growth_visibility() const;
+        [[nodiscard]] int growth_capacity(int iter) const;
         void fold_need_into_refine_weights();
         [[nodiscard]] int exchange_warmup_windows() const;
         [[nodiscard]] size_t exchange_quota(int iter, size_t active, size_t freed) const;
@@ -239,8 +251,7 @@ namespace lfs::training {
             size_t count,
             const lfs::core::Tensor& excluded = {});
         [[nodiscard]] static float cap_split_axis_scale(bool at_cap);
-        // Marks rows filled by growth as newborn: no importance yet and not ranked until a
-        // full pass over the training views has scored them.
+        // Both halves need fresh evidence after a split.
         void record_exchange_births(const lfs::core::Tensor& split_parents = {});
         void reset_exchange_window_outputs();
         void reset_exchange_state();
@@ -265,7 +276,7 @@ namespace lfs::training {
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
         [[nodiscard]] lfs::core::Tensor covered_factor() const;
         [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
-        void prune_at_step(int iter, bool flush_peaks);
+        size_t prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
@@ -280,7 +291,8 @@ namespace lfs::training {
             int iter,
             int pruned_count,
             lfs::core::Tensor refine_candidates = {},
-            size_t exchange_quota = 0);
+            size_t exchange_quota = 0,
+            bool replace_only = false);
         // Splits the given parents and places their children (free slots first,
         // then appended rows) in chunks of at most chunk_rows children.
         // Returns {children placed in free slots, children appended}. split_at_cap selects the split at
@@ -334,6 +346,7 @@ namespace lfs::training {
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
+        size_t trainable_free_count() const;
         [[nodiscard]] lfs::core::Tensor get_active_indices() const;
         void mark_as_free(const lfs::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
@@ -373,11 +386,14 @@ namespace lfs::training {
         lfs::core::Tensor _ray_depth_state;
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
+        float _projection_limit = 1.0f;
         bool _camera_hull_valid = false;
         lfs::core::Tensor _free_mask;
         bool _topology_frozen = false;
 
-        // Growth exchange state; transient (rebuilt after a resume).
+        // Long passes retain completed windows in the optional checkpoint block.
+        size_t _initial_active = 0;
+        lfs::core::Tensor _opportunity_error;           // [N] compressed error sum, weighted like the view count
         lfs::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
         lfs::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
         lfs::core::Tensor _exchange_view_count;         // [N] faded count of covering views

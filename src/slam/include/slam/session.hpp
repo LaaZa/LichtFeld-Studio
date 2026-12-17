@@ -472,6 +472,45 @@ namespace lfs::slam {
         glm::dvec3 center{0};
     };
 
+    struct GeoReferenceInfo {
+        bool valid = false;
+        double origin_lat_deg = 0.0;
+        double origin_lon_deg = 0.0;
+        double origin_alt_m = 0.0; // WGS84 ellipsoidal height (m).
+        glm::dmat3 R_enu_from_world{1.0};
+        glm::dvec3 t_enu_from_world{0.0};
+        bool rtk_pgo_applied = false;
+        size_t rtk_factors_used = 0;
+        size_t gnss_samples_parsed = 0;
+        size_t gnss_matched_keyframes = 0;
+        int max_fix_quality = 0;
+        double rtk_fixed_fraction = 0.0;
+        double median_hrms_m = 0.0;
+        double alignment_residual_m = 0.0;
+    };
+
+    struct RigSystemTelemetry {
+        bool available = false;
+        size_t message_count = 0;
+        bool lidar_time_sync_seen = false;
+        bool lidar_time_sync_all_ok = true;
+        size_t lidar_time_sync_false_count = 0;
+        std::string lidar_model;
+        bool has_lidar_temp = false;
+        double lidar_temp_min_c = 0.0;
+        double lidar_temp_max_c = 0.0;
+        std::string project_name;
+        bool has_timezone_offset = false;
+        int timezone_offset_min = 0;
+        uint64_t state_init_start_ns = 0;
+        uint64_t state_init_end_ns = 0;
+        bool rtk_rtcm_ever_received = false;
+        int rtk_max_sats = 0;
+        bool has_rtk_hrms = false;
+        double rtk_min_hrms_m = 0.0;
+        std::vector<std::string> warnings;
+    };
+
     struct Snapshot {
         GravityAlignment gravity_alignment; // All geometry stays raw; consumers apply outputAlignment once.
         bool gravity_leveling = true;       // Output control only. Estimation is identical in both arms.
@@ -542,7 +581,10 @@ namespace lfs::slam {
         core::Tensor point_track_lengths;                       // Optional CPU int32 [N] observation counts for sparse landmarks.
         core::Tensor point_parallax_deg;                        // Optional CPU float32 [N] max triangulation parallax (deg) for sparse landmarks.
         core::Tensor depth_points, depth_colors, depth_normals; // Inferred surface samples, separate from tracking landmarks.
+        core::Tensor depth_reflectivity;                        // Optional CPU float32 [N] normalized LiDAR reflectivity in [0, 1].
         core::Tensor visual_points, visual_colors;              // BA-refined far-field visual landmarks (Zone-B sidecar).
+        GeoReferenceInfo geo_reference;
+        RigSystemTelemetry rig_telemetry;
         size_t depth_point_count = 0, depth_views = 0, depth_total = 0, depth_accepted = 0;
         bool fusion_rebuilt = false;
         double fusion_rebuild_seconds = 0;
@@ -672,8 +714,9 @@ namespace lfs::slam {
         float min_sharpness_ratio = 0.80f;  // Relative sharpness floor (0.0..1.5; default 0.80).
         bool spatial_select = true;         // Sharpness-prioritized spatial-angular overlap selection.
         float max_overlap_pct = 70.0f;      // Spatial-angular overlap cutoff (0..100%; lower = sparser/more distinct).
-        size_t target_max_frames = 0;       // Target image count (0 = Auto: ~default_export_fps for video, capped at 300).
-        float default_export_fps = 6.0f;    // Default sharp-frame video extraction rate (~240 frames on a 40s clip) when target_max_frames == 0.
+        size_t target_max_frames = 0;       // Optional explicit frame count override (0 = derive from target_export_fps / default_export_fps).
+        float default_export_fps = 2.0f;    // Default video extraction rate in fps when target_max_frames == 0 and target_export_fps == 0.
+        float target_export_fps = 0.0f;     // Explicit video extraction rate in fps (0 = use default_export_fps; >0 = duration * target_export_fps, no frame cap).
         bool use_tracked_trajectory = true; // Select post-hoc across all BA-resolved tracked frames when available.
     };
 
@@ -684,8 +727,9 @@ namespace lfs::slam {
         size_t blurry_rejected = 0;                // Rejected by sharp_only threshold.
         size_t spatial_rejected = 0;               // Rejected by spatial-angular overlap / target budget.
         float median_sharpness = 0.0f;             // Median optical Laplacian sharpness score across all candidates.
-        size_t auto_target_frames = 0;             // Computed Auto target count for video captures (0 if non-video).
+        size_t auto_target_frames = 0;             // Computed Auto or explicit-FPS target count for video captures (0 if non-video).
         size_t total_tracked_frames = 0;           // Total tracked frames in the candidate pool.
+        double tracked_duration_sec = 0.0;         // Total tracked video duration in seconds across clips (0 if non-video).
     };
 
     class Session {

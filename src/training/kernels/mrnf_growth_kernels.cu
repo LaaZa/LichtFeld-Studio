@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/assert.hpp"
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda_error.hpp"
 #include "kernel_stream.hpp"
 #include "mrnf_kernels.hpp"
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 
 namespace lfs::training::mrnf_strategy {
@@ -18,6 +18,34 @@ namespace lfs::training::mrnf_strategy {
         constexpr float REFINE_ERROR_COMPRESS_VIEW_POWER = 0.2f;
 
     } // namespace
+
+    // Bound the old sample count on observation only. An absent window
+    // carries the estimate intact. A correct visible prediction votes zero.
+    __global__ void update_opportunities(float* error, float* mass, float* views,
+                                         float* window_error, const float* window_mass,
+                                         const float* window_views, float history, size_t n) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= n)
+            return;
+        if (window_views[i] > 0.0f) {
+            const float keep = history / fmaxf(history, views[i]);
+            error[i] = keep * error[i] + window_error[i];
+            mass[i] = keep * mass[i] + window_mass[i];
+            views[i] = keep * views[i] + window_views[i];
+        }
+        window_error[i] = error[i] / fmaxf(1.0f, views[i]);
+    }
+
+    void launch_update_opportunities(float* error, float* mass, float* views,
+                                     float* window_error, const float* window_mass,
+                                     const float* window_views, float history, size_t n) {
+        if (!n)
+            return;
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        update_opportunities<<<(n + 255) / 256, 256, 0, stream>>>(
+            error, mass, views, window_error, window_mass, window_views, history, n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.mrnf.update_opportunities");
+    }
 
     __global__ void fold_need_kernel(float* __restrict__ error, const float error_scale, const float error_max,
                                      const float power, const size_t N) {
@@ -192,7 +220,7 @@ namespace lfs::training::mrnf_strategy {
             return 0;
         size_t temp_bytes = 0;
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortKeys(
+            lfs::core::cuda::DeviceRadixSort::SortKeys(
                 nullptr, temp_bytes, static_cast<const int64_t*>(nullptr),
                 static_cast<int64_t*>(nullptr), count),
             "training.mrnf.sort_int64 temp query");
@@ -218,8 +246,44 @@ namespace lfs::training::mrnf_strategy {
             return;
         }
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortKeys(temp_storage, temp_bytes, in, out, count, 0, 64, s),
+            lfs::core::cuda::DeviceRadixSort::SortKeys(temp_storage, temp_bytes, in, out, count, 0, 64, s),
             "training.mrnf.sort_int64");
+    }
+
+    __global__ void peak_salience_rank_kernel(
+        float* __restrict__ ranked,
+        const float* __restrict__ blend_peak,
+        const float cov_alpha,
+        const float peak_beta,
+        const size_t N) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= N)
+            return;
+        const float cov = fmaxf(ranked[i], 0.0f);
+        float score = (cov_alpha == 1.0f) ? cov
+                                          : (cov_alpha == 0.5f ? sqrtf(cov) : powf(cov + 1e-12f, cov_alpha));
+        if (blend_peak != nullptr && peak_beta > 0.0f) {
+            const float peak = fmaxf(blend_peak[i], 1e-6f);
+            score *= (peak_beta == 1.0f ? peak : powf(peak, peak_beta));
+        }
+        ranked[i] = score;
+    }
+
+    void launch_peak_salience_rank(
+        float* ranked_inout,
+        const float* blend_peak,
+        const float cov_alpha,
+        const float peak_beta,
+        const size_t N,
+        void* stream) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        peak_salience_rank_kernel<<<blocks, threads, 0, s>>>(
+            ranked_inout, blend_peak, cov_alpha, peak_beta, N);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.peak_salience_rank");
     }
 
 } // namespace lfs::training::mrnf_strategy

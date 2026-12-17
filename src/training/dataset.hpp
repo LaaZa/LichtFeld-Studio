@@ -16,11 +16,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <format>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <queue>
 #include <random>
@@ -167,6 +169,37 @@ namespace lfs::training {
         std::uint64_t epoch_ = 0;
     };
 
+    // Allocate a partial pass by systematic resampling. Keep a uniform
+    // floor and cap extreme residuals at twice the RMS loss. Permute before
+    // rounding so neighboring cameras do not always share a rounding error.
+    inline std::vector<size_t> residual_draws(const std::vector<float>& losses, size_t count, uint64_t seed) {
+        if (!count || count >= losses.size())
+            return {};
+        const auto energy = [](double loss) {
+            return std::isfinite(loss) && loss > 0 ? loss * loss : 0.0;
+        };
+        double mean = 0;
+        for (float loss : losses)
+            mean += energy(loss);
+        if (mean == 0)
+            return {};
+        mean /= losses.size();
+        const auto weight = [&](size_t i) { return 1.0 + std::min(4.0, energy(losses[i]) / mean); };
+        const auto order = RandomSampler(losses.size(), seed).next(losses.size());
+        double total = 0;
+        for (size_t i : *order)
+            total += weight(i);
+        std::vector<size_t> draws;
+        draws.reserve(count);
+        double cumulative = 0;
+        for (size_t i : *order) {
+            cumulative += weight(i);
+            while (draws.size() < count && (draws.size() + 0.5) * total <= cumulative * count)
+                draws.push_back(i);
+        }
+        return draws;
+    }
+
     /// Infinite random sampler - automatically resets when exhausted
     class InfiniteRandomSampler : public RandomSampler {
     public:
@@ -184,6 +217,11 @@ namespace lfs::training {
             groups_ = std::move(groups);
         }
 
+        explicit InfiniteRandomSampler(std::vector<size_t> mapping, std::optional<std::uint64_t> seed, size_t start_offset)
+            : InfiniteRandomSampler(mapping.size(), seed, start_offset) {
+            mapping_ = std::move(mapping);
+        }
+
         bool grouped() const { return static_cast<bool>(groups_); }
 
         std::optional<std::vector<size_t>> next(size_t batch_size) {
@@ -194,6 +232,9 @@ namespace lfs::training {
             }
             if (groups_ && batch)
                 return (*groups_)[batch->front()];
+            if (batch && !mapping_.empty())
+                for (auto& index : *batch)
+                    index = mapping_[index];
             return batch;
         }
 
@@ -210,6 +251,7 @@ namespace lfs::training {
         }
 
     private:
+        std::vector<size_t> mapping_;
         std::shared_ptr<const std::vector<std::vector<size_t>>> groups_;
     };
 
@@ -526,9 +568,17 @@ namespace lfs::training {
               sampler_(std::move(sampler)),
               config_(config),
               aux_config_(aux_config),
-              loader_(std::make_shared<lfs::io::PipelinedImageLoader>(config)),
               shutdown_(false) {
 
+            // Estimate from the calibrated grids without opening any images.
+            for (const auto& cam : dataset_->get_cameras()) {
+                if (!cam || !cam->is_undistort_prepared())
+                    continue;
+                const auto grid = lfs::core::compute_undistort_grid(cam->undistort_params(), dataset_->get_resize_factor(), dataset_->get_max_width());
+                const size_t channels = 3 * (config_.use_16bit_color ? sizeof(float) : 1) + (aux_config_.load_normals ? 3 * sizeof(float) : 0);
+                config_.derived_working_set_bytes += size_t(grid.width) * grid.height * channels + 64;
+            }
+            loader_ = std::make_shared<lfs::io::PipelinedImageLoader>(config_);
             // Start with the bounded prefetch window. The loader prepares and
             // caches each image on first use; scanning the entire dataset here
             // delays the first training step in proportion to dataset size.
@@ -845,17 +895,46 @@ namespace lfs::training {
             dataset, SamplerType(dataset_size, sampler_seed), config, aux_config);
     }
 
+    // Preserve order when all photographs have equal view counts. In a mixed
+    // epoch, give every photograph the same number of draws and each
+    // chart of that photograph an equal share of its draws.
+    inline InfiniteRandomSampler photograph_sampler(const CameraDataset& dataset, std::optional<uint64_t> seed, size_t offset) {
+        std::unordered_map<int, size_t> counts;
+        const auto count = [&](size_t i) {
+            const auto* c = dataset.get_camera(i);
+            return c->is_undistort_prepared() && is_view(c->undistort_params()) ? counts.at(c->photograph_uid()) : size_t{1};
+        };
+        for (size_t i = 0; i < dataset.size(); ++i) {
+            const auto* c = dataset.get_camera(i);
+            if (c->is_undistort_prepared() && is_view(c->undistort_params()))
+                ++counts[c->photograph_uid()];
+        }
+        if (counts.empty())
+            return InfiniteRandomSampler(dataset.size(), seed, offset);
+        size_t draws = 1;
+        bool mixed = false;
+        for (size_t i = 0; i < dataset.size(); ++i) {
+            mixed |= count(i) != count(0);
+            draws = std::lcm(draws, count(i));
+        }
+        if (!mixed)
+            return InfiniteRandomSampler(dataset.size(), seed, offset);
+        std::vector<size_t> mapping;
+        for (size_t i = 0; i < dataset.size(); ++i)
+            mapping.insert(mapping.end(), draws / count(i), i);
+        return InfiniteRandomSampler(std::move(mapping), seed, offset);
+    }
+
     inline auto create_infinite_pipelined_dataloader(std::shared_ptr<CameraDataset> dataset,
                                                      lfs::io::PipelinedLoaderConfig config = {},
                                                      PipelinedAuxiliaryImageConfig aux_config = {},
                                                      std::optional<std::uint64_t> sampler_seed = std::nullopt,
                                                      size_t sampler_offset = 0,
                                                      std::shared_ptr<const std::vector<std::vector<size_t>>> groups = {}) {
-        const size_t dataset_size = dataset->size();
         return std::make_unique<PipelinedDataLoader<InfiniteRandomSampler>>(
             dataset,
             groups ? InfiniteRandomSampler(std::move(groups), sampler_seed, sampler_offset)
-                   : InfiniteRandomSampler(dataset_size, sampler_seed, sampler_offset),
+                   : photograph_sampler(*dataset, sampler_seed, sampler_offset),
             config,
             aux_config);
     }

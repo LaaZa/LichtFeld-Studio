@@ -2,6 +2,9 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include <core/point_cloud.hpp>
+#include <io/exporter.hpp>
+#include <io/loader.hpp>
 #include <io/pcd.hpp>
 #include <io/tersus_capture_io.hpp>
 
@@ -96,6 +99,94 @@ namespace {
         EXPECT_NEAR(odom.path_length_m, 3.0, 0.05);
         ASSERT_FALSE(odom.at_rest_spans.empty());
         EXPECT_GE(odom.at_rest_spans.back().second - odom.at_rest_spans.back().first, 2.5);
+        EXPECT_EQ(odom.rtk_ppk_fixed_samples, 0u);
+        EXPECT_TRUE(odom.control_points.empty());
+        std::filesystem::remove_all(dir);
+    }
+
+    TEST(CaptureIoTest, LoadTersusOdometryFullElevenColumnsControlPointsAndBackwardCompat) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_test_capture_io_odom11";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const uint64_t t0 = 1'760'000'000'000'000'000ULL;
+
+        // 1. Full 11-column CSV: quaternion, points, rtk_ppk_fix, and coalesced ctrl_pt_idx visits.
+        const auto csv11 = dir / "odom11.csv";
+        {
+            std::ofstream out(csv11, std::ios::binary);
+            out << "#timestamp, x, y, z, q_x, q_y, q_z, q_w, pts, rtk_ppk_fix, ctrl_pt_idx\n";
+            // Sample 0: non-GCP, unnormalized 90 deg yaw quaternion (0, 0, 1, 1) -> (0, 0, sqrt(0.5), sqrt(0.5))
+            out << (t0 + 0ULL) << ", 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1200, 1, 0\n";
+            // Samples 1..5: ctrl_pt_idx = 1 (5 samples, including one noisy outlier at sample 3)
+            out << (t0 + 100'000'000ULL) << ", 1.0, 2.0, 0.5, 0, 0, 0, 1, 1250, 1, 1\n";
+            out << (t0 + 200'000'000ULL) << ", 1.02, 2.01, 0.51, 0, 0, 0, 1, 1260, 1, 1\n";
+            out << (t0 + 300'000'000ULL) << ", 9.9, -9.9, 5.0, 0, 0, 0, 1, 1270, 0, 1\n";
+            out << (t0 + 400'000'000ULL) << ", 1.01, 1.99, 0.49, 0, 0, 0, 1, 1280, 1, 1\n";
+            out << (t0 + 500'000'000ULL) << ", 0.99, 2.02, 0.50, 0, 0, 0, 1, 1290, 1, 1\n";
+            // Sample 6: transition between control points
+            out << (t0 + 600'000'000ULL) << ", 3.0, 4.0, 0.5, 0, 0, 0, 1, 1300, 0, 0\n";
+            // Samples 7..9: ctrl_pt_idx = 2 (3 samples)
+            out << (t0 + 700'000'000ULL) << ", 5.0, -1.0, 1.0, 0, 0, 0, 1, 1310, 1, 2\n";
+            out << (t0 + 800'000'000ULL) << ", 5.2, -1.2, 1.1, 0, 0, 0, 1, 1320, 1, 2\n";
+            out << (t0 + 900'000'000ULL) << ", 5.4, -1.4, 1.2, 0, 0, 0, 1, 1330, 0, 2\n";
+            // Samples 10..11: revisit ctrl_pt_idx = 1 (even count = 2 samples)
+            out << (t0 + 1'000'000'000ULL) << ", 1.0, 2.0, 0.4, 0, 0, 0, 1, 1340, 1, 1\n";
+            out << (t0 + 1'100'000'000ULL) << ", 1.2, 2.2, 0.6, 0, 0, 0, 1, 1350, 0, 1\n";
+        }
+        const auto odom11 = loadTersusOdometry(csv11, t0);
+        ASSERT_EQ(odom11.samples.size(), 12u);
+        EXPECT_NEAR(odom11.samples[0].quat_xyzw[2], std::sqrt(0.5), 1e-9);
+        EXPECT_NEAR(odom11.samples[0].quat_xyzw[3], std::sqrt(0.5), 1e-9);
+        EXPECT_NEAR(odom11.samples[0].yaw_rad, 1.57079632679, 1e-6);
+        EXPECT_EQ(odom11.samples[0].points, 1200);
+        EXPECT_EQ(odom11.samples[0].rtk_ppk_fix, 1);
+        EXPECT_EQ(odom11.samples[0].ctrl_pt_idx, 0);
+        EXPECT_EQ(odom11.rtk_ppk_fixed_samples, 8u);
+
+        ASSERT_EQ(odom11.control_points.size(), 3u);
+        // Visit 0: ctrl_pt_idx=1, 5 samples, median immune to outlier (9.9, -9.9, 5.0)
+        EXPECT_EQ(odom11.control_points[0].ctrl_pt_idx, 1);
+        EXPECT_EQ(odom11.control_points[0].sample_count, 5u);
+        EXPECT_NEAR(odom11.control_points[0].start_time_s, 0.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].end_time_s, 0.5, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[0], 1.01, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[1], 2.00, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_world[2], 0.50, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[0], -2.00, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[1], -0.50, 1e-6);
+        EXPECT_NEAR(odom11.control_points[0].pos_dataset[2], 1.01, 1e-6);
+
+        // Visit 1: ctrl_pt_idx=2, 3 samples
+        EXPECT_EQ(odom11.control_points[1].ctrl_pt_idx, 2);
+        EXPECT_EQ(odom11.control_points[1].sample_count, 3u);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[0], 5.2, 1e-6);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[1], -1.2, 1e-6);
+        EXPECT_NEAR(odom11.control_points[1].pos_world[2], 1.1, 1e-6);
+
+        // Visit 2: revisit ctrl_pt_idx=1, 2 samples (exact even median)
+        EXPECT_EQ(odom11.control_points[2].ctrl_pt_idx, 1);
+        EXPECT_EQ(odom11.control_points[2].sample_count, 2u);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[0], 1.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[1], 2.1, 1e-6);
+        EXPECT_NEAR(odom11.control_points[2].pos_world[2], 0.5, 1e-6);
+
+        // 2. 4-column CSV backward compatibility (defaults for quat, pts, rtk_ppk_fix, ctrl_pt_idx).
+        const auto csv4 = dir / "odom4.csv";
+        {
+            std::ofstream out(csv4, std::ios::binary);
+            out << (t0 + 0ULL) << ", 0.0, 0.0, 0.0\n";
+            out << (t0 + 1'000'000'000ULL) << ", 2.0, 0.0, 0.0\n";
+        }
+        const auto odom4 = loadTersusOdometry(csv4, t0);
+        ASSERT_EQ(odom4.samples.size(), 2u);
+        EXPECT_NEAR(odom4.path_length_m, 2.0, 1e-6);
+        EXPECT_DOUBLE_EQ(odom4.samples[0].quat_xyzw[3], 1.0);
+        EXPECT_EQ(odom4.samples[0].points, 0);
+        EXPECT_EQ(odom4.samples[0].rtk_ppk_fix, 0);
+        EXPECT_EQ(odom4.samples[0].ctrl_pt_idx, 0);
+        EXPECT_EQ(odom4.rtk_ppk_fixed_samples, 0u);
+        EXPECT_TRUE(odom4.control_points.empty());
+
         std::filesystem::remove_all(dir);
     }
 
@@ -183,6 +274,123 @@ namespace {
             out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
         }
         EXPECT_THROW((void)loadBinaryLas(laz_path, 1), std::runtime_error);
+        std::filesystem::remove_all(dir);
+    }
+
+    TEST(CaptureIoTest, PointCloudReflectivityHelpersAndPlyRoundTrip) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_test_capture_io_ply_refl";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+
+        constexpr size_t kN = 5;
+        auto means = lfs::core::Tensor::from_vector(
+            {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, -1.5f, 0.25f, 2.5f, 0.0f, 1.0f, -2.0f, 3.5f, -0.5f, 4.0f},
+            {kN, 3}, lfs::core::Device::CPU);
+        auto colors = lfs::core::Tensor::empty({kN, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* cptr = colors.ptr<uint8_t>();
+        for (size_t i = 0; i < kN; ++i) {
+            cptr[3 * i + 0] = static_cast<uint8_t>(20 + 40 * i);
+            cptr[3 * i + 1] = static_cast<uint8_t>(50 + 30 * i);
+            cptr[3 * i + 2] = static_cast<uint8_t>(200 - 25 * i);
+        }
+        auto normals = lfs::core::Tensor::from_vector(
+            {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 0.0f},
+            {kN, 3}, lfs::core::Device::CPU);
+        const std::vector<float> expected_refl = {0.0f, 0.125f, 0.5f, 0.875f, 1.0f};
+        auto refl = lfs::core::Tensor::from_vector(expected_refl, {kN}, lfs::core::Device::CPU);
+
+        lfs::core::PointCloud pc(means, colors);
+        pc.normals = normals;
+        pc.reflectivity = refl;
+
+        // 1. PointCloud::cpu() and select_rows() (both bool mask and integer index tensor) preserve reflectivity.
+        const auto pc_cpu = pc.cpu();
+        ASSERT_TRUE(pc_cpu.reflectivity.is_valid());
+        ASSERT_EQ(pc_cpu.reflectivity.shape()[0], kN);
+
+        auto mask = lfs::core::Tensor::from_vector(std::vector<bool>{false, true, false, true, true},
+                                                   {kN}, lfs::core::Device::CPU);
+        const auto pc_masked = pc.select_rows(mask);
+        ASSERT_EQ(pc_masked.size(), 3);
+        ASSERT_EQ(pc_masked.means.shape()[1], 3u);
+        ASSERT_TRUE(pc_masked.reflectivity.is_valid());
+        ASSERT_EQ(pc_masked.reflectivity.shape()[0], 3u);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[0], 0.125f);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[1], 0.875f);
+        EXPECT_FLOAT_EQ(pc_masked.reflectivity.ptr<float>()[2], 1.0f);
+
+        auto indices = lfs::core::Tensor::from_vector(std::vector<int32_t>{4, 1}, {2}, lfs::core::Device::CPU);
+        const auto pc_indexed = pc.select_rows(indices);
+        ASSERT_EQ(pc_indexed.size(), 2);
+        ASSERT_EQ(pc_indexed.means.shape()[1], 3u);
+        ASSERT_TRUE(pc_indexed.reflectivity.is_valid());
+        EXPECT_FLOAT_EQ(pc_indexed.means.ptr<float>()[0], 3.5f);
+        EXPECT_FLOAT_EQ(pc_indexed.reflectivity.ptr<float>()[0], 1.0f);
+        EXPECT_FLOAT_EQ(pc_indexed.reflectivity.ptr<float>()[1], 0.125f);
+
+        auto readPlyHeader = [](const std::filesystem::path& path) {
+            std::ifstream in(path, std::ios::binary);
+            std::string header;
+            std::string line;
+            while (std::getline(in, line)) {
+                header += line;
+                header.push_back('\n');
+                if (line == "end_header" || line == "end_header\r")
+                    break;
+            }
+            return header;
+        };
+
+        // 2. Binary PLY round-trip WITH reflectivity writes standard `property float intensity` and reloads cleanly.
+        const auto bin_with_path = dir / "cloud_with_intensity_bin.ply";
+        const auto save_bin_res = save_ply(pc, PlySaveOptions{.output_path = bin_with_path, .binary = true});
+        ASSERT_TRUE(save_bin_res.has_value()) << save_bin_res.error().format();
+        const std::string bin_hdr = readPlyHeader(bin_with_path);
+        EXPECT_NE(bin_hdr.find("property float intensity"), std::string::npos);
+
+        const auto loaded_bin = load_ply_point_cloud(bin_with_path);
+        ASSERT_TRUE(loaded_bin.has_value()) << loaded_bin.error();
+        ASSERT_EQ(loaded_bin->size(), static_cast<int64_t>(kN));
+        ASSERT_TRUE(loaded_bin->reflectivity.is_valid());
+        ASSERT_EQ(loaded_bin->reflectivity.ndim(), 1u);
+        ASSERT_EQ(loaded_bin->reflectivity.shape()[0], kN);
+        ASSERT_EQ(loaded_bin->reflectivity.dtype(), lfs::core::DataType::Float32);
+        for (size_t i = 0; i < kN; ++i) {
+            EXPECT_NEAR(loaded_bin->reflectivity.ptr<float>()[i], expected_refl[i], 1e-6f);
+        }
+
+        // 3. ASCII PLY round-trip WITH reflectivity (tinyply reader fallback) preserves exact intensity.
+        const auto ascii_with_path = dir / "cloud_with_intensity_ascii.ply";
+        const auto save_ascii_res = save_ply(pc, PlySaveOptions{.output_path = ascii_with_path, .binary = false});
+        ASSERT_TRUE(save_ascii_res.has_value()) << save_ascii_res.error().format();
+        const std::string ascii_hdr = readPlyHeader(ascii_with_path);
+        EXPECT_NE(ascii_hdr.find("property float intensity"), std::string::npos);
+
+        const auto loaded_ascii = load_ply_point_cloud(ascii_with_path);
+        ASSERT_TRUE(loaded_ascii.has_value()) << loaded_ascii.error();
+        ASSERT_TRUE(loaded_ascii->reflectivity.is_valid());
+        ASSERT_EQ(loaded_ascii->reflectivity.shape()[0], kN);
+        for (size_t i = 0; i < kN; ++i) {
+            EXPECT_NEAR(loaded_ascii->reflectivity.ptr<float>()[i], expected_refl[i], 1e-5f);
+        }
+
+        // 4. Binary PLY WITHOUT reflectivity keeps output schema untouched (no `intensity` property).
+        lfs::core::PointCloud pc_plain(means, colors);
+        pc_plain.normals = normals;
+        const auto plain_masked = pc_plain.select_rows(mask);
+        EXPECT_FALSE(plain_masked.reflectivity.is_valid());
+
+        const auto bin_plain_path = dir / "cloud_plain_bin.ply";
+        const auto save_plain_res = save_ply(pc_plain, PlySaveOptions{.output_path = bin_plain_path, .binary = true});
+        ASSERT_TRUE(save_plain_res.has_value()) << save_plain_res.error().format();
+        const std::string plain_hdr = readPlyHeader(bin_plain_path);
+        EXPECT_EQ(plain_hdr.find("intensity"), std::string::npos);
+
+        const auto loaded_plain = load_ply_point_cloud(bin_plain_path);
+        ASSERT_TRUE(loaded_plain.has_value()) << loaded_plain.error();
+        EXPECT_EQ(loaded_plain->size(), static_cast<int64_t>(kN));
+        EXPECT_FALSE(loaded_plain->reflectivity.is_valid());
+
         std::filesystem::remove_all(dir);
     }
 } // namespace

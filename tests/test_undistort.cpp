@@ -521,6 +521,41 @@ TEST(UndistortResampling, MatchesEightByEightOracle) {
     EXPECT_LE(hf_ratio, 1.10);
 }
 
+TEST(UndistortResampling, BarrelDistortedSingleViewMatchesOracleAtFullScale) {
+    const auto native = compute_undistort_params(
+        100.0f, 100.0f, 96.0f, 54.0f, 192, 108,
+        Tensor::from_vector({-0.24f, 0.06f}, {2}, Device::CPU),
+        Tensor::from_vector({0.0f, 0.0f}, {2}, Device::CPU),
+        CameraModelType::PINHOLE, 0.0f);
+    const auto params = prepare_undistort_params(native, 192, 108, 1, 0);
+
+    std::vector<float> source(static_cast<size_t>(params.src_width) * params.src_height);
+    for (int y = 0; y < params.src_height; ++y) {
+        for (int x = 0; x < params.src_width; ++x) {
+            const float value = 0.5f + 0.22f * std::sin(2.0f * std::numbers::pi_v<float> * 0.16f * x) +
+                                0.17f * std::cos(2.0f * std::numbers::pi_v<float> * 0.13f * y);
+            source[static_cast<size_t>(y) * params.src_width + x] = std::clamp(value, 0.0f, 1.0f);
+        }
+    }
+    const auto reference = oracle_undistort_lanczos3_8x8(source, params);
+    const auto input = Tensor::from_vector(
+        source, {1, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)},
+        Device::CUDA);
+    const auto output = undistort_image(input, params, nullptr).cpu().contiguous();
+    const float* const actual = output.ptr<float>();
+    double squared_error = 0.0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        const double difference = static_cast<double>(actual[i]) - reference[i];
+        squared_error += difference * difference;
+    }
+    const double psnr = -10.0 * std::log10(squared_error / static_cast<double>(reference.size()));
+    const double hf_ratio = laplacian_energy(actual, params.dst_width, params.dst_height) /
+                            laplacian_energy(reference.data(), params.dst_width, params.dst_height);
+    EXPECT_GE(psnr, 58.0);
+    EXPECT_GE(hf_ratio, 0.95);
+    EXPECT_LE(hf_ratio, 1.10);
+}
+
 TEST(UndistortResampling, PreservesConstantWithDistortionAndBorderRenormalization) {
     const auto native = compute_undistort_params(
         62.5f, 62.5f, 32.0f, 20.0f, 64, 40,
@@ -2062,8 +2097,8 @@ TEST(UndistortViews, SceneActiveTrainingViewCountMatchesUndistortExpansion) {
 
     EXPECT_EQ(scene.getActiveCameraCount(), 3u);
     EXPECT_EQ(scene.getActiveTrainingViewCount(false), 3u);
-    // 1 pinhole + 5 wide fisheye faces + 6 equirectangular faces = 12 expanded training views.
-    EXPECT_EQ(scene.getActiveTrainingViewCount(true), 12u);
+    // Both wide lenses need a rear chart for the sensor corners.
+    EXPECT_EQ(scene.getActiveTrainingViewCount(true), 13u);
 
     const auto raw_counts = scene.getCameraTrainingCounts(group, false);
     EXPECT_EQ(raw_counts.enabled, 3u);
@@ -2074,8 +2109,8 @@ TEST(UndistortViews, SceneActiveTrainingViewCountMatchesUndistortExpansion) {
     const auto split_counts = scene.getCameraTrainingCounts(group, true);
     EXPECT_EQ(split_counts.enabled, 3u);
     EXPECT_EQ(split_counts.total, 4u);
-    EXPECT_EQ(split_counts.enabled_views, 12u);
-    EXPECT_EQ(split_counts.total_views, 17u);
+    EXPECT_EQ(split_counts.enabled_views, 13u);
+    EXPECT_EQ(split_counts.total_views, 19u);
 }
 
 TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
@@ -2093,7 +2128,7 @@ TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
         Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
         CameraModelType::FISHEYE, "fisheye.jpg", "", "", 1920, 1920, 11);
     const auto fisheye_plan = plan_camera_views_default(fisheye);
-    ASSERT_EQ(fisheye_plan.size(), 5u);
+    ASSERT_EQ(fisheye_plan.size(), 6u);
     EXPECT_EQ(camera_view_display_label(fisheye_plan[0].suffix), "Front");
     EXPECT_EQ(camera_view_display_label(fisheye_plan[1].suffix), "+X");
     EXPECT_EQ(camera_view_display_label(fisheye_plan[2].suffix), "-X");
@@ -2109,9 +2144,10 @@ TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
     EXPECT_TRUE(front->is_undistort_prepared());
     EXPECT_TRUE(is_view(front->undistort_params()));
     EXPECT_EQ(plus_x->camera_model_type(), CameraModelType::PINHOLE);
-    EXPECT_NE(front->camera_width(), plus_x->camera_width());
+    EXPECT_NE(front->undistort_params().view_rotation[2], plus_x->undistort_params().view_rotation[2]);
     EXPECT_EQ(resolve_camera_view(fisheye, -1), nullptr);
-    EXPECT_EQ(resolve_camera_view(fisheye, 5), nullptr);
+    EXPECT_NE(resolve_camera_view(fisheye, 5), nullptr);
+    EXPECT_EQ(resolve_camera_view(fisheye, 6), nullptr);
 
     const Camera equirect(
         eye, zero, 640.0f, 640.0f, 1024.0f, 512.0f, Tensor(), Tensor(),

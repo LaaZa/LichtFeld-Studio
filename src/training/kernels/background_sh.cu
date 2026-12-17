@@ -859,9 +859,13 @@ namespace lfs::training::kernels {
         }
 
         // Estimate a local infinity radiance in the photograph's own exposure.
-        // Only unstructured patches without a cluster of triangulated points vote.
+        // Only unstructured, above-horizon patches without triangulated points vote, and when a
+        // calibrated sky model/prior is available the patch must agree with the sky dome color
+        // (exposure-tolerant) so smooth foreground surfaces (e.g. painted metal or walls) never
+        // self-seed as infinity sky.
         __global__ void infinity_seeds(BackgroundShCamera cam, float3 up, const float* hits,
-                                       const float* photo, float4* seeds) {
+                                       const float* photo, float4* seeds,
+                                       const float* sh_coeffs, int sh_degree, SfmSkyPriorGrid prior) {
             constexpr int side = kSupportPatch;
             const int bx = blockIdx.x, by = blockIdx.y, t = threadIdx.x;
             const int cell = by * gridDim.x + bx;
@@ -870,10 +874,13 @@ namespace lfs::training::kernels {
             const float* m = cam.world_to_camera;
             const float u = (bx * side + side / 2 - cam.cx) / cam.fx;
             const float v = (by * side + side / 2 - cam.cy) / cam.fy;
-            const float elevation = up.x * (u * m[0] + v * m[4] + m[8]) +
-                                    up.y * (u * m[1] + v * m[5] + m[9]) +
-                                    up.z * (u * m[2] + v * m[6] + m[10]);
-            if (hits[cell] > 1.f || elevation < -side / cam.fy) {
+            const float rx = u * m[0] + v * m[4] + m[8];
+            const float ry = u * m[1] + v * m[5] + m[9];
+            const float rz = u * m[2] + v * m[6] + m[10];
+            const float inv_r = rsqrtf(fmaxf(rx * rx + ry * ry + rz * rz, 1e-20f));
+            const float wx = rx * inv_r, wy = ry * inv_r, wz = rz * inv_r;
+            const float el_sin = up.x * wx + up.y * wy + up.z * wz;
+            if (hits[cell] > 0.f || el_sin <= 0.04f) {
                 if (t == 0)
                     seeds[cell] = {};
                 return;
@@ -905,7 +912,64 @@ namespace lfs::training::kernels {
                 a.z *= inv;
                 const float energy = a.x * a.x + a.y * a.y + a.z * a.z;
                 const float variance = fmaxf(0.f, a.w * inv - energy);
-                a.w = size >= side * side / 2 && variance < 0.0009f * energy ? energy : 0.f;
+                bool ok = size >= side * side / 2 && variance < 0.0009f * energy;
+                float p_max = 0.0f;
+                const bool has_prior = prior.p_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0;
+                if (ok && has_prior) {
+                    const float e1_proj = wx * prior.e1[0] + wy * prior.e1[1] + wz * prior.e1[2];
+                    const float e2_proj = wx * prior.e2[0] + wy * prior.e2[1] + wz * prior.e2[2];
+                    const float el = asinf(fminf(fmaxf(el_sin, -1.0f), 1.0f));
+                    const float az = atan2f(e2_proj, e1_proj);
+                    const int iel = max(0, min(prior.el_bins - 1,
+                                               static_cast<int>(floorf((el + 0.5f * kPiF) / kPiF * static_cast<float>(prior.el_bins)))));
+                    const int iaz = max(0, min(prior.az_bins - 1,
+                                               static_cast<int>(floorf((az + kPiF) / (2.0f * kPiF) * static_cast<float>(prior.az_bins)))));
+                    for (int da = -1; da <= 1; ++da) {
+                        const int na = (iaz + da + prior.az_bins) % prior.az_bins;
+                        p_max = fmaxf(p_max, prior.p_sky[iel * prior.az_bins + na]);
+                    }
+                    if (p_max <= 0.01f && el_sin <= 0.15f)
+                        ok = false;
+                }
+                const bool clipped_sunlit_sky =
+                    has_prior && p_max > 0.05f && fminf(a.x, fminf(a.y, a.z)) >= 0.85f;
+                if (ok && !clipped_sunlit_sky && sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree) {
+                    float basis[sky::kMaxCoeffs]{};
+                    int k_cnt = 1;
+                    if (sh_degree == 0) {
+                        sky::eval_basis<0, float>(wx, wy, wz, basis);
+                        k_cnt = 1;
+                    } else if (sh_degree == 1) {
+                        sky::eval_basis<1, float>(wx, wy, wz, basis);
+                        k_cnt = 4;
+                    } else if (sh_degree == 2) {
+                        sky::eval_basis<2, float>(wx, wy, wz, basis);
+                        k_cnt = 9;
+                    } else {
+                        sky::eval_basis<3, float>(wx, wy, wz, basis);
+                        k_cnt = 16;
+                    }
+                    float sr = sky::kColorOffset, sg = sky::kColorOffset, sb = sky::kColorOffset;
+                    for (int k = 0; k < k_cnt; ++k) {
+                        sr += sh_coeffs[k * 3 + 0] * basis[k];
+                        sg += sh_coeffs[k * 3 + 1] * basis[k];
+                        sb += sh_coeffs[k * 3 + 2] * basis[k];
+                    }
+                    sr = fmaxf(sr, 0.0f);
+                    sg = fmaxf(sg, 0.0f);
+                    sb = fmaxf(sb, 0.0f);
+                    const float s_sq = sr * sr + sg * sg + sb * sb;
+                    if (s_sq > 1e-4f) {
+                        const float k_exp = fminf(1.55f, fmaxf(0.65f, (a.x * sr + a.y * sg + a.z * sb) / s_sq));
+                        const float dr = a.x - k_exp * sr;
+                        const float dg = a.y - k_exp * sg;
+                        const float db = a.z - k_exp * sb;
+                        const float mse = (dr * dr + dg * dg + db * db) / 3.0f;
+                        if (mse > 0.020f)
+                            ok = false;
+                    }
+                }
+                a.w = ok ? energy : 0.f;
                 seeds[cell] = a;
             }
         }
@@ -978,28 +1042,40 @@ namespace lfs::training::kernels {
             return (hi - value) / (hi - lo);
         }
 
-        // Local color propagation bridges patch boundaries and narrow gaps. A
-        // native resolution edge always vetoes free space, even inside one cell.
-        __global__ void label_rays(BackgroundShCamera cam, const float* photo, const float4* seeds,
-                                   const float4* nearby, int cols, int rows, uint8_t* raw, uint8_t* clear, bool refine) {
+        // Local color propagation informs neutral uncertainty near boundaries.
+        // Only directly observed, zero-support consensus patches may emit clear sky,
+        // and gap carving is restricted to zero-support rays above the horizon.
+        __global__ void label_rays(BackgroundShCamera cam, float3 up, const float* hits, const float* photo,
+                                   const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
+                                   uint8_t* clear, bool refine) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             const int w = cam.width, h = cam.height, n = w * h;
             if (i >= n)
                 return;
             const int x = i % w, y = i / w, bx = x / kSupportPatch, by = y / kSupportPatch;
+            const int cell = by * cols + bx;
+            const bool has_sfm_support = hits != nullptr && hits[cell] > 0.f;
+            const float* m = cam.world_to_camera;
+            const float ux = (static_cast<float>(x) + 0.5f - cam.cx) / cam.fx;
+            const float vy = (static_cast<float>(y) + 0.5f - cam.cy) / cam.fy;
+            const float rx = ux * m[0] + vy * m[4] + m[8];
+            const float ry = ux * m[1] + vy * m[5] + m[9];
+            const float rz = ux * m[2] + vy * m[6] + m[10];
+            const float el_sin = (up.x * rx + up.y * ry + up.z * rz) * rsqrtf(rx * rx + ry * ry + rz * rz);
+            const bool above_horizon = el_sin > 0.04f;
             const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
             const auto distance = [&](float4 s) {
                 const float dr = s.x - r, dg = s.y - g, db = s.z - b;
                 return s.w > 0 ? (dr * dr + dg * dg + db * db) / s.w : 1.f;
             };
-            float cost = distance(seeds[by * cols + bx]);
+            const float direct_cost = distance(seeds[cell]);
+            float cost = direct_cost;
             constexpr int radius = 4;
             if (cost > 0.0025f) {
                 for (int py = max(0, by - radius); py <= min(rows - 1, by + radius); ++py)
                     for (int px = max(0, bx - radius); px <= min(cols - 1, bx + radius); ++px)
                         cost = fminf(cost, distance(seeds[py * cols + px]));
             }
-            const int cell = by * cols + bx;
             const auto sky = nearby[cell];
             if (sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
                 const float background = sky.x + sky.y + sky.z;
@@ -1017,9 +1093,10 @@ namespace lfs::training::kernels {
                         coverage = crossing_alpha<15>(photo, n, i, w, value, background);
                 }
                 if (coverage >= 0.f) {
-                    // Only a near-background peak may request a gap. These
-                    // pixels never send evidence to the multi-view pruner.
-                    const bool gap = coverage < 0.2f && distance(sky) < 0.04f;
+                    // Only an above-horizon, zero-support near-background peak backed by local
+                    // consensus seeds (never wide propagated nearby seeds alone) may request a gap.
+                    // Pixels with local SfM support or below-horizon rays stay neutral (128).
+                    const bool gap = !has_sfm_support && above_horizon && coverage < 0.2f && cost < 0.04f;
                     raw[i] = gap ? 64 : (coverage > 0.8f ? 192 : 128);
                     clear[i] = 0;
                     return;
@@ -1034,20 +1111,24 @@ namespace lfs::training::kernels {
                     contrast += dx * dx + dy * dy;
                 }
             }
-            const bool open = cost < 0.01f && contrast < 0.004f * (r * r + g * g + b * b);
-            // An extrapolated match has insufficient support to certify
-            // either free space or an opaque interior.
-            const bool uncertain = cost < 0.0225f || (refine && distance(sky) < 0.0225f);
+            const bool low_contrast = contrast < 0.004f * (r * r + g * g + b * b);
+            const bool low_contrast_match = cost < 0.01f && low_contrast;
+            const bool direct_sky_seed = (seeds[cell].w > 0.f) && !has_sfm_support;
+            const bool open = direct_sky_seed && above_horizon && direct_cost < 0.01f && low_contrast;
+            // Propagated matches and supported patches never emit destructive open-sky labels.
+            const bool uncertain = (!open && low_contrast_match) || cost < 0.0225f ||
+                                   (refine && distance(sky) < 0.0225f);
             raw[i] = open ? 0 : (uncertain ? 128 : 255);
-            // A propagated match may establish visibility. Only a directly
-            // observed consensus patch can train the environment itself.
-            clear[i] = open ? (seeds[cell].w > 0.f ? 2 : 1) : 0;
+            clear[i] = open ? 2 : 0;
         }
 
         __global__ void route_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                            float* alpha_grad, float* error, int n, float repeat) {
+                                            float* alpha_grad, float* error, int n, float repeat, const float* support) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= n)
+                return;
+            const float weight = support ? support[i] : 1.f;
+            if (!(weight > 0))
                 return;
             // Penalize coverage defects in optical depth. At a silhouette
             // use both the color and occupancy residual for adaptive sampling.
@@ -1057,27 +1138,27 @@ namespace lfs::training::kernels {
                 const float gap = labels[i] == -0.25f ? 1.f : 0.f;
                 const float defect = gap > 0.f ? a : 1.f - a;
                 if (defect > 0.05f)
-                    alpha_grad[i] += (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
+                    alpha_grad[i] += weight * (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
                 // Preserve the photometric edge derivative on both sides.
                 // A gap should not attract new finite samples.
                 if (error)
-                    error[i] = (1.f - gap * repeat) * (error[i] + 4.f * defect);
+                    error[i] = (1.f - gap * repeat) * (error[i] + weight * 4.f * defect);
             } else if (labels[i] == -1.f && a < 0.995f) {
                 // Bootstrap with the hit likelihood. After one pass also
                 // minimize the remaining optical depth deficit. Unlike the
                 // hit likelihood, this keeps a gradient on nearly solid rays.
                 const float hit = 0.25f / fmaxf(a, 0.01f);
                 const float density = 0.75f * repeat / fmaxf(1.f - a, 0.01f);
-                alpha_grad[i] -= (hit + density) / n;
+                alpha_grad[i] -= weight * (hit + density) / n;
                 if (error)
-                    error[i] += 4.f * repeat * (1.f - a);
+                    error[i] += weight * 4.f * repeat * (1.f - a);
             }
             if (labels[i] >= -1.5f)
                 return;
             // The atmosphere and camera have already received their photometric
             // derivatives. Only optical thickness -log(1-A) belongs to the scene.
             rgb_grad[i] = rgb_grad[n + i] = rgb_grad[2 * n + i] = 0.f;
-            alpha_grad[i] += 1.f / (n * fmaxf(1.f - alpha[i], 0.01f));
+            alpha_grad[i] += weight / (n * fmaxf(1.f - alpha[i], 0.01f));
             if (error)
                 error[i] = 0.f;
         }
@@ -1135,7 +1216,8 @@ namespace lfs::training::kernels {
                     fg_bwd_out[idx] = 255u;
                 if (interior) {
                     seal_depth_out[idx] = supervise_edges && !fg_eroded ? -1.25f : -1.f;
-                } else if (!any_non_sky && clear_sky[idx] != 0u) {
+                } else if (!any_non_sky && (supervise_edges ? clear_sky[idx] == 2u : clear_sky[idx] != 0u)) {
+                    const uint8_t min_clear = supervise_edges ? 2u : 1u;
                     bool clear_eroded = true;
                     const int cy0 = max(0, y - 3);
                     const int cy1 = min(H - 1, y + 3);
@@ -1144,14 +1226,14 @@ namespace lfs::training::kernels {
                     for (int ny = cy0; ny <= cy1 && clear_eroded; ++ny) {
                         const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
                         for (int nx = cx0; nx <= cx1; ++nx) {
-                            if (clear_sky[row + static_cast<size_t>(nx)] == 0u) {
+                            if (clear_sky[row + static_cast<size_t>(nx)] < min_clear) {
                                 clear_eroded = false;
                                 break;
                             }
                         }
                     }
                     seal_depth_out[idx] = clear_eroded ? -2.0f : 0.0f;
-                    if (supervise_edges && clear_eroded && clear_sky[idx] == 2)
+                    if (supervise_edges && clear_eroded)
                         fg_bwd_out[idx] = 0u;
                 } else {
                     seal_depth_out[idx] = 0.0f;
@@ -1172,7 +1254,7 @@ namespace lfs::training::kernels {
             const uint8_t* __restrict__ fg_bwd,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ rendered_depth,
-            const float3 cam_center,
+            const float* __restrict__ cam_center,
             const float3 cap_center,
             const float min_cap_radius2,
             const float3 up_axis,
@@ -1180,8 +1262,11 @@ namespace lfs::training::kernels {
             uint32_t* __restrict__ sky_cnt,
             uint32_t* __restrict__ fg_cnt) {
             __shared__ float s_w2c[12];
+            __shared__ float s_cam_pos[3];
             if (threadIdx.x < 12)
                 s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            if (threadIdx.x < 3)
+                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
             __syncthreads();
 
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1208,9 +1293,9 @@ namespace lfs::training::kernels {
                     return;
             }
 
-            const float vx = mx - cam_center.x;
-            const float vy = my - cam_center.y;
-            const float vz = mz - cam_center.z;
+            const float vx = mx - s_cam_pos[0];
+            const float vy = my - s_cam_pos[1];
+            const float vz = mz - s_cam_pos[2];
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
@@ -1342,19 +1427,23 @@ namespace lfs::training::kernels {
             const float* __restrict__ corr_render_chw,
             const float* __restrict__ photo_chw,
             const float* __restrict__ seal_depth,
+            const uint8_t* __restrict__ fg_bwd_mask,
             const float* __restrict__ valid_mask,
             const float* __restrict__ rendered_alpha,
             const float* __restrict__ rendered_depth,
-            const float3 cam_center,
+            const float* __restrict__ cam_center,
             const float3 up_axis,
             uint32_t* __restrict__ vis_cnt,
             uint32_t* __restrict__ sky_cnt,
             uint32_t* __restrict__ fg_cnt) {
             constexpr int K = sky::num_coeffs(Degree);
             __shared__ float s_w2c[12];
+            __shared__ float s_cam_pos[3];
             __shared__ float shared_coeffs[3 * K];
             if (threadIdx.x < 12)
                 s_w2c[threadIdx.x] = camera.world_to_camera[threadIdx.x];
+            if (threadIdx.x < 3)
+                s_cam_pos[threadIdx.x] = cam_center[threadIdx.x];
             for (int t = threadIdx.x; t < 3 * K; t += blockDim.x)
                 shared_coeffs[t] = coeffs[t];
             __syncthreads();
@@ -1373,9 +1462,9 @@ namespace lfs::training::kernels {
             if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
                 return;
 
-            const float vx = mx - cam_center.x;
-            const float vy = my - cam_center.y;
-            const float vz = mz - cam_center.z;
+            const float vx = mx - s_cam_pos[0];
+            const float vy = my - s_cam_pos[1];
+            const float vz = mz - s_cam_pos[2];
             const float dist2 = vx * vx + vy * vy + vz * vz;
             if (!(dist2 > 0.25f))
                 return;
@@ -1397,21 +1486,27 @@ namespace lfs::training::kernels {
             if (valid_mask != nullptr && valid_mask[pidx] <= 0.0f)
                 return; // masked-out / ignored pixel: abstain
 
+            // Strictly abstain when rendered alpha or depth is missing, so occlusion
+            // culling and foreground surface verification are never bypassed.
+            if (rendered_alpha == nullptr || rendered_depth == nullptr)
+                return;
+
             // Universal occlusion culling on every pixel (including OPEN_SKY): never allow a
-            // misclassified front wall to vote against real surfaces behind it.
+            // misclassified front wall to vote against real surfaces behind it. If an opaque
+            // pixel carries invalid/non-finite depth, abstain rather than bypassing occlusion.
             float rd = 0.0f;
             bool has_surface = false;
-            if (rendered_alpha != nullptr && rendered_depth != nullptr) {
-                const float ra = rendered_alpha[pidx];
-                if (ra > 0.50f) {
-                    const float d = rendered_depth[pidx] / ra;
-                    if (isfinite(d) && d > 0.1f) {
-                        if (cz_cam > 1.25f * d + 0.5f)
-                            return;
-                        rd = d;
-                        has_surface = true;
-                    }
-                }
+            const float ra = rendered_alpha[pidx];
+            if (!isfinite(ra))
+                return;
+            if (ra > 0.50f) {
+                const float d = rendered_depth[pidx] / ra;
+                if (!isfinite(d) || d <= 0.1f)
+                    return;
+                if (cz_cam > 1.25f * d + 0.5f)
+                    return;
+                rd = d;
+                has_surface = true;
             }
 
             const float ir = photo_chw[pidx];
@@ -1423,7 +1518,8 @@ namespace lfs::training::kernels {
             const float wy = vy * inv_d;
             const float wz = vz * inv_d;
             const float el_sin = wx * up_axis.x + wy * up_axis.y + wz * up_axis.z;
-            const bool is_open_sky = (seal_depth != nullptr && seal_depth[pidx] < -1.5f);
+            const bool direct_clear_sky = (fg_bwd_mask == nullptr || fg_bwd_mask[pidx] == 0u);
+            const bool is_open_sky = direct_clear_sky && (seal_depth != nullptr && seal_depth[pidx] < -1.5f);
 
             // Outcome A: above-horizon eroded OPEN_SKY ray where the pre-PPISP 3DGS render does not
             // beat the unsealed skysphere S(w) by more than 5% RMS (exposure-invariant comparison).
@@ -1481,9 +1577,13 @@ namespace lfs::training::kernels {
             const int min_vis,
             const int min_sky_hits,
             const int min_sky_to_fg_ratio,
-            uint32_t* __restrict__ out_killed_count) {
+            uint32_t* __restrict__ out_killed_count,
+            const bool* __restrict__ frozen_mask,
+            const size_t frozen_n) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= num_splats)
+                return;
+            if (frozen_mask != nullptr && i < frozen_n && frozen_mask[i])
                 return;
             if (raw_opacities[i] <= -4.6f)
                 return;
@@ -1514,7 +1614,7 @@ namespace lfs::training::kernels {
 
         using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
                                            SkyResidualGrid, const float*, const float*, const float*, const float*,
-                                           const float*, const float*, const float*, float3, float3,
+                                           const uint8_t*, const float*, const float*, const float*, const float*, float3,
                                            uint32_t*, uint32_t*, uint32_t*);
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
             accumulate_sfm_sky_evidence_kernel<0>, accumulate_sfm_sky_evidence_kernel<1>,
@@ -1788,7 +1888,8 @@ namespace lfs::training::kernels {
     void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up, const float* points,
                                int count, bool enclosed, float* scratch, const float* photo,
                                uint8_t* raw, uint8_t* clear, uint8_t* seal, uint8_t* blocked,
-                               float* labels, cudaStream_t stream, bool refine) {
+                               float* labels, cudaStream_t stream, bool refine,
+                               const float* sh_coeffs, int sh_degree, const SfmSkyPriorGrid* prior) {
         const int w = camera.width, h = camera.height;
         const int cols = (w + kSupportPatch - 1) / kSupportPatch, rows = (h + kSupportPatch - 1) / kSupportPatch;
         if (enclosed) {
@@ -1801,8 +1902,9 @@ namespace lfs::training::kernels {
             LFS_CUDA_CHECK(cudaMemsetAsync(hits, 0, cols * rows * sizeof(float), stream));
             project_support<<<(count + 255) / 256, 256, 0, stream>>>(camera, points, count, cols, hits);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project");
+            const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};
             infinity_seeds<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
-                camera, up, hits, photo, seeds);
+                camera, up, hits, photo, seeds, sh_coeffs, sh_degree, prior_val);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.seeds");
             consensus_seeds<<<(cols * rows + 255) / 256, 256, 0, stream>>>(seeds, nearby, cols, rows);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.consensus");
@@ -1811,7 +1913,7 @@ namespace lfs::training::kernels {
                 seeds, nearby, cols, rows, std::max(4, std::min(cols, rows) / 3));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
             label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
-                camera, photo, seeds, nearby, cols, rows, raw, clear, refine);
+                camera, up, hits, photo, seeds, nearby, cols, rows, raw, clear, refine);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         }
         finalize_sfm_sky_masks_kernel<<<blocks_for(camera, kMaxForwardBlocks), kThreads, 0, stream>>>(
@@ -1820,9 +1922,9 @@ namespace lfs::training::kernels {
     }
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream) {
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support) {
         route_ray_gradients<<<(pixels + 255) / 256, 256, 0, stream>>>(
-            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat);
+            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat, support);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_gradients");
     }
 
@@ -1873,7 +1975,7 @@ namespace lfs::training::kernels {
         const uint8_t* fg_bwd,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center,
         const float cap_center[3],
         const float min_cap_radius,
         const float up_axis[3],
@@ -1882,13 +1984,14 @@ namespace lfs::training::kernels {
         uint32_t* fg_cnt,
         cudaStream_t stream) {
         if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
-            seal_depth == nullptr || fg_bwd == nullptr || vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
+            seal_depth == nullptr || fg_bwd == nullptr || cam_center == nullptr || vis_cnt == nullptr ||
+            sky_cnt == nullptr || fg_cnt == nullptr)
             return;
         stream = resolve_stream(stream);
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
         accumulate_sky_floater_votes_kernel<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, zone_flags, zone_flags_n, core_mask, core_mask_n, num_splats, camera, seal_depth,
-            fg_bwd, rendered_alpha, rendered_depth, make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            fg_bwd, rendered_alpha, rendered_depth, cam_center,
             make_float3(cap_center[0], cap_center[1], cap_center[2]), min_cap_radius * min_cap_radius,
             make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sky_floater_votes");
@@ -1938,10 +2041,11 @@ namespace lfs::training::kernels {
         const float* corr_render_chw,
         const float* photo_chw,
         const float* seal_depth,
+        const uint8_t* fg_bwd_mask,
         const float* valid_mask,
         const float* rendered_alpha,
         const float* rendered_depth,
-        const float cam_center[3],
+        const float* cam_center,
         const float up_axis[3],
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
@@ -1949,6 +2053,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream) {
         if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
             coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || photo_chw == nullptr ||
+            cam_center == nullptr || rendered_alpha == nullptr || rendered_depth == nullptr ||
             vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
             return;
         LFS_ASSERT_MSG(degree >= 0 && degree <= sky::kMaxDegree, "sky degree must be within 0..3");
@@ -1957,8 +2062,7 @@ namespace lfs::training::kernels {
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
         kSfmEvidenceKernels[degree]<<<blocks, kThreads, 0, stream>>>(
             means, raw_opacities, num_splats, camera, coeffs, res, raw_render_chw, corr_render_chw, photo_chw,
-            seal_depth, valid_mask, rendered_alpha, rendered_depth,
-            make_float3(cam_center[0], cam_center[1], cam_center[2]),
+            seal_depth, fg_bwd_mask, valid_mask, rendered_alpha, rendered_depth, cam_center,
             make_float3(up_axis[0], up_axis[1], up_axis[2]), vis_cnt, sky_cnt, fg_cnt);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_evidence");
     }
@@ -1973,7 +2077,9 @@ namespace lfs::training::kernels {
         const int min_sky_hits,
         const int min_sky_to_fg_ratio,
         uint32_t* out_killed_count,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool* frozen_mask,
+        const size_t frozen_n) {
         if (num_splats == 0 || raw_opacities == nullptr || vis_cnt == nullptr || sky_cnt == nullptr ||
             fg_cnt == nullptr)
             return;
@@ -1981,7 +2087,7 @@ namespace lfs::training::kernels {
         const int blocks = static_cast<int>((num_splats + kThreads - 1) / kThreads);
         suppress_sfm_sky_redundant_kernel<<<blocks, kThreads, 0, stream>>>(
             raw_opacities, vis_cnt, sky_cnt, fg_cnt, num_splats, min_vis, min_sky_hits, min_sky_to_fg_ratio,
-            out_killed_count);
+            out_killed_count, frozen_mask, frozen_n);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.suppress_sfm_sky_redundant");
     }
 

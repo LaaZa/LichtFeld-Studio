@@ -18,6 +18,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/mrnf_kernels.hpp"
+#include "kernels/pruning_kernels.hpp"
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/perf_bench.hpp"
 #include "lfs/training/ray_depth_step.cuh"
@@ -48,7 +49,6 @@ namespace lfs::training {
         constexpr int MRNF_BOUNDS_RECOMPUTE_INTERVAL_REFINES = 5;
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
         constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
-        constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
         constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
         constexpr int MRNF_GHOST_PRUNE_START_ITER = 3000;
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
@@ -529,6 +529,7 @@ namespace lfs::training {
         _strategy_required_peak_bytes = 0;
         _strategy_allocated_peak_bytes = 0;
         _topology_frozen = false;
+        _initial_active = _splat_data->size();
         reset_exchange_state();
         _densify_n_required_peak_bytes = 0;
         _densify_n_allocated_peak_bytes = 0;
@@ -661,6 +662,8 @@ namespace lfs::training {
     }
 
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
+        if (_views && _views != views)
+            reset_exchange_state();
         _views = std::move(views);
         refresh_camera_hull();
     }
@@ -920,6 +923,7 @@ namespace lfs::training {
         fold.peak = do_peak ? _blend_peak.ptr<float>() : nullptr;
         fold.renders = do_peak ? _renders.ptr<float>() : nullptr;
         fold.inv_peak_scale = inv_peak_scale;
+        fold.hold_invisible_means = persistent_growth();
         fold.n_primitives = n;
         out.next_blend_peak_scale = next_scale;
         out.fold_prepared = true;
@@ -947,8 +951,7 @@ namespace lfs::training {
             noise.vis_count = info.ptr<float>() + 2 * n;
             noise.frozen_mask = fold.frozen_mask;
             noise.frozen_mask_size = fold.frozen_n;
-            noise.seed = static_cast<uint64_t>(
-                std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            noise.seed = (uint64_t{1} << 32) + static_cast<uint64_t>(backward_iter + 1);
             out.noise_prepared = true;
         }
         out.frozen_mask_keepalive = std::move(frozen_mask);
@@ -1032,7 +1035,16 @@ namespace lfs::training {
         if (_params) {
             const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
             ensure_max_screen_share_shape(*_splat_data, n, cap);
-            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            const float limit = _params->max_screen_share;
+            if (_optimizer && !_params->gut && persistent_growth() && _splat_data->_max_screen_share.is_valid() &&
+                screen_share_cap_active(limit) && _projection_limit < limit) {
+                // Use the midpoint in the hinge's log domain. Enforcing the
+                // linearization bound alone can strip useful depth coverage.
+                _optimizer->set_screen_share_cap(_splat_data->_max_screen_share.ptr<float>(), static_cast<int>(n),
+                                                 std::sqrt(_projection_limit * limit), _params->screen_share_penalty);
+            } else {
+                publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            }
             if (_optimizer) {
                 _optimizer->set_collect_projected_screen_share(
                     _params->gut && screen_share_cap_active(_params->max_screen_share));
@@ -1137,7 +1149,62 @@ namespace lfs::training {
         const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
         if (iter == static_cast<int>(_params->stop_refine)) {
-            prune_at_step(iter, /*flush_peaks=*/true);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
+            SizeBucketedPool::instance().trim_exact_cache();
+            flush_blend_peak_scale();
+            const cudaStream_t cur_stream = getCurrentCUDAStream();
+            if (_refine_weight_max.is_valid())
+                _refine_weight_max.sync_to_stream(cur_stream);
+            if (_splat_data->_densification_info.is_valid())
+                _splat_data->_densification_info.sync_to_stream(cur_stream);
+            if (_exchange_window_views.is_valid())
+                _exchange_window_views.sync_to_stream(cur_stream);
+            if (_renders.is_valid())
+                _renders.sync_to_stream(cur_stream);
+            if (_splat_data->_max_screen_share.is_valid() &&
+                _splat_data->_max_screen_share.numel() > 0) {
+                LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
+                                   "wait fused adam before stop_refine mutate");
+            }
+            const size_t n_stop = static_cast<size_t>(_splat_data->size());
+            if (!already_folded_sparse && n_stop > 0 &&
+                _splat_data->_densification_info.is_valid() &&
+                _splat_data->_densification_info.ndim() == 2 &&
+                _splat_data->_densification_info.shape()[0] >= densification_row_count() &&
+                _splat_data->_densification_info.shape()[1] == n_stop &&
+                _refine_weight_max.is_valid() && _refine_weight_max.numel() == n_stop) {
+                fold_step_error(iter);
+                zero_frozen_scores_inplace(*_splat_data, _refine_weight_max);
+                auto vis = visibility_accumulator();
+                zero_frozen_scores_inplace(*_splat_data, vis);
+            }
+            if (!already_folded_sparse && peak_rows_on()) {
+                fold_blend_peak();
+            }
+            const size_t pruned_at_stop = prune_at_step(iter, /*flush_peaks=*/true);
+            // Perform one final validated replacement-only refill before discarding
+            // peak and coverage evidence so reclaimed or preexisting free slots are
+            // refilled into high-need visible surfaces instead of staying empty in polish.
+            if (iter > static_cast<int>(_params->start_refine) &&
+                n_stop > 0 &&
+                _refine_weight_max.is_valid() && _refine_weight_max.numel() == n_stop &&
+                _splat_data->_densification_info.is_valid() &&
+                _splat_data->_densification_info.ndim() == 2 &&
+                _splat_data->_densification_info.shape()[0] >= densification_row_count() &&
+                _splat_data->_densification_info.shape()[1] == n_stop &&
+                (pruned_at_stop > 0 || trainable_free_count() > 0)) {
+                if (persistent_growth() && _opportunity_error.is_valid() &&
+                    _opportunity_error.numel() == n_stop) {
+                    update_exchange_importance();
+                } else {
+                    average_refine_error_over_views();
+                }
+                (void)grow_and_split(iter, static_cast<int>(pruned_at_stop), compute_refine_candidates(),
+                                     /*exchange_quota=*/0, /*replace_only=*/true);
+                enforce_max_cap();
+                ensure_mean_step_far_mask();
+                sync_ray_depth();
+            }
             _splat_data->_densification_info = Tensor::empty({0});
             _splat_data->_max_screen_share = Tensor::empty({0});
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
@@ -1222,7 +1289,7 @@ namespace lfs::training {
     void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         flush_blend_peak_scale();
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
-                           &_free_mask, &_exchange_importance_sum, &_exchange_birth,
+                           &_free_mask, &_opportunity_error, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
                            &_planar_surfel_mask, &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
@@ -1242,17 +1309,19 @@ namespace lfs::training {
                 iter % _params->refine_every == 0);
     }
 
-    void MRNF::prune_at_step(const int iter, const bool flush_peaks) {
+    size_t MRNF::prune_at_step(const int iter, const bool flush_peaks) {
         if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
-            return;
+            return 0;
         if (flush_peaks)
             flush_blend_peak_scale();
         const lfs::core::Tensor prune_mask = build_prune_mask(iter);
         const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
+            LOG_INFO("MRNF prune at step {} removed {} rows, {} live", iter, pruned_count, active_count());
             LFS_COUNTER_ADD("strategy.mrnf.pruned", static_cast<int64_t>(pruned_count));
         }
+        return pruned_count;
     }
 
     lfs::core::Tensor MRNF::build_prune_mask(const int iter) {
@@ -1261,23 +1330,33 @@ namespace lfs::training {
         auto raw_opacities = _splat_data->opacity_raw();
         if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
             raw_opacities = raw_opacities.squeeze(-1);
+        const auto& means = _splat_data->means();
         const auto& log_scales = _splat_data->scaling_raw();
+        const auto& rotations = _splat_data->rotation_raw();
         assert(raw_opacities.numel() == n);
+        assert(means.shape()[0] == n && means.shape()[1] == 3);
         assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
-
-        auto scale_max = log_scales.max(1);
+        assert(rotations.shape()[0] == n && rotations.shape()[1] == 4);
 
         // Normal regularization intentionally flattens one axis. A thin
-        // surface still has useful extent; prune only if every axis collapses.
-        auto prune_mask = (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
-                          compute_near_zero_rotation_mask(_splat_data->rotation_raw()) |
-                          (scale_max < MRNF_LOG_MIN_SCALE_THRESHOLD);
+        // surface still has useful extent; prune only if every axis collapses
+        // or the row is non-finite / degenerate / sub-raster.
+        auto prune_mask = Tensor::empty({n}, means.device(), DataType::Bool);
+        pruning::launch_compute_mrnf_hard_invalid_mask(
+            means.ptr<float>(),
+            log_scales.ptr<float>(),
+            rotations.ptr<float>(),
+            raw_opacities.ptr<float>(),
+            prune_mask.ptr<uint8_t>(),
+            n,
+            MRNF_RAW_OPACITY_PRUNE_THRESHOLD,
+            MRNF_LOG_MIN_SCALE_THRESHOLD);
 
         // Recycle dead low-importance ghosts whose running peak blend weight stayed below
         // MRNF_GHOST_PEAK_THRESHOLD after enough rendered views (sparing newborns, occluded
-        // backing with renders < grace, and real high-peak edges/twigs). On the final polish
-        // iteration (when peak rows are freed and no newborns exist), prune any remaining
-        // sub-4% opacity ghosts directly.
+        // backing with renders < grace, and real high-peak edges/twigs). Post-freeze final
+        // polish only removes hard-invalid rows above so low-opacity backing splats are never
+        // wiped after replacement is no longer possible.
         if (iter >= MRNF_GHOST_PRUNE_START_ITER) {
             if (peak_rows_on() &&
                 _blend_peak.is_valid() && _blend_peak.numel() == n &&
@@ -1299,9 +1378,6 @@ namespace lfs::training {
                         (_renders <= 0.0f).logical_and(_raw_support_mask.logical_not());
                     prune_mask = prune_mask.logical_or(never_rendered_unsupported);
                 }
-            } else if (iter == static_cast<int>(_params->iterations) &&
-                       iter > static_cast<int>(_params->stop_refine)) {
-                prune_mask = prune_mask.logical_or(raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD);
             }
         }
 
@@ -1386,20 +1462,26 @@ namespace lfs::training {
         // Release prune_mask before grow_and_split allocates candidate/child buffers.
         prune_mask = Tensor();
 
-        // Every reader below (candidates, growth draw, NEED, refill) sees the window mean.
-        average_refine_error_over_views();
-        Tensor refine_candidates = compute_refine_candidates();
         const bool exchanging = growth_exchange_active(iter);
+        if (!exchanging || !persistent_growth())
+            average_refine_error_over_views();
         bool exchange_ready = false;
         size_t quota = 0;
         if (exchanging) {
             update_exchange_importance();
             const size_t active = active_count();
-            // Retirees count as present: their slots are refilled by this refine.
-            exchange_ready = _exchange_windows > exchange_warmup_windows() && at_cap(active + _last_retired);
+            // Compare the pre-prune live count to the previous release.
+            // Newly released slots are spent before exchanging any donors.
+            const bool full = persistent_growth()
+                                  ? active + pruned_count >= static_cast<size_t>(growth_capacity(iter - static_cast<int>(_params->refine_every)))
+                                  : at_cap(active + _last_retired);
+            exchange_ready = _exchange_windows > exchange_warmup_windows() && full;
             if (exchange_ready) {
-                // The rows this refine freed already (pruned and retired) count against the quota.
-                quota = exchange_quota(iter, active, static_cast<size_t>(pruned_count));
+                // Both rows freed on this refine and preexisting trainable free holes
+                // being refilled now count against the voluntary exchange quota.
+                const size_t freed_for_quota = std::max<size_t>(
+                    static_cast<size_t>(pruned_count), trainable_free_count());
+                quota = exchange_quota(iter, active, freed_for_quota);
             }
         } else if (_exchange_importance_sum.is_valid() ||
                    _exchange_birth.is_valid() || _exchange_view_count.is_valid() ||
@@ -1408,7 +1490,7 @@ namespace lfs::training {
         }
 
         auto growth = grow_and_split(
-            iter, pruned_count, std::move(refine_candidates),
+            iter, pruned_count, compute_refine_candidates(),
             exchanging && exchange_ready ? quota : 0);
         const size_t victims_deleted = growth.exchange_victims;
         bool blob_seeds_appended = false;
@@ -1538,6 +1620,7 @@ namespace lfs::training {
         _far_field_mask = {};
         // Invalidate the borrowed pointer before any early return.
         publish_mean_step_far_mask();
+        _projection_limit = 1.0f;
         _cam_centroid[0] = 0.0f;
         _cam_centroid[1] = 0.0f;
         _cam_centroid[2] = 0.0f;
@@ -1549,12 +1632,17 @@ namespace lfs::training {
         float sum_z = 0.0f;
         std::vector<float> positions;
         positions.reserve(n_cam * 3);
+        std::vector<float> focals;
+        focals.reserve(n_cam);
         size_t counted = 0;
         for (size_t i = 0; i < n_cam; ++i) {
             lfs::core::Camera* cam = _views->get_camera(i);
             if (!cam) {
                 continue;
             }
+            const float f = std::sqrt(cam->focal_x() * cam->focal_y());
+            if (std::isfinite(f) && f > 0.0f)
+                focals.push_back(f);
             auto pos = cam->cam_position().cpu().contiguous();
             if (!pos.is_valid() || pos.numel() < 3) {
                 continue;
@@ -1570,6 +1658,15 @@ namespace lfs::training {
             positions.push_back(p[1]);
             positions.push_back(p[2]);
             ++counted;
+        }
+        if (!focals.empty()) {
+            // Approximate one pixel of perspective linearization error by
+            // f * (sigma / distance)^2 = 1. Convert the corresponding support
+            // radius at the alpha cutoff to the screen-share convention.
+            auto mid = focals.begin() + focals.size() / 2;
+            std::nth_element(focals.begin(), mid, focals.end());
+            const float r = std::min(1.0f, std::sqrt(2.0f * std::log(255.0f) / *mid));
+            _projection_limit = r / (1.0f + std::sqrt(1.0f - r * r));
         }
         if (counted < 2) {
             return;
@@ -1684,7 +1781,8 @@ namespace lfs::training {
         int iter,
         int pruned_count,
         lfs::core::Tensor refine_candidates,
-        const size_t exchange_quota) {
+        const size_t exchange_quota,
+        const bool replace_only) {
         LOG_TIMER("MRNF::grow_and_split");
         LFS_VRAM_SCOPE("MRNF::grow_and_split");
         using namespace lfs::core;
@@ -1720,19 +1818,31 @@ namespace lfs::training {
                          vram_growth_limit(*_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
                                            _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0));
         const int cap_budget = (_params->max_cap > 0)
-                                   ? std::max(0, _params->max_cap - static_cast<int>(current_active))
+                                   ? std::max(0, growth_capacity(iter) - static_cast<int>(current_active))
                                    : INT_MAX;
         const int physical_budget = std::min(cap_budget, static_cast<int>(vram_budget));
-        const int exchange_extra = static_cast<int>(std::min(
-            exchange_quota,
-            static_cast<size_t>(INT_MAX - physical_budget)));
+        const int exchange_extra = replace_only
+                                       ? 0
+                                       : static_cast<int>(std::min(
+                                             exchange_quota,
+                                             static_cast<size_t>(INT_MAX - physical_budget)));
         const int budget = physical_budget + exchange_extra;
-        const int requested_replace = std::min(pruned_count, budget);
+        // Persistent refill debt: carry preexisting trainable free slots alongside newly pruned
+        // rows so dead or suppressed holes are refilled before any append or voluntary exchange.
+        // In replace_only mode, strictly bound replacement to trainable free slots so in-place
+        // refill never appends past N or triggers compaction.
+        const size_t fillable_free = trainable_free_count();
+        const size_t raw_debt = replace_only
+                                    ? fillable_free
+                                    : std::max<size_t>(static_cast<size_t>(std::max(0, pruned_count)), fillable_free);
+        const int refill_debt = static_cast<int>(std::min<size_t>(static_cast<size_t>(INT_MAX), raw_debt));
+        const int requested_replace = std::min(refill_debt, physical_budget);
         int n_grow = 0;
         lfs::core::Tensor above_threshold;
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        // Two independent draws per barrier. Noise and cap trimming use
+        // separate seed ranges so their order cannot change the draws.
+        const auto seed = static_cast<uint64_t>(iter) << 1;
 
         const auto edge_guidance = this->edge_guidance();
 
@@ -1785,7 +1895,7 @@ namespace lfs::training {
             }
         }
 
-        if (iter < static_cast<int>(_params->grow_until_iter)) {
+        if (!replace_only && iter < static_cast<int>(_params->grow_until_iter)) {
             above_threshold = refine_candidates;
             n_grow = std::max(0, desired_total - actual_replace);
             // Every exchanged slot goes to growth, also when the error-driven demand is smaller.
@@ -1943,9 +2053,9 @@ namespace lfs::training {
         constexpr std::size_t CHILD_CHUNK_BYTES = 16ull << 20;
         const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float) +
                                             (_temporal_motion ? 2 * sizeof(TemporalMotion) : 0);
-        // One rule per refine: refills and growth alike split at the cap. Retirees freed by
-        // this refine count as present: their slots are refilled now.
-        const bool split_at_cap = at_cap(current_active + _last_retired);
+        // One rule per refine: refills and growth alike split at the cap. Free and retired slots
+        // count as present because they are being refilled back into the live budget now.
+        const bool split_at_cap = at_cap(current_active + std::max(_last_retired, fillable_free));
         const auto [reused, n_append] = split_parents_into_children(
             split_indices, std::max<std::size_t>(1, CHILD_CHUNK_BYTES / child_row_bytes), split_at_cap);
 
@@ -2105,7 +2215,7 @@ namespace lfs::training {
         using namespace lfs::core;
 
         const auto& raw_opacities = _splat_data->opacity_raw();
-        const auto visibility = visibility_accumulator();
+        const auto visibility = growth_visibility();
         assert(raw_opacities.is_contiguous() && raw_opacities.numel() == n);
         assert(visibility.ndim() == 1 && visibility.numel() == n);
         assert(!active_mask.is_valid() || (active_mask.ndim() == 1 && active_mask.numel() == n));
@@ -2128,8 +2238,8 @@ namespace lfs::training {
         auto candidate_weights = apply_crop_damping_to_scores(*_optimizer, _refine_weight_max);
         // Growth draws in proportion to the compressed score, so every splat with any score is a
         // candidate and zero-score splats never grow.
-        return (candidate_weights > 0.0f) &&
-               (visibility_accumulator() > 0.0f);
+        const auto visibility = growth_visibility();
+        return (candidate_weights > 0.0f) && (visibility > 0.0f);
     }
 
     void MRNF::compact_splats(const lfs::core::Tensor& keep_mask) {
@@ -2415,6 +2525,8 @@ namespace lfs::training {
         if (!exchange_state_aligned) {
             reset_exchange_state();
         } else if (has_exchange_state) {
+            if (_opportunity_error.is_valid())
+                compact(_opportunity_error);
             compact(_exchange_importance_sum);
             if (_exchange_view_count.is_valid())
                 compact(_exchange_view_count);
@@ -2449,8 +2561,7 @@ namespace lfs::training {
 
         const float lr_mean = static_cast<float>(_optimizer->get_param_lr(ParamType::Means));
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto seed = (uint64_t{1} << 32) + static_cast<uint64_t>(iter);
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
         auto vis = visibility_accumulator();
         if (vis.is_valid()) {
@@ -2567,8 +2678,7 @@ namespace lfs::training {
             opacities = opacities.squeeze(-1);
         opacities = apply_crop_damping_to_scores(*_optimizer, opacities);
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto seed = (uint64_t{2} << 32) + n;
 
         auto keep_mask = Tensor::zeros_bool({n}, opacities.device());
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, opacities.device());
@@ -2621,6 +2731,23 @@ namespace lfs::training {
 
         const auto active_region = _free_mask.slice(0, 0, current_size);
         return active_region.count_nonzero();
+    }
+
+    size_t MRNF::trainable_free_count() const {
+        if (!_free_mask.is_valid()) {
+            return 0;
+        }
+
+        const size_t current_size = static_cast<size_t>(_splat_data->size());
+        if (current_size == 0)
+            return 0;
+
+        auto free_region = _free_mask.slice(0, 0, current_size);
+        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_region.device());
+            frozen_mask.is_valid()) {
+            return free_region.logical_and(frozen_mask.logical_not()).count_nonzero();
+        }
+        return free_region.count_nonzero();
     }
 
     lfs::core::Tensor MRNF::get_active_indices() const {
@@ -2733,9 +2860,22 @@ namespace lfs::training {
             }
         }
 
-        // Zero residual grads so the post-densify Adam step does not use
-        // previous-occupant / pre-split gradients on rewritten rows.
+        // Reset all six packed joint Adam groups and zero residual grads so reused slots
+        // never inherit stale moments or pre-split gradients from prior occupants.
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, target_indices);
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, target_indices);
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, target_indices, layout_rest);
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, target_indices);
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, target_indices);
+        reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, target_indices);
         zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
+        for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
+            if (rows->is_valid() && rows->numel() == current_size) {
+                rows->index_put_(
+                    target_indices,
+                    Tensor::zeros({static_cast<size_t>(slots_to_fill)}, rows->device()));
+            }
+        }
         if (_ray_depth_state.is_valid())
             _ray_depth_state.index_put_(
                 target_indices,
@@ -2970,6 +3110,8 @@ namespace lfs::training {
                 _planar_surfel_mask.dtype() == DataType::Bool) {
                 _planar_surfel_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
             }
+            if (_opportunity_error.is_valid() && _opportunity_error.numel() == n)
+                _opportunity_error.index_put_(idx, Tensor::zeros({cnt}, dev));
             if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
                 _exchange_birth.index_put_(
                     idx, Tensor::full({cnt}, static_cast<float>(_exchange_windows), dev));
@@ -3323,8 +3465,8 @@ namespace lfs::training {
         }
     }
 
-    // Opacity and color keep fitting per-view detail after growth ends; decaying
-    // their rates from there to the last iteration stops that memorization.
+    // After growth ends, smoothly cosine-anneal scaling, rotation, opacity, and color
+    // rates to late_lr_anneal so splats settle cleanly without per-view memorization.
     void MRNF::apply_late_lr_anneal(const int iter) {
         const int start = static_cast<int>(_params->grow_until_iter);
         const int end = static_cast<int>(_params->iterations);
@@ -3332,7 +3474,11 @@ namespace lfs::training {
             return;
         assert(_params->shs_lr > 0.0f && _params->late_lr_anneal > 0.0f && _params->late_lr_anneal <= 1.0f);
         const double progress = std::min(1.0, static_cast<double>(iter - start) / static_cast<double>(end - start));
-        const double factor = std::pow(static_cast<double>(_params->late_lr_anneal), progress);
+        constexpr double pi = 3.14159265358979323846;
+        const double min_factor = static_cast<double>(_params->late_lr_anneal);
+        const double factor = min_factor + (1.0 - min_factor) * 0.5 * (1.0 + std::cos(pi * progress));
+        _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current * factor);
+        _optimizer->set_param_lr(ParamType::Rotation, static_cast<double>(_params->rotation_lr) * factor);
         _optimizer->set_param_lr(ParamType::Opacity, static_cast<double>(_params->opacity_lr) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
         _optimizer->set_param_lr(ParamType::ShN, static_cast<double>(_params->shs_lr / 20.0f) * factor);
@@ -3394,7 +3540,7 @@ namespace lfs::training {
         constexpr uint32_t LFS_VERSION = 3;
         constexpr uint32_t LFS_MAX_VERSION = 4;
         // Later versions may append fields; a reader takes the ones it knows.
-        constexpr uint32_t TRAILING_STATE_VERSION = 1;
+        constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3430,8 +3576,15 @@ namespace lfs::training {
     }
 
     void MRNF::serialize_trailing_state(std::ostream& os) const {
-        os.write(reinterpret_cast<const char*>(&TRAILING_STATE_VERSION), sizeof(TRAILING_STATE_VERSION));
+        const uint32_t version = _opportunity_error.is_valid() ? OPPORTUNITY_STATE_VERSION : 1;
+        os.write(reinterpret_cast<const char*>(&version), sizeof(version));
         write_peak_state(os);
+        if (version >= OPPORTUNITY_STATE_VERSION) {
+            const uint64_t initial = _initial_active;
+            os.write(reinterpret_cast<const char*>(&initial), sizeof(initial));
+            os.write(reinterpret_cast<const char*>(&_exchange_windows), sizeof(_exchange_windows));
+            os << _opportunity_error << _exchange_importance_sum << _exchange_view_count << _exchange_birth;
+        }
     }
 
     void MRNF::deserialize_trailing_state(std::istream& is) {
@@ -3440,6 +3593,23 @@ namespace lfs::training {
         if (version == 0)
             throw std::runtime_error("Invalid MRNF trailing state: version 0");
         read_peak_state(is);
+        if (version >= OPPORTUNITY_STATE_VERSION) {
+            using namespace lfs::core;
+            uint64_t initial = 0;
+            serialization_detail::read_exact(is, &initial, sizeof(initial), "MRNF initial population");
+            serialization_detail::read_exact(is, &_exchange_windows, sizeof(_exchange_windows), "MRNF window count");
+            if (_exchange_windows <= 0 || _exchange_windows > INT_MAX / 2 || initial > INT_MAX)
+                throw std::runtime_error("Invalid MRNF growth counters");
+            _initial_active = initial;
+            for (auto* rows : {&_opportunity_error, &_exchange_importance_sum, &_exchange_view_count, &_exchange_birth}) {
+                is >> *rows;
+                if (!rows->is_valid() || rows->ndim() != 1 || rows->numel() != _splat_data->size() ||
+                    rows->dtype() != DataType::Float32)
+                    throw std::runtime_error("Invalid MRNF growth evidence");
+                if (rows->device() != Device::CUDA)
+                    *rows = rows->cuda();
+            }
+        }
     }
 
     void MRNF::write_peak_state(std::ostream& os) const {
@@ -3518,7 +3688,7 @@ namespace lfs::training {
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;
         _edge_view_scores_clean = false;
-        // Growth exchange importance is transient: after a resume it warms up again.
+        // The optional trailing block restores completed opportunity windows.
         reset_exchange_state();
         uint32_t magic = 0, version = 0;
         lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "MRNF magic");
@@ -3674,6 +3844,14 @@ namespace lfs::training {
         std::swap(_edge_view_scores_clean, source._edge_view_scores_clean);
         std::swap(_free_mask, source._free_mask);
         reset_exchange_state();
+        std::swap(_initial_active, source._initial_active);
+        if (source._opportunity_error.is_valid() && persistent_growth()) {
+            std::swap(_exchange_windows, source._exchange_windows);
+            std::swap(_opportunity_error, source._opportunity_error);
+            std::swap(_exchange_importance_sum, source._exchange_importance_sum);
+            std::swap(_exchange_view_count, source._exchange_view_count);
+            std::swap(_exchange_birth, source._exchange_birth);
+        }
         std::swap(_far_field_mask, source._far_field_mask);
         std::swap(_planar_surfel_mask, source._planar_surfel_mask);
         std::swap(_cam_centroid, source._cam_centroid);
@@ -3702,12 +3880,13 @@ namespace lfs::training {
     }
 
     void MRNF::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
+        const bool was_persistent = persistent_growth();
         const bool renderer_changed = _params && _params->gut != params.gut;
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(resolved_params, _splat_data));
-        if (renderer_changed)
+        if (renderer_changed || was_persistent != persistent_growth())
             reset_exchange_state();
         if ((support_changed || renderer_changed) && params.gut && params.opacity_decay_rendered_only)
             LOG_INFO("opacity_decay_rendered_only has no effect with GUT");

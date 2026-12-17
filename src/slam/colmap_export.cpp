@@ -24,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <glm/gtc/quaternion.hpp>
 #include <io/atomic_output.hpp>
 #include <io/cache_image_loader.hpp>
@@ -33,6 +34,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <tbb/blocked_range.h>
@@ -211,6 +213,8 @@ namespace lfs::slam {
             std::array<double, 3> xyz{};
             std::array<float, 3> normal{};
             bool has_normal = false;
+            float reflectivity = 0.0f;
+            bool has_reflectivity = false;
             std::array<uint8_t, 3> rgb{166, 166, 166};
         };
 
@@ -500,17 +504,22 @@ namespace lfs::slam {
 
         void savePointCloudPly(const std::filesystem::path& path,
                                const std::vector<ColmapPoint3D>& points,
-                               const bool include_normals) {
+                               const bool include_normals,
+                               const bool include_reflectivity = false) {
             const size_t n = points.size();
             auto means = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
             auto colors = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::UInt8);
             core::Tensor normals;
             if (include_normals)
                 normals = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
+            core::Tensor reflectivity;
+            if (include_reflectivity)
+                reflectivity = core::Tensor::empty({n}, core::Device::CPU, core::DataType::Float32);
 
             float* m_ptr = means.ptr<float>();
             uint8_t* c_ptr = colors.ptr<uint8_t>();
             float* n_ptr = include_normals ? normals.ptr<float>() : nullptr;
+            float* r_ptr = include_reflectivity ? reflectivity.ptr<float>() : nullptr;
             for (size_t i = 0; i < n; ++i) {
                 const auto& pt = points[i];
                 m_ptr[3 * i + 0] = static_cast<float>(pt.xyz[0]);
@@ -524,11 +533,16 @@ namespace lfs::slam {
                     n_ptr[3 * i + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
                     n_ptr[3 * i + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
                 }
+                if (r_ptr) {
+                    r_ptr[i] = pt.has_reflectivity ? pt.reflectivity : 0.0f;
+                }
             }
 
             core::PointCloud pc(std::move(means), std::move(colors));
             if (include_normals)
                 pc.normals = std::move(normals);
+            if (include_reflectivity)
+                pc.reflectivity = std::move(reflectivity);
             const auto res = io::save_ply(pc, io::PlySaveOptions{.output_path = path, .binary = true});
             if (!res)
                 throw std::runtime_error(res.error().format());
@@ -1295,18 +1309,20 @@ namespace lfs::slam {
         }
         const bool has_video_source = !state.source_video_path.empty() || !state.source_video_paths.empty();
         const bool is_video_capture = has_video_source && tracked_duration_sec > 0.5;
-        const float export_fps = std::clamp(options.default_export_fps, 0.25f, 30.0f);
-        constexpr size_t kAutoMaxVideoFrames = 300;
+        const bool explicit_fps = std::isfinite(options.target_export_fps) && options.target_export_fps > 0.0f;
+        const float export_fps = explicit_fps
+                                     ? std::clamp(options.target_export_fps, 0.1f, 30.0f)
+                                     : std::clamp(options.default_export_fps, 0.1f, 30.0f);
         size_t auto_target = 0;
         if (is_video_capture && units.size() > 2) {
             const double raw_count = std::max(2.0, std::round(tracked_duration_sec * double(export_fps)));
-            const size_t capped = std::min<size_t>(static_cast<size_t>(raw_count), kAutoMaxVideoFrames);
             auto_target = std::clamp<size_t>(
-                capped,
+                static_cast<size_t>(raw_count),
                 std::min<size_t>(units.size(), 2),
                 units.size());
         }
         proposal.auto_target_frames = auto_target;
+        proposal.tracked_duration_sec = is_video_capture ? tracked_duration_sec : 0.0;
 
         if (!options.enabled || units.size() <= 2) {
             proposal.proposed_keyframes = units.size();
@@ -1744,16 +1760,19 @@ namespace lfs::slam {
                 // their full ~240-view Auto budget; scale ref_spacing by 0.55 so target spacing lands
                 // comfortably below the 70% Auto overlap cutoff (~40%) while stationary pauses (~100%)
                 // still terminate immediately.
-                const float eff_path = std::min(path_len, 10.0f * scene_radius);
+                const float min_spacing_ratio = std::min(0.004f, 0.5f / std::max<float>(float(desired_budget), 1.0f));
                 const float ref_spacing = std::max({
-                    0.55f * eff_path / std::max<float>(float(desired_budget), 1.0f),
-                    scene_radius * 0.004f,
+                    0.55f * path_len / std::max<float>(float(desired_budget), 1.0f),
+                    scene_radius * min_spacing_ratio,
                     1e-5f,
                 });
-                const float cutoff_dist_sq = (6.0f * ref_spacing) * (6.0f * ref_spacing);
+                const float cutoff_dist = 6.0f * ref_spacing;
+                const float cutoff_dist_sq = cutoff_dist * cutoff_dist;
 
                 std::vector<SpatialCameraSnapshot> cams;
+                std::vector<float> base_bonus;
                 cams.reserve(sharp_count);
+                base_bonus.reserve(sharp_count);
                 size_t seed = 0;
                 float best_seed_score = -1.0f;
                 for (size_t i = 0; i < sharp_count; ++i) {
@@ -1761,6 +1780,8 @@ namespace lfs::slam {
                     const auto& u = units[ui];
                     cams.push_back(u.spatial);
                     const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
+                    const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
+                    base_bonus.push_back(6.0f * norm_s + kf_bonus);
                     const float seed_score = norm_s + (u.is_keyframe ? 0.02f : 0.0f);
                     if (seed_score > best_seed_score) {
                         best_seed_score = seed_score;
@@ -1774,53 +1795,123 @@ namespace lfs::slam {
                 budgeted.reserve(desired_budget);
                 const float auto_stop_overlap = std::clamp(options.max_overlap_pct, 1.0f, 100.0f);
 
-                auto add_choice = [&](size_t idx) {
-                    chosen[idx] = 1;
-                    budgeted.push_back(sharp_unit_indices[idx]);
-                    const auto& ci = cams[idx];
-                    if (!ci.pose_valid)
-                        return;
-                    for (size_t j = 0; j < sharp_count; ++j) {
+                if (sharp_count > 1024) {
+                    // Spatial hash grid + lazy min-heap keeps live scrubbing < 15 ms on 20k+ frame captures.
+                    using GridCell = core::camera_selection::CameraSelectionGridCell;
+                    using GridHash = core::camera_selection::CameraSelectionGridCellHash;
+                    const float cell_size = std::max(cutoff_dist, 1e-5f);
+                    const auto cell_for = [cell_size](const glm::vec3& pt) {
+                        return GridCell{
+                            static_cast<int>(std::floor(pt.x / cell_size)),
+                            static_cast<int>(std::floor(pt.y / cell_size)),
+                            static_cast<int>(std::floor(pt.z / cell_size))};
+                    };
+                    std::unordered_map<GridCell, std::vector<size_t>, GridHash> grid;
+                    grid.reserve(sharp_count);
+                    for (size_t i = 0; i < sharp_count; ++i) {
+                        if (cams[i].pose_valid)
+                            grid[cell_for(cams[i].center)].push_back(i);
+                        else
+                            max_ov[i] = 100.0f;
+                    }
+                    struct HeapEntry {
+                        float cost;
+                        size_t idx;
+                        bool operator>(const HeapEntry& o) const {
+                            return cost != o.cost ? (cost > o.cost) : (idx > o.idx);
+                        }
+                    };
+                    std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> heap;
+                    for (size_t i = 0; i < sharp_count; ++i)
+                        heap.push({max_ov[i] - base_bonus[i], i});
+
+                    auto add_choice_fast = [&](size_t idx) {
+                        chosen[idx] = 1;
+                        budgeted.push_back(sharp_unit_indices[idx]);
+                        const auto& ci = cams[idx];
+                        if (!ci.pose_valid)
+                            return;
+                        const auto c0 = cell_for(ci.center);
+                        for (int dx = -1; dx <= 1; ++dx)
+                            for (int dy = -1; dy <= 1; ++dy)
+                                for (int dz = -1; dz <= 1; ++dz) {
+                                    const auto it = grid.find({c0.x + dx, c0.y + dy, c0.z + dz});
+                                    if (it == grid.end())
+                                        continue;
+                                    for (const size_t j : it->second) {
+                                        if (chosen[j])
+                                            continue;
+                                        const glm::vec3 d = cams[j].center - ci.center;
+                                        if (glm::dot(d, d) > cutoff_dist_sq)
+                                            continue;
+                                        const float ov = core::camera_selection::camera_selection_overlap(cams[j], ci, ref_spacing);
+                                        if (ov > max_ov[j]) {
+                                            max_ov[j] = ov;
+                                            heap.push({max_ov[j] - base_bonus[j], j});
+                                        }
+                                    }
+                                }
+                    };
+
+                    add_choice_fast(seed);
+                    while (budgeted.size() < desired_budget && !heap.empty()) {
+                        const auto top = heap.top();
+                        heap.pop();
+                        const size_t j = top.idx;
                         if (chosen[j])
                             continue;
-                        const auto& cj = cams[j];
-                        if (!cj.pose_valid) {
-                            max_ov[j] = 100.0f;
+                        const float cur_cost = max_ov[j] - base_bonus[j];
+                        if (top.cost + 1e-5f < cur_cost)
                             continue;
-                        }
-                        const glm::vec3 d = cj.center - ci.center;
-                        const float d2 = glm::dot(d, d);
-                        if (d2 > cutoff_dist_sq && max_ov[j] >= 6.0f)
-                            continue;
-                        const float ov = core::camera_selection::camera_selection_overlap(cj, ci, ref_spacing);
-                        if (ov > max_ov[j])
-                            max_ov[j] = ov;
+                        if (!explicit_target && budgeted.size() >= 2 && max_ov[j] >= auto_stop_overlap)
+                            break;
+                        add_choice_fast(j);
                     }
-                };
-                add_choice(seed);
-                while (budgeted.size() < desired_budget) {
-                    size_t best_j = sharp_count;
-                    float best_cost = std::numeric_limits<float>::infinity();
-                    for (size_t j = 0; j < sharp_count; ++j) {
-                        if (chosen[j])
-                            continue;
-                        const size_t ui = sharp_unit_indices[j];
-                        const auto& u = units[ui];
-                        const float norm_s = std::clamp(local_sharpness_ratio(ui), 0.0f, 1.5f) / 1.5f;
-                        const float kf_bonus = u.is_keyframe ? 0.15f : 0.0f;
-                        const float cost = max_ov[j] - 6.0f * norm_s - kf_bonus;
-                        if (cost < best_cost) {
-                            best_cost = cost;
-                            best_j = j;
+                } else {
+                    auto add_choice = [&](size_t idx) {
+                        chosen[idx] = 1;
+                        budgeted.push_back(sharp_unit_indices[idx]);
+                        const auto& ci = cams[idx];
+                        if (!ci.pose_valid)
+                            return;
+                        for (size_t j = 0; j < sharp_count; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const auto& cj = cams[j];
+                            if (!cj.pose_valid) {
+                                max_ov[j] = 100.0f;
+                                continue;
+                            }
+                            const glm::vec3 d = cj.center - ci.center;
+                            const float d2 = glm::dot(d, d);
+                            if (d2 > cutoff_dist_sq && max_ov[j] >= 6.0f)
+                                continue;
+                            const float ov = core::camera_selection::camera_selection_overlap(cj, ci, ref_spacing);
+                            if (ov > max_ov[j])
+                                max_ov[j] = ov;
                         }
+                    };
+                    add_choice(seed);
+                    while (budgeted.size() < desired_budget) {
+                        size_t best_j = sharp_count;
+                        float best_cost = std::numeric_limits<float>::infinity();
+                        for (size_t j = 0; j < sharp_count; ++j) {
+                            if (chosen[j])
+                                continue;
+                            const float cost = max_ov[j] - base_bonus[j];
+                            if (cost < best_cost) {
+                                best_cost = cost;
+                                best_j = j;
+                            }
+                        }
+                        if (best_j == sharp_count)
+                            break;
+                        // In Auto or explicit-FPS mode (no explicit hard count), stop adding redundant frames once every
+                        // remaining view already exceeds the user's max_overlap_pct threshold.
+                        if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
+                            break;
+                        add_choice(best_j);
                     }
-                    if (best_j == sharp_count)
-                        break;
-                    // In Auto mode (no explicit count), stop adding redundant frames once every
-                    // remaining view already exceeds the user's max_overlap_pct threshold.
-                    if (!explicit_target && budgeted.size() >= 2 && max_ov[best_j] >= auto_stop_overlap)
-                        break;
-                    add_choice(best_j);
                 }
                 selected_unit_indices = std::move(budgeted);
             } else {
@@ -2529,7 +2620,9 @@ namespace lfs::slam {
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
+        const core::Tensor& raw_reflectivity = use_depth ? state.depth_reflectivity : core::Tensor{};
         bool exported_any_normals = false;
+        bool exported_any_reflectivity = false;
 
         // Compute exported camera bounding centroid & span to reject distant sky/air floaters.
         glm::dvec3 cam_centroid(0.0);
@@ -2566,6 +2659,15 @@ namespace lfs::slam {
                                       raw_normals.shape()[0] == total && raw_normals.shape()[1] == 3 &&
                                       raw_normals.dtype() == core::DataType::Float32;
             const auto normals_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
+            const bool have_reflectivity = raw_reflectivity.is_valid() && raw_reflectivity.ndim() == 1 &&
+                                           raw_reflectivity.shape()[0] == total &&
+                                           (raw_reflectivity.dtype() == core::DataType::Float32 ||
+                                            raw_reflectivity.dtype() == core::DataType::UInt8);
+            const auto refl_cpu = have_reflectivity ? raw_reflectivity.cpu().contiguous() : core::Tensor{};
+            const float* r_f32 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::Float32) ? refl_cpu.ptr<float>() : nullptr;
+            const uint8_t* r_u8 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::UInt8) ? refl_cpu.ptr<uint8_t>() : nullptr;
             const size_t effective_max_points = max_points;
             const bool points_f32 = points_cpu.dtype() == core::DataType::Float32;
             const bool colors_f32 = have_colors && colors_cpu.dtype() == core::DataType::Float32;
@@ -2657,6 +2759,18 @@ namespace lfs::slam {
                                 exported_any_normals = true;
                             }
                         }
+                    }
+                    if (r_f32) {
+                        const float rv = r_f32[idx];
+                        if (std::isfinite(rv)) {
+                            pt.reflectivity = std::clamp(rv, 0.0f, 1.0f);
+                            pt.has_reflectivity = true;
+                            exported_any_reflectivity = true;
+                        }
+                    } else if (r_u8) {
+                        pt.reflectivity = static_cast<float>(r_u8[idx]) * (1.0f / 255.0f);
+                        pt.has_reflectivity = true;
+                        exported_any_reflectivity = true;
                     }
                     if (c_f32) {
                         for (int ch = 0; ch < 3; ++ch) {
@@ -2965,8 +3079,9 @@ namespace lfs::slam {
             io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
         }
 
-        if (!exported_points.empty() && exported_any_normals) {
-            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, true);
+        if (!exported_points.empty() && (exported_any_normals || exported_any_reflectivity)) {
+            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, exported_any_normals,
+                              exported_any_reflectivity);
         }
 
         // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
@@ -3904,6 +4019,7 @@ namespace lfs::slam {
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;
+        const core::Tensor& raw_reflectivity = use_depth ? state.depth_reflectivity : core::Tensor{};
         const core::Tensor& raw_tracks = use_depth ? core::Tensor{} : state.point_track_lengths;
         const core::Tensor& raw_parallax = use_depth ? core::Tensor{} : state.point_parallax_deg;
 
@@ -3925,6 +4041,16 @@ namespace lfs::slam {
                                       raw_normals.dtype() == core::DataType::Float32;
             const auto nrms_cpu = have_normals ? raw_normals.cpu().contiguous() : core::Tensor{};
             const float* n_f32 = have_normals ? nrms_cpu.ptr<float>() : nullptr;
+
+            const bool have_reflectivity = raw_reflectivity.is_valid() && raw_reflectivity.ndim() == 1 &&
+                                           raw_reflectivity.shape()[0] == n_pts &&
+                                           (raw_reflectivity.dtype() == core::DataType::Float32 ||
+                                            raw_reflectivity.dtype() == core::DataType::UInt8);
+            const auto refl_cpu = have_reflectivity ? raw_reflectivity.cpu().contiguous() : core::Tensor{};
+            const float* r_f32 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::Float32) ? refl_cpu.ptr<float>() : nullptr;
+            const uint8_t* r_u8 =
+                (have_reflectivity && refl_cpu.dtype() == core::DataType::UInt8) ? refl_cpu.ptr<uint8_t>() : nullptr;
 
             const bool have_tracks = raw_tracks.is_valid() && raw_tracks.ndim() == 1 &&
                                      raw_tracks.shape()[0] == n_pts &&
@@ -3970,6 +4096,7 @@ namespace lfs::slam {
             candidates.reserve(n_pts);
             confidence_boost.reserve(n_pts);
             bool any_normals = false;
+            bool any_reflectivity = false;
             for (size_t idx = 0; idx < n_pts; ++idx) {
                 const float rx = p_ptr[3 * idx + 0];
                 const float ry = p_ptr[3 * idx + 1];
@@ -4000,6 +4127,18 @@ namespace lfs::slam {
                             any_normals = true;
                         }
                     }
+                }
+                if (r_f32) {
+                    const float rv = r_f32[idx];
+                    if (std::isfinite(rv)) {
+                        pt.reflectivity = std::clamp(rv, 0.0f, 1.0f);
+                        pt.has_reflectivity = true;
+                        any_reflectivity = true;
+                    }
+                } else if (r_u8) {
+                    pt.reflectivity = static_cast<float>(r_u8[idx]) * (1.0f / 255.0f);
+                    pt.has_reflectivity = true;
+                    any_reflectivity = true;
                 }
                 if (c_f32) {
                     for (int ch = 0; ch < 3; ++ch) {
@@ -4279,9 +4418,12 @@ namespace lfs::slam {
                 pc->colors = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::UInt8);
                 if (any_normals)
                     pc->normals = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
+                if (any_reflectivity)
+                    pc->reflectivity = core::Tensor::empty({m}, core::Device::CPU, core::DataType::Float32);
                 float* mp = pc->means.ptr<float>();
                 uint8_t* cp = pc->colors.ptr<uint8_t>();
                 float* np = any_normals ? pc->normals.ptr<float>() : nullptr;
+                float* rp = any_reflectivity ? pc->reflectivity.ptr<float>() : nullptr;
                 for (size_t k = 0; k < m; ++k) {
                     const auto& pt = selected[k];
                     mp[3 * k + 0] = static_cast<float>(pt.xyz[0]);
@@ -4294,6 +4436,9 @@ namespace lfs::slam {
                         np[3 * k + 0] = pt.has_normal ? pt.normal[0] : 0.0f;
                         np[3 * k + 1] = pt.has_normal ? pt.normal[1] : 0.0f;
                         np[3 * k + 2] = pt.has_normal ? pt.normal[2] : 0.0f;
+                    }
+                    if (rp) {
+                        rp[k] = pt.has_reflectivity ? pt.reflectivity : 0.0f;
                     }
                 }
             }
