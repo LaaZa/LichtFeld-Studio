@@ -7,6 +7,13 @@ from typing import overload
 import lichtfeld
 
 
+class OpenCancellation:
+    """Cancellation handle for opening or updating a capture source."""
+
+    def __init__(self) -> None: ...
+
+    def cancel(self) -> bool: ...
+
 class CaptureSpan:
     """Time interval in canonical capture seconds."""
 
@@ -77,6 +84,12 @@ class CaptureRange:
 
     @clip_density.setter
     def clip_density(self, arg: Sequence[tuple[int, CaptureDensityMode]], /) -> None: ...
+
+    @property
+    def clip_density_param(self) -> list[tuple[int, float]]: ...
+
+    @clip_density_param.setter
+    def clip_density_param(self, arg: Sequence[tuple[int, float]], /) -> None: ...
 
     @property
     def every_n(self) -> int: ...
@@ -158,6 +171,11 @@ class CaptureMaskSpec:
         Set static per-lens valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
 
+    def set_static_lens_unmask(self, lens: int, mask: lichtfeld.Tensor) -> None:
+        """
+        Set static per-lens erase/unmask mask (uint8 2D tensor, nonzero=erased across all frames).
+        """
+
     def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
         """Load a static per-lens valid-pixel mask image from disk."""
 
@@ -169,6 +187,8 @@ class CaptureMaskSpec:
     def clear_static_lens_mask(self, lens: int) -> None: ...
 
     def set_clip_mask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
+
+    def set_clip_unmask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
 
     def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
         """
@@ -235,12 +255,12 @@ class CaptureSource:
     @property
     def clip_count(self) -> int: ...
 
-    def without_video(self, index: int) -> CaptureSource:
+    def without_video(self, index: int, cancellation: OpenCancellation | None = None) -> CaptureSource:
         """
         Rebuild a video source without the selected clip, reusing unchanged clip metadata.
         """
 
-    def with_videos(self, paths: Sequence[str]) -> CaptureSource:
+    def with_videos(self, paths: Sequence[str], cancellation: OpenCancellation | None = None) -> CaptureSource:
         """
         Rebuild a video source with the given clip paths, reusing cached probes for unchanged clips.
         """
@@ -297,13 +317,13 @@ class CaptureSource:
     def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob: ...
 
 @overload
-def open(path: str, camera_vendor: str = 'auto') -> CaptureSource:
+def open(path: str, camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
     """
     Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.
     """
 
 @overload
-def open(paths: Sequence[str], camera_vendor: str = 'auto') -> CaptureSource:
+def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
     """
     Open multiple videos together as one unified multi-video CaptureSource.
     """

@@ -6,6 +6,7 @@
 #include "io/video/stream_display_rotation.hpp"
 #include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
+#include "rig_video.hpp"
 #include "tersus_mvp_s1.hpp"
 #include "vi_mcap.hpp"
 #include <core/event_bridge/localization_manager.hpp>
@@ -17,6 +18,7 @@
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/spherical.h>
+#include <libavutil/stereo3d.h>
 }
 
 #include <algorithm>
@@ -78,6 +80,25 @@ namespace lfs::slam {
             return input && tail == magic;
         }
 
+        std::filesystem::path splitInsvPairedPath(const std::filesystem::path& path, const std::string_view from,
+                                                  const std::string_view to) {
+            auto filename = core::path_to_utf8(path.filename());
+            const auto tag = filename.rfind(from);
+            auto extension = core::path_to_utf8(path.extension());
+            std::ranges::transform(extension, extension.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!filename.starts_with("VID_") || extension != ".insv" || tag == std::string::npos)
+                return {};
+            filename.replace(tag, from.size(), to);
+            return path.parent_path() / core::utf8_to_path(filename);
+        }
+
+        bool isSupportedSplitInsv(const InsvMetadata& metadata) {
+            if (metadata.trailer_version != 3 || !metadata.maker)
+                return false;
+            const auto& model = metadata.maker->camera_type;
+            return model == "Insta360 ONE X2" || model == "Insta360 X3";
+        }
+
         struct ReadBudget {
             std::stop_token stop;
             std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -85,8 +106,10 @@ namespace lfs::slam {
         };
     } // namespace
 
-    RecordingMetadata readRecordingMetadata(const std::filesystem::path& requested_video,
-                                            const CameraVendor vendor, const std::stop_token stop) {
+    static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
+                                                       const CameraVendor vendor, const std::stop_token stop,
+                                                       const bool assume_equirectangular,
+                                                       const bool probe_companion = false) {
         using nlohmann::json;
         cameraVendorName(vendor); // Validate before any media reads.
         std::filesystem::path video = requested_video;
@@ -183,9 +206,13 @@ namespace lfs::slam {
         if (!raw)
             throw std::bad_alloc();
         raw->interrupt_callback = {[](void* opaque) { return int(static_cast<ReadBudget*>(opaque)->interrupted()); }, &budget};
-        if (avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr) < 0) {
+        const int open_err = avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr);
+        if (open_err < 0) {
             avformat_free_context(raw);
-            throw std::runtime_error("Cannot open recording metadata");
+            char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
+            av_strerror(open_err, err_buf, sizeof(err_buf));
+            throw std::runtime_error(std::string("Cannot open video container (") + err_buf +
+                                     "): file may be corrupt, truncated, or unsupported");
         }
         const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
         std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
@@ -196,12 +223,19 @@ namespace lfs::slam {
         std::set<int> dji_tracks;
         bool has_gpmd_track = false;
         std::string spherical_projection;
+        bool spherical_stereo = false;
+        bool spherical_cropped = false;
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const auto* stream = raw->streams[i];
             if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
                 const bool camera_image = stream->codecpar->width > 0 && stream->codecpar->height > 0 &&
                                           !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
                 if (camera_image && spherical_projection.empty()) {
+                    const auto* stereo = av_packet_side_data_get(
+                        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+                        AV_PKT_DATA_STEREO3D);
+                    spherical_stereo = stereo && stereo->size >= sizeof(AVStereo3D) &&
+                                       reinterpret_cast<const AVStereo3D*>(stereo->data)->type != AV_STEREO3D_2D;
                     const AVPacketSideData* sd = av_packet_side_data_get(
                         stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
                         AV_PKT_DATA_SPHERICAL);
@@ -209,6 +243,7 @@ namespace lfs::slam {
                         const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
                         if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
                             spherical_projection = "equirectangular";
+                            spherical_cropped = sm->bound_left || sm->bound_top || sm->bound_right || sm->bound_bottom;
                         } else if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
                             spherical_projection = "equirectangular_tile";
                         } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
@@ -223,6 +258,8 @@ namespace lfs::slam {
                 io::video::VideoMetadata color;
                 io::video::readVideoHdrMetadata(stream->codecpar, color);
                 report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                if (camera_image && stream->start_time != AV_NOPTS_VALUE)
+                    report["video_tracks"].back()["start_pts"] = stream->start_time;
                 if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
                     report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].back()["display_rotation"] = rotation;
             }
@@ -233,6 +270,37 @@ namespace lfs::slam {
         }
         auto extension = video.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        // Stitched exports can retain camera metadata from the original recording.
+        // Confirm (or explicitly select) the output projection before vendor decoding.
+        if (vendor == CameraVendor::Auto && extension != ".insv" && extension != ".osv" &&
+            report["video_tracks"].size() == 1 && (!spherical_projection.empty() || assume_equirectangular)) {
+            const auto& track = report["video_tracks"][0];
+            const int width = track.at("width").get<int>();
+            const int height = track.at("height").get<int>();
+            const bool compatible = width > 0 && height > 0 && width % 2 == 0 && width / 2 == height &&
+                                    track.value("display_rotation", 0) == 0;
+            const bool tagged = !spherical_projection.empty();
+            const bool tracking = compatible && !spherical_stereo && !spherical_cropped &&
+                                  (!tagged || spherical_projection == "equirectangular");
+            if (assume_equirectangular && !tracking)
+                throw std::invalid_argument(LOC("capture.err_panorama_source"));
+            report["spherical_projection"] = tagged ? spherical_projection : "equirectangular";
+            report["equirectangular_tracking"] = tracking;
+            report["tracking_calibration_ready"] = tracking;
+            if (!tagged)
+                report["assume_equirectangular"] = true;
+            if (tracking)
+                report["status"] = LOC("status.ready");
+            else
+                report["status"] = "Stitched spherical video (" + spherical_projection +
+                                   ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
+            appendRecordingLensReport(result);
+            return result;
+        }
+        if (assume_equirectangular)
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
+        if (probe_companion)
+            return result;
         const bool insta = has_insta_trailer(video);
         if (insta && !dji_tracks.empty())
             throw std::runtime_error("Recording contains conflicting DJI and Insta360 metadata");
@@ -246,6 +314,42 @@ namespace lfs::slam {
             if (result.insta360->maker) {
                 report["product"] = result.insta360->maker->camera_type;
                 report["calibration_profiles"] = result.insta360->maker->calibration_profiles.size();
+                if (isSupportedSplitInsv(*result.insta360) && report["video_tracks"].size() == 1) {
+                    const auto& companion_path = result.split_insv_companion = potentialSplitInsvCompanionPath(video);
+                    std::error_code companion_ec;
+                    if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec) &&
+                        !has_insta_trailer(companion_path)) {
+                        auto companion = readRecordingMetadataImpl(companion_path, CameraVendor::Auto, stop, false, true);
+                        const auto& tracks = companion.report.at("video_tracks");
+                        if (tracks.size() != 1)
+                            throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
+                        auto& primary = report["video_tracks"].front();
+                        auto secondary = tracks.front();
+                        const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
+                        const double primary_duration = primary.at("duration_seconds").get<double>();
+                        const double secondary_duration = secondary.at("duration_seconds").get<double>();
+                        if (rate[0] <= 0 || rate[1] <= 0 ||
+                            primary.at("average_frame_rate") != secondary.at("average_frame_rate") ||
+                            primary.at("time_base") != secondary.at("time_base") ||
+                            primary.value("start_pts", int64_t{-1}) != 0 ||
+                            secondary.value("start_pts", int64_t{-1}) != 0 ||
+                            primary.at("width") != secondary.at("width") ||
+                            primary.at("height") != secondary.at("height") ||
+                            primary.value("display_rotation", 0) != secondary.value("display_rotation", 0) ||
+                            primary_duration <= 0 || secondary_duration <= 0 ||
+                            std::abs(primary_duration - secondary_duration) > 2.0 * rate[1] / rate[0])
+                            throw std::invalid_argument(LOC("capture.err_split_insv_mismatch"));
+                        const auto shared_duration = std::min(primary_duration, secondary_duration);
+                        primary["duration_seconds"] = shared_duration;
+                        secondary["duration_seconds"] = shared_duration;
+                        primary["source_path"] = core::path_to_utf8(video);
+                        secondary["source_path"] = core::path_to_utf8(companion_path);
+                        // The synchronized INSV pair uses the same zero-based media clock.
+                        primary["source_to_rig_offset_ns"] = 0;
+                        secondary["source_to_rig_offset_ns"] = 0;
+                        report["video_tracks"].push_back(std::move(secondary));
+                    }
+                }
             }
             report["status"] = "Insta360 lens profiles and sensor metadata loaded. Inter-lens calibration still needs validation before shared-rig tracking.";
             appendRecordingLensReport(result);
@@ -270,37 +374,30 @@ namespace lfs::slam {
                 }
             }
             if (report["video_tracks"].size() == 1) {
-                if (!spherical_projection.empty()) {
-                    report["spherical_projection"] = spherical_projection;
-                    report["tracking_calibration_ready"] = false;
-                    report["status"] = "Stitched spherical video (" + spherical_projection +
-                                       ") is not supported for pinhole tracking. Use raw dual-fisheye recordings (.insv / .osv) or perspective video.";
-                } else {
-                    const auto& track = report["video_tracks"][0];
-                    const int w = track.at("width").get<int>();
-                    const int h = track.at("height").get<int>();
-                    if (w > 0 && h > 0) {
-                        if (track.value("display_rotation", 0) == 0) {
-                            if (w % 2 == 0 && w / 2 == h)
-                                report["packed_fisheye_candidate"] = "side_by_side";
-                            else if (h % 2 == 0 && h / 2 == w)
-                                report["packed_fisheye_candidate"] = "top_bottom";
-                        }
-                        Calibration est;
-                        est.model = Calibration::Model::Pinhole;
-                        est.width = w;
-                        est.height = h;
-                        const double focal = 0.60 * std::hypot(double(w), double(h));
-                        est.fx = focal;
-                        est.fy = focal;
-                        est.cx = 0.5 * double(w);
-                        est.cy = 0.5 * double(h);
-                        est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
-                        est.centered_principal_point = true;
-                        result.tracking_calibration = est;
-                        report["tracking_calibration_ready"] = true;
-                        report["status"] = est.source;
+                const auto& track = report["video_tracks"][0];
+                const int w = track.at("width").get<int>();
+                const int h = track.at("height").get<int>();
+                if (w > 0 && h > 0) {
+                    if (track.value("display_rotation", 0) == 0) {
+                        if (w % 2 == 0 && w / 2 == h)
+                            report["packed_fisheye_candidate"] = "side_by_side";
+                        else if (h % 2 == 0 && h / 2 == w)
+                            report["packed_fisheye_candidate"] = "top_bottom";
                     }
+                    Calibration est;
+                    est.model = Calibration::Model::Pinhole;
+                    est.width = w;
+                    est.height = h;
+                    const double focal = 0.60 * std::hypot(double(w), double(h));
+                    est.fx = focal;
+                    est.fy = focal;
+                    est.cx = 0.5 * double(w);
+                    est.cy = 0.5 * double(h);
+                    est.source = "Automatic pinhole estimate (provide calibration JSON for exact intrinsics)";
+                    est.centered_principal_point = true;
+                    result.tracking_calibration = est;
+                    report["tracking_calibration_ready"] = true;
+                    report["status"] = est.source;
                 }
             }
             appendRecordingLensReport(result);
@@ -446,9 +543,99 @@ namespace lfs::slam {
         return result;
     }
 
+    std::filesystem::path potentialSplitInsvCompanionPath(const std::filesystem::path& primary) {
+        return splitInsvPairedPath(primary, "_00_", "_10_");
+    }
+
+    std::vector<std::filesystem::path> resolveRecordingVideoPaths(const std::vector<std::filesystem::path>& paths,
+                                                                  const CameraVendor vendor, const std::stop_token stop) {
+        if (vendor != CameraVendor::Auto && vendor != CameraVendor::Insta360)
+            return paths;
+        auto resolved = paths;
+        bool changed = false;
+        for (auto& path : resolved) {
+            const auto primary = splitInsvPairedPath(path, "_10_", "_00_");
+            std::error_code ec;
+            if (primary.empty() || !core::native_fs::is_regular_file(path, ec) || has_insta_trailer(path) ||
+                !has_insta_trailer(primary))
+                continue;
+            try {
+                if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true}))) {
+                    path = primary;
+                    changed = true;
+                }
+            } catch (const std::runtime_error& error) {
+                if (stop.stop_requested())
+                    throw;
+                LOG_DEBUG("Cannot identify split INSV primary '{}': {}", core::path_to_utf8(primary), error.what());
+            }
+        }
+        if (changed) {
+            std::set<std::filesystem::path> seen;
+            std::erase_if(resolved, [&](const auto& path) {
+                std::error_code ec;
+                const auto canonical = core::native_fs::weakly_canonical(path, ec);
+                return !seen.insert(ec ? path.lexically_normal() : canonical).second;
+            });
+        }
+        return resolved;
+    }
+
+    std::filesystem::path recordingTrackPath(const nlohmann::json& track, const std::filesystem::path& default_path) {
+        const auto path = track.find("source_path");
+        return path == track.end() ? default_path : core::utf8_to_path(path->get<std::string>());
+    }
+
+    std::array<size_t, 2> recordingRigTrackIndices(
+        const RecordingMetadata& metadata, const std::array<int, 2>& stream_indices) {
+        std::array<size_t, 2> indices{0, 1};
+        // Packed and split recordings can share a stream number across both lenses.
+        if (metadata.packed_fisheye || metadata.hasPairedSplitInsvTracks())
+            return indices;
+        const auto& tracks = metadata.report.at("video_tracks");
+        for (size_t lens = 0; lens < indices.size(); ++lens) {
+            const auto matched = std::find_if(tracks.begin(), tracks.end(), [&](const auto& track) {
+                return track.at("stream_index") == stream_indices[lens];
+            });
+            if (matched != tracks.end())
+                indices[lens] = static_cast<size_t>(std::distance(tracks.begin(), matched));
+        }
+        return indices;
+    }
+
+    void configureRecordingRigInputs(RigVideoOptions& options, const RecordingMetadata& metadata,
+                                     const std::filesystem::path& default_path,
+                                     const std::array<size_t, 2>& track_indices) {
+        const auto& tracks = metadata.report.at("video_tracks");
+        for (size_t lens = 0; lens < options.cameras.size(); ++lens) {
+            const auto& track = tracks.at(track_indices[lens]);
+            auto& camera = options.cameras[lens];
+            camera.path = recordingTrackPath(track, default_path);
+            camera.video_stream_index = track.at("stream_index").get<int>();
+            camera.metadata_format = RigMetadataFormat::None;
+            if (const auto offset = track.find("source_to_rig_offset_ns"); offset != track.end())
+                camera.source_to_rig_offset_ns = offset->get<int64_t>();
+        }
+        // Split INSV probing establishes a zero-based shared clock and a common
+        // duration. The reader must not decode trailing frames of either lens.
+        if (metadata.hasPairedSplitInsvTracks())
+            options.common_end_time = tracks[0].at("duration_seconds").get<double>();
+    }
+
     RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
-                                            const std::stop_token stop, const std::optional<PackedFisheyeSource> packed) {
-        auto metadata = readRecordingMetadata(video, vendor, stop);
+                                            const std::stop_token stop) {
+        return readRecordingMetadata(video, vendor, stop, std::nullopt, false);
+    }
+
+    RecordingMetadata readRecordingMetadata(const std::filesystem::path& video, const CameraVendor vendor,
+                                            const std::stop_token stop, const std::optional<PackedFisheyeSource> packed,
+                                            const bool assume_equirectangular) {
+        if (assume_equirectangular && (packed || vendor != CameraVendor::Auto || !core::native_fs::is_regular_file(video)))
+            throw std::invalid_argument(LOC("capture.err_panorama_source"));
+        const auto source = !packed && !assume_equirectangular
+                                ? resolveRecordingVideoPaths({video}, vendor, stop).front()
+                                : video;
+        auto metadata = readRecordingMetadataImpl(source, vendor, stop, assume_equirectangular);
         if (!packed)
             return metadata;
 
@@ -518,10 +705,11 @@ namespace lfs::slam {
     }
 
     RecordingMetadata readMultiVideoMetadata(
-        const std::vector<std::filesystem::path>& videos, const CameraVendor vendor, const std::stop_token stop,
+        const std::vector<std::filesystem::path>& requested_videos, const CameraVendor vendor, const std::stop_token stop,
         const std::function<RecordingMetadata(const std::filesystem::path&)>& read_clip) {
         using nlohmann::json;
         cameraVendorName(vendor);
+        const auto videos = read_clip ? requested_videos : resolveRecordingVideoPaths(requested_videos, vendor, stop);
         if (videos.empty())
             throw std::invalid_argument("Choose at least one video file");
         const auto read = [&](const std::filesystem::path& path) {
@@ -561,6 +749,8 @@ namespace lfs::slam {
                     first_skip_error = error.what();
                 continue;
             }
+            if (!clip.report.value("spherical_projection", std::string{}).empty())
+                throw std::invalid_argument(LOC("capture.err_panorama_source"));
             const auto& tracks = clip.report.contains("video_tracks") && clip.report["video_tracks"].is_array()
                                      ? clip.report["video_tracks"]
                                      : json::array();
@@ -675,10 +865,69 @@ namespace lfs::slam {
         return result;
     }
 
+    namespace {
+        std::vector<double> readPanoramaFrameTimes(const std::filesystem::path& path,
+                                                   const int video_stream,
+                                                   std::stop_token stop) {
+            const auto fail = [] {
+                return std::runtime_error(LOC("capture.err_panorama_timeline"));
+            };
+            auto* raw = avformat_alloc_context();
+            if (!raw)
+                throw std::bad_alloc();
+            raw->interrupt_callback = {[](void* opaque) {
+                                           return int(static_cast<std::stop_token*>(opaque)->stop_requested());
+                                       },
+                                       &stop};
+            if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
+                throw fail();
+            const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
+            const std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+            const auto free_packet = [](AVPacket* packet) { av_packet_free(&packet); };
+            const std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
+            if (!packet)
+                throw std::bad_alloc();
+            if (video_stream < 0 || static_cast<unsigned>(video_stream) >= raw->nb_streams)
+                throw fail();
+            for (unsigned i = 0; i < raw->nb_streams; ++i) {
+                if (i != static_cast<unsigned>(video_stream))
+                    raw->streams[i]->discard = AVDISCARD_ALL;
+            }
+            const auto* stream = raw->streams[video_stream];
+            if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->time_base.num <= 0 ||
+                stream->time_base.den <= 0)
+                throw fail();
+            const double time_base = av_q2d(stream->time_base);
+            const double start_time = stream->start_time == AV_NOPTS_VALUE ? 0.0 : stream->start_time * time_base;
+
+            std::vector<double> times;
+            int result = AVERROR_EOF;
+            while (!stop.stop_requested() && (result = av_read_frame(raw, packet.get())) >= 0) {
+                if (packet->stream_index == video_stream && !(packet->flags & AV_PKT_FLAG_DISCARD)) {
+                    if (packet->pts == AV_NOPTS_VALUE)
+                        throw fail();
+                    const double time = packet->pts * time_base - start_time;
+                    if (time >= -1e-6)
+                        times.push_back(std::max(0.0, time));
+                }
+                av_packet_unref(packet.get());
+            }
+            if (stop.stop_requested() || result != AVERROR_EOF || times.empty())
+                throw fail();
+            // The demuxer emits packets in decode order, including reordered B frames.
+            std::ranges::sort(times);
+            if (std::ranges::adjacent_find(times) != times.end())
+                throw fail();
+            return times;
+        }
+    } // namespace
+
     std::vector<ClipTimelineEntry> resolveClipTimeline(
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
-        const double fallback_fps) {
+        const double fallback_fps,
+        const std::stop_token stop,
+        const std::span<const double> panorama_frame_times) {
         std::vector<ClipTimelineEntry> entries;
         entries.reserve(clip_paths.size());
         const double safe_fallback_fps = (std::isfinite(fallback_fps) && fallback_fps > 0.0) ? fallback_fps : 30.0;
@@ -723,6 +972,16 @@ namespace lfs::slam {
                 clip_frames = tr.value("frame_count", size_t(0));
                 for (const auto& t : report.at("video_tracks"))
                     entry.stream_indices.push_back(t.value("stream_index", -1));
+            }
+            if (report.value("equirectangular_tracking", false)) {
+                if (entry.stream_indices.size() != 1)
+                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+                if (panorama_frame_times.empty())
+                    entry.frame_times = readPanoramaFrameTimes(entry.path, entry.stream_indices.front(), stop);
+                else
+                    entry.frame_times.assign(panorama_frame_times.begin(), panorama_frame_times.end());
+                clip_frames = entry.frame_times.size();
+                clip_dur = std::max(clip_dur, entry.frame_times.back());
             }
             if (clip_frames == 0 && clip_dur > 0.0 && clip_fps > 0.0)
                 clip_frames = static_cast<size_t>(std::max<double>(1.0, std::round(clip_dur * clip_fps)));

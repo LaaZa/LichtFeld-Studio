@@ -36,7 +36,7 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
+        capture=SimpleNamespace(OpenCancellation=lambda: SimpleNamespace(cancel=Mock()), CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
     )
     modules = {
         package.__name__: package,
@@ -57,6 +57,21 @@ def capture_modules():
             timeline=tl_mod,
             legacy=importlib.import_module(f"{package.__name__}.slam_panel"),
         )
+
+
+def test_close_capture_cancels_native_source_open(capture_modules):
+    from concurrent.futures import Future
+
+    ctrl = capture_modules.controller.CaptureController()
+    running = Future()
+    running.set_running_or_notify_cancel()
+    cancellation = Mock()
+    ctrl._source_open_cancel = cancellation
+    ctrl._jobs["open"] = (running,)
+    ctrl.reset()
+    cancellation.cancel.assert_called_once_with()
+    assert "open" not in ctrl._jobs
+    assert ctrl._source_open_cancel is None
 
 
 @pytest.fixture(scope="module")
@@ -158,27 +173,31 @@ def test_packed_reverse_and_return_require_confirmation_with_calibration(capture
     assert ctrl._open_source.call_args.kwargs == {"packed_layout": "", "reverse_packed_lenses": False}
 
 
-def test_packed_drop_does_not_replace_the_source(capture_modules):
+@pytest.mark.parametrize(("metadata", "error_key"), [
+    ({"packed_fisheye_layout": "top_bottom"}, "capture.packed_append_blocked"),
+    ({"equirectangular_tracking": True}, "capture.err_panorama_source"),
+])
+def test_single_video_layout_drop_does_not_replace_source(capture_modules, metadata, error_key, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = source = object()
     ctrl.source_kind = "video"
-    ctrl.metadata = {"packed_fisheye_layout": "top_bottom"}
+    ctrl.metadata = metadata
     ctrl._open_source = Mock()
 
     ctrl.open("another.mp4", append_videos=True)
 
     ctrl._open_source.assert_not_called()
     assert ctrl.source is source
-    assert ctrl.error == "capture.packed_append_blocked"
+    assert ctrl.error == error_key
 
-    # Non-video drops (e.g., MCAP) must fall through to normal source replacement instead of packed_append_blocked.
+    # Non-video drops (e.g., MCAP) must fall through to normal source replacement with the usual confirmation.
     ctrl.error = ""
     ctrl._confirm_source_change = lambda action, **_: action()
     ctrl._probe_source_folder = lambda fn, paths, cb: cb(fn(paths))
-    capture_modules.lf.slam.classify_capture_drop = Mock(return_value={
+    monkeypatch.setattr(capture_modules.lf.slam, "classify_capture_drop", Mock(return_value={
         "videos": [], "mcap": ["scan.mcap"], "image_sequences": [],
         "calibration": "", "masks": [], "is_clean_slam_drop": True,
-    })
+    }), raising=False)
     ctrl.open("scan.mcap", append_videos=True)
     ctrl._open_source.assert_called_once()
     assert ctrl.error == ""
@@ -198,6 +217,27 @@ def test_packed_layout_no_op_preserves_swap_and_normalizes_flat_reverse(capture_
     ctrl.metadata = {"packed_fisheye_layout": "", "packed_fisheye_candidate": "top_bottom", "reverse_packed_lenses": False}
     ctrl.change_packed_layout("", reverse=True)
     ctrl._confirm_source_change.assert_not_called()
+
+
+def test_untagged_panorama_layout_is_explicit_and_reversible(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": "panorama.mp4"}]
+    ctrl.metadata = {"packed_fisheye_candidate": "side_by_side"}
+    ctrl._open_source = Mock()
+    ctrl._confirm_source_change = lambda action, **_: action()
+
+    ctrl.change_packed_layout("equirectangular")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == "equirectangular"
+
+    ctrl.metadata = {"assume_equirectangular": True}
+    ctrl.change_packed_layout("")
+    assert ctrl._open_source.call_args.kwargs["packed_layout"] == ""
+
+    ctrl.metadata = {"packed_fisheye_candidate": "top_bottom"}
+    ctrl._open_source.reset_mock()
+    ctrl.change_packed_layout("equirectangular")
+    ctrl._open_source.assert_not_called()
 
 
 def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capture_modules):
@@ -567,14 +607,145 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
 
 
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
-    state = SimpleNamespace(handoff_phase="exporting", _shown_export_progress=(2, 15, 20))
+    state = SimpleNamespace(
+        handoff_phase="exporting",
+        dataset_export_only=True,
+        _export_has_undistort=False,
+        _shown_export_progress=(0, 0, 0),
+    )
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
     panel = capture_modules.rail.CaptureRailPanel
-    assert panel._handoff_progress() == "0"
+
+    # Monotonic progress across Preparing -> Images -> Masks -> Writing (no undistort).
+    samples = [
+        (0, 0, 0),
+        (1, 0, 20),
+        (1, 10, 20),
+        (1, 20, 20),
+        (2, 15, 20),
+        (2, 20, 20),
+        (4, 0, 0),
+    ]
+    values = []
+    for sample in samples:
+        state._shown_export_progress = sample
+        val = float(panel._handoff_progress())
+        values.append(val)
+        assert 0.0 < val < 1.0
+        assert panel._handoff_progress_pct().endswith("%")
+    assert values == sorted(values)
+    assert values[0] < values[2] < values[4] < values[-1]
+
+    state._shown_export_progress = (2, 15, 20)
     assert panel._handoff_text().startswith("capture.stage_mask")
     assert panel._handoff_text().endswith("15 / 20")
+    assert panel._sum5().endswith(panel._handoff_progress_pct())
     state._shown_export_progress = (4, 0, 0)
     assert panel._handoff_text() == "runtime.export_writing_colmap"
+
+    # With undistort enabled, phase 3 advances monotonically between Masks and Writing.
+    state._export_has_undistort = True
+    state._shown_export_progress = (2, 20, 20)
+    masks_end = float(panel._handoff_progress())
+    state._shown_export_progress = (3, 10, 20)
+    undistort_mid = float(panel._handoff_progress())
+    state._shown_export_progress = (4, 0, 0)
+    writing_val = float(panel._handoff_progress())
+    assert masks_end < undistort_mid < writing_val
+
+    # Training COLMAP fallback stays monotonic across exporting -> loading -> settling.
+    state.dataset_export_only = False
+    state._export_has_undistort = False
+    state._shown_export_progress = (4, 0, 0)
+    export_end = float(panel._handoff_progress())
+    state.handoff_phase = "loading"
+    state._shown_export_progress = None
+    load_val = float(panel._handoff_progress())
+    state.handoff_phase = "settling"
+    settle_val = float(panel._handoff_progress())
+    assert export_end < load_val < settle_val
+
+    # In-memory handoff progress advances during loading and reports live item counts.
+    state.handoff_phase = "loading"
+    state._shown_export_progress = (1, 10, 20)
+    assert 0.0 < float(panel._handoff_progress()) < load_val
+    assert panel._handoff_text().endswith("10 / 20")
+    state._shown_export_progress = (4, 0, 0)
+    assert panel._handoff_text() == "Loading dataset & enabling Mask Mode…"
+
+
+def test_capture_calibration_picker_uses_source_actions(capture_modules, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    actions = next(div for div in root.iter("div") if "cs-source-actions" in div.get("class", "").split())
+    events = [button.get("data-event-click") for button in actions]
+    assert events.index("pick_file") < events.index("choose_calibration") < events.index("toggle_recent")
+
+    details = next(div for div in root.iter("div") if div.get("class") == "cs-source-calibration")
+    assert details.get("data-if").startswith("calibration_file != ''")
+    assert [button.get("data-event-click") for button in details.iter("button")] == ["clear_calibration"]
+
+    controller = capture_modules.controller.get()
+    set_calibration = Mock()
+    monkeypatch.setattr(controller, "set_calibration", set_calibration)
+    picker = Mock(side_effect=["/tmp/rig.json", ""])
+    monkeypatch.setattr(capture_modules.lf.ui, "open_json_file_dialog", picker, raising=False)
+
+    capture_modules.rail.CaptureRailPanel._choose_calibration()
+    capture_modules.rail.CaptureRailPanel._choose_calibration()
+    set_calibration.assert_called_once_with("/tmp/rig.json")
+
+
+def test_capture_rail_rml_shows_progress_bar_during_dataset_export(capture_modules):
+    import xml.etree.ElementTree as ET
+
+    rml = Path(__file__).resolve().parents[2] / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    containers = [
+        el for el in root.iter("div")
+        if "cs-dataset-export-progress" in el.get("class", "").split()
+    ]
+    assert len(containers) == 1
+    assert containers[0].get("data-if") == "handoff_busy"
+    bars = [
+        el for el in containers[0].iter("progress")
+        if el.get("data-attr-value") == "handoff_progress"
+    ]
+    assert len(bars) == 1
+
+
+def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(capture_modules, monkeypatch):
+    import threading
+
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    redraws = []
+    monkeypatch.setattr(module.lf.ui, "request_redraw", lambda: redraws.append(True), raising=False)
+    gate = threading.Event()
+    reported = threading.Event()
+
+    def prepare(_frame_sel, _gen, progress=None):
+        assert callable(progress)
+        progress(1, 5, 10)
+        reported.set()
+        gate.wait(timeout=5)
+        return lambda: {"staging_root": "/tmp/handoff", "masks": 0}
+
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare)
+    try:
+        ctrl.train()
+        assert reported.wait(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl._shown_export_progress == (1, 5, 10)
+        assert redraws
+    finally:
+        gate.set()
+        ctrl.pool.shutdown(wait=True)
 
 
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
@@ -903,6 +1074,21 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     state.request_frame_decode.assert_called_once_with(state.frame)
 
 
+@pytest.mark.parametrize("manual_override", [False, True])
+def test_capture_timeline_only_forces_manually_selected_panorama(capture_modules, manual_override):
+    playback = Mock()
+    clip = {"path": "sphere.mp4", "projection": "equirectangular"}
+    expected = {"width": 320, "allow_proxy": True}
+    if manual_override:
+        clip["assume_equirectangular"] = True
+        expected["assume_equirectangular"] = True
+
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(playback, clip, 320)
+
+    playback.open.assert_called_once_with(clip["path"], **expected)
+    playback._open_packed_fisheye.assert_not_called()
+
+
 def test_capture_transport_open_failure_requests_exact_preview(capture_modules, monkeypatch):
     transport = Mock()
     transport.open.side_effect = RuntimeError("cannot open clip")
@@ -1190,6 +1376,24 @@ def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
     second.close.assert_called_once()
 
 
+def test_timeline_filmstrip_cache_invalidates_when_projection_is_forced(capture_modules, tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.touch()
+    clip = {"path": str(path)}
+    state = SimpleNamespace(source=object(), source_kind="video", clips=[clip], lens_count=1)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    panel._sync_film_source(state)
+    flat = panel._film_clips[clip["path"]]
+    panel._film_cache[(flat, 0)] = "flat thumbnail"
+
+    state.source = object()
+    clip["assume_equirectangular"] = True
+    panel._sync_film_source(state)
+
+    assert panel._film_clips[clip["path"]] != flat
+    assert not panel._film_cache
+
+
 def test_timeline_filmstrip_cache_invalidates_when_source_changes(capture_modules):
     tl_mod = capture_modules.timeline
     panel = tl_mod.CaptureTimelinePanel()
@@ -1441,7 +1645,7 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.color_mode == "live_rgb"
     st = ctrl.state()
     assert st["slam_color_mode"] == "live_rgb"
-    assert st["slam_cutaway_mode"] == "auto"
+    assert st["slam_cutaway_mode"] == "off"
     assert isinstance(st["slam_visual_opts"], dict)
     assert st["slam_visual_opts"]["show_trajectory_ribbon"] is True
 
@@ -1486,9 +1690,13 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.visual_opts["show_camera_frustum"] is init_frustum
     assert settings.show_camera_frustums is init_frustum
 
-    # Toggling cutaway cycles auto/off and forwards to publisher
+    # Toggling cutaway switches off -> on -> off and forwards to publisher
     ctrl.toggle_visual_option("cutaway")
-    assert ("cutaway", ctrl.cutaway_mode) in calls
+    assert ctrl.cutaway_mode == "on"
+    assert ("cutaway", "on") in calls
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "off"
+    assert ("cutaway", "off") in calls
 
     # Toggling show_overlays must also hide/restore scene camera frustums cleanly
     assert settings.show_camera_frustums is True
@@ -1806,9 +2014,39 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs["work_directory"] == str(tmp_path)
     assert kwargs["bulk_publish_interval"] == pytest.approx(2.0)
     assert kwargs["videos"] == ctrl.video_paths
+    assert kwargs["capture_source"] is ctrl.source
     assert kwargs["capture_range"] is ctrl.capture_range
     assert kwargs.get("auto_order_clips", True) is (not excluded)
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
+
+
+@pytest.mark.parametrize("panorama", [False, True])
+def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, panorama):
+    ctrl = capture_modules.controller.CaptureController()
+    fake_lf = capture_modules.lf
+    start = Mock()
+    publisher = Mock()
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=start),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+    ctrl.source_kind = "video"
+    ctrl.capture_path = ctrl.resolved_slam_path = "/tmp/panorama.mp4" if panorama else "/tmp/VID_10_001.insv"
+    ctrl.video_paths = [ctrl.capture_path if panorama else "/tmp/VID_00_001.insv"]
+    ctrl.source = object()
+    ctrl.metadata = {"equirectangular_tracking": True, "assume_equirectangular": True} if panorama else {}
+    ctrl.slam_work_directory_override = str(tmp_path)
+    ctrl.build_mask_spec = lambda: None
+
+    ctrl.start_slam()
+
+    start.assert_called_once()
+    assert start.call_args.args == (ctrl.video_paths[0],)
+    assert start.call_args.kwargs["capture_source"] is ctrl.source
+    assert start.call_args.kwargs.get("assume_equirectangular", False) is panorama
+    assert start.call_args.kwargs["save_camera_images"] is not panorama
 
 
 def test_capture_retains_calibration_before_and_during_video_load(capture_modules, tmp_path):
@@ -2451,7 +2689,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     )
     ctrl.source = SimpleNamespace(
         clip_index_for_frame=lambda _f: 0,
-        with_videos=lambda paths: (with_videos_calls.append(list(paths)), fake_reordered)[1],
+        with_videos=lambda paths, cancellation=None: (with_videos_calls.append(list(paths)), fake_reordered)[1],
     )
 
     monkeypatch.setattr(rail_mod.controller_mod, "get", lambda: ctrl)
@@ -2520,7 +2758,7 @@ def test_capture_reorder_grips_survive_stage_roundtrip_and_cancel_clears_focus(c
     confirm.call_args.args[-1]("exit_popup.discard")
     assert panel._clip_focus_path == str(clip_a)
     assert len(submitted) == 1
-    fake_lf.capture = SimpleNamespace(open=Mock(side_effect=AssertionError("expected cached with_videos")))
+    fake_lf.capture.open = Mock(side_effect=AssertionError("expected cached with_videos"))
     submitted[0]()
     assert with_videos_calls == [[str(clip_b), str(clip_a)]]
 
@@ -2570,7 +2808,7 @@ def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_mo
             read_preview=lambda *_a: None,
         )
         monkeypatch.setattr(
-            fake_lf.capture, "open", lambda p: (opened_arg.append(p), fake_src)[1], raising=False
+            fake_lf.capture, "open", lambda p, cancellation=None: (opened_arg.append(p), fake_src)[1], raising=False
         )
         submitted = []
         ctrl.pool = SimpleNamespace(

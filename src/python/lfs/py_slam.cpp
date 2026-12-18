@@ -22,6 +22,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <slam/capture_mask.hpp>
+#include <slam/capture_source.hpp>
 #include <slam/session.hpp>
 
 namespace lfs::python {
@@ -320,7 +321,9 @@ namespace lfs::python {
                    bool auto_dynamic_mask,
                    const std::string& work_directory,
                    const std::string& packed_fisheye_layout,
-                   const bool reverse_packed_lenses) {
+                   const bool reverse_packed_lenses,
+                   const bool assume_equirectangular,
+                   std::shared_ptr<slam::CaptureSource> capture_source) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -410,8 +413,10 @@ namespace lfs::python {
                     options.auto_dynamic_mask = auto_dynamic_mask;
                     if (capture_range)
                         options.range = *capture_range;
+                    options.assume_equirectangular = assume_equirectangular;
                     if (!packed_fisheye_layout.empty())
                         options.packed_fisheye = slam::packedFisheyeFromString(packed_fisheye_layout, reverse_packed_lenses);
+                    options.capture_source = std::move(capture_source);
                     options.capture_masks = std::move(capture_masks);
                     options.on_update = [] { request_redraw(); };
 
@@ -479,7 +484,9 @@ namespace lfs::python {
                 nb::arg("auto_dynamic_mask") = false,
                 nb::arg("work_directory") = "",
                 nb::arg("packed_fisheye_layout") = "",
-                nb::arg("reverse_packed_lenses") = false)
+                nb::arg("reverse_packed_lenses") = false,
+                nb::arg("assume_equirectangular") = false,
+                nb::arg("capture_source") = nullptr)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -565,9 +572,24 @@ namespace lfs::python {
                         built = session.buildInMemoryDataset(cache_path, max_points, sel);
                     }
                     return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
-            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation) {
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress) {
                     const auto selection = parseFrameSelection(frame_selection);
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
+                    slam::DatasetExportProgress progress_cb;
+                    if (progress) {
+                        progress_cb = [&, last_phase = std::optional<slam::DatasetExportPhase>{},
+                                       last_update = std::chrono::steady_clock::time_point{}](
+                                          slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (phase == last_phase && done != total &&
+                                now - last_update < std::chrono::milliseconds(100))
+                                return;
+                            last_phase = phase;
+                            last_update = now;
+                            nb::gil_scoped_acquire acquire;
+                            (*progress)(static_cast<int>(phase), done, total);
+                        };
+                    }
                     {
                         nb::gil_scoped_release release;
                         auto cache = core::native_fs::temp_directory_path() /
@@ -575,7 +597,7 @@ namespace lfs::python {
                         if (!core::native_fs::create_directory(cache))
                             throw std::runtime_error("Could not reserve the SLAM handoff cache");
                         prepared->owned_cache = std::move(cache);
-                        prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection));
+                        prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb));
                     }
                     return nb::cpp_function([prepared, scene_generation]() -> nb::object {
                         if (slamSceneEpoch() != scene_generation)
@@ -588,7 +610,7 @@ namespace lfs::python {
                                                     ? &prepared->handed_to_scene
                                                     : nullptr;
                         return applySlamHandoff(std::move(built), storage_adopted);
-                    }); }, nb::arg("frame_selection"), nb::arg("scene_generation"))
+                    }); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none())
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {

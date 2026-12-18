@@ -162,7 +162,12 @@ namespace lfs::vis::gui {
             return python_console_resizing_ || bottom_dock_resizing_ || left_dock_resizing_;
         }
 
-        CursorRequest getCursorRequest() const { return cursor_request_; }
+        CursorRequest getCursorRequest() const {
+            if (bottom_dock_resizing_ ||
+                (bottom_dock_hovering_edge_ && cursor_request_ == CursorRequest::None))
+                return CursorRequest::ResizeNS;
+            return cursor_request_;
+        }
 
         void setRightPanelWidth(float width, const ScreenState& screen);
         void enforceWidthConstraints(bool show_main_panel, bool ui_hidden,
@@ -299,7 +304,7 @@ namespace lfs::vis::gui {
         static constexpr float RIGHT_PANEL_MIN_VISIBLE_WIDTH = 260.0f;
         static constexpr float PYTHON_CONSOLE_MIN_WIDTH = 200.0f;
         static constexpr float PYTHON_CONSOLE_MAX_RATIO = 0.5f;
-        static constexpr float BOTTOM_DOCK_MIN_HEIGHT = 180.0f;
+        static constexpr float BOTTOM_DOCK_MIN_HEIGHT = 220.0f;
         static constexpr float BOTTOM_DOCK_DEFAULT_HEIGHT = 440.0f;
         static constexpr float BOTTOM_DOCK_MAX_RATIO = 0.65f;
         static constexpr float MIN_VIEWPORT_HEIGHT = 140.0f;

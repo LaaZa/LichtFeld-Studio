@@ -15,7 +15,7 @@ import lichtfeld as lf
 from ..panels import panel_class
 from ..rml_keys import KI_DOWN, KI_UP
 from ..types import Panel
-from . import controller as controller_mod, open_capture
+from . import controller as controller_mod, masks as mk, open_capture
 
 MODEL = "capture_rail"
 _SAFE = "/:._-~"
@@ -91,12 +91,15 @@ class CaptureRailPanel(Panel):
         b("loading", lambda: st().loading)
         b("can_edit_videos", lambda: st().can_edit_videos())
         b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
+        b("choose_calibration_label", lambda: lf.ui.tr("capture.choose_calibration"))
         b("source_change_blocked", lambda: st().source_change_blocked())
         b("packed_layout_available", lambda: bool(st().can_change_packed_layout()))
         b("packed_options_open", lambda: self._packed_options_open(st()))
         b("packed_options_expanded", lambda: "true" if self._packed_options_open(st()) else "false")
         b("packed_layout_choice", lambda: st().packed_layout_choice())
         b("packed_layout", lambda: st().metadata.get("packed_fisheye_layout", ""))
+        b("equirectangular_tracking", lambda: bool(st().metadata.get("equirectangular_tracking")))
+        b("manual_equirectangular", lambda: bool(st().metadata.get("assume_equirectangular")))
         b("packed_reversed", lambda: st().metadata.get("reverse_packed_lenses", False))
         b("packed_horizontal_tooltip", lambda: lf.ui.tr("capture.packed_horizontal_tooltip"))
         b("packed_vertical_tooltip", lambda: lf.ui.tr("capture.packed_vertical_tooltip"))
@@ -156,15 +159,21 @@ class CaptureRailPanel(Panel):
         b("suggestion_hint", self._suggestion_hint)
 
         # Stage 3: Unified Mask
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None)
+        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None or st()._people_range is not None)
+        b("mask_busy_text", self._mask_busy_text)
+        b("mask_busy_has_progress", self._mask_busy_has_progress)
+        b("mask_busy_progress", self._mask_busy_progress)
         b("has_second_lens", lambda: st().lens_count > 1)
         b("cov0", lambda: self._cov(0))
         b("cov1", lambda: self._cov(1))
 
         # Stage 4: SLAM
         b("engine_text", self._engine_text)
+        b("show_slam_fps", lambda: st().source_kind == "video" and st().slam_phase in ("ready", "stopped"))
         model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
-        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} fps")
+        b("slam_fps_max", lambda: str(int(round(st().slam_fps_max()))))
+        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} / {int(round(st().slam_fps_max()))} fps")
+        b("slam_fps_hint", lambda: lf.ui.tr("capture.slam_fps_hint"))
         b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
@@ -189,7 +198,7 @@ class CaptureRailPanel(Panel):
         b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
         b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
         b("timeline_tooltip", self._timeline_tooltip)
-        b("timeline_visible", lambda: st().timeline_visible)
+        b("timeline_visible", lambda: st().timeline_is_visible())
         b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
           if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
         b("show_visuals", lambda: st().show_visuals)
@@ -205,7 +214,13 @@ class CaptureRailPanel(Panel):
         b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
         b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
         b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
-        b("vis_cutaway", lambda: st().cutaway_mode == "auto")
+        b("vis_cutaway", lambda: st().cutaway_mode == "on")
+        b("vis_slam_mask", lambda: bool(st().visual_opts.get("show_slam_mask", True)))
+        b("vis_overlay_child_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)))
+        b("vis_wavefront_inactive", lambda: st().color_mode != "live_rgb" or not st().slam_in_progress())
+        b("vis_live_only_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)) or not st().slam_in_progress())
+        b("vis_gap_fill_inactive", lambda: getattr(st(), "source_kind", "") in ("lidar_rig_mcap", "tersus_mcap"))
+        b("vis_slam_mask_inactive", lambda: not st().slam_in_progress() or not st().has_any_mask())
 
         # Stage 5: Train handoff (no duplicate training controls!)
         b("result_line", self._result_line)
@@ -227,6 +242,7 @@ class CaptureRailPanel(Panel):
         b("proposal_text", self._proposal_text)
         b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
         b("handoff_progress", self._handoff_progress)
+        b("handoff_progress_pct", self._handoff_progress_pct)
         b("export_in_progress", lambda: st().handoff_phase == "exporting")
         b("dataset_exporting", lambda: st().dataset_export_only and st().handoff_phase == "exporting")
         model.bind("dataset_export_format", lambda: st().dataset_export_format,
@@ -266,6 +282,7 @@ class CaptureRailPanel(Panel):
                 "side_by_side", st().metadata.get("reverse_packed_lenses", False)),
             "packed_top_bottom": lambda: st().change_packed_layout(
                 "top_bottom", st().metadata.get("reverse_packed_lenses", False)),
+            "layout_equirectangular": lambda: st().change_packed_layout("equirectangular"),
             "packed_swap": lambda: st().change_packed_layout(
                 st().metadata.get("packed_fisheye_layout", ""),
                 not st().metadata.get("reverse_packed_lenses", False)),
@@ -281,6 +298,7 @@ class CaptureRailPanel(Panel):
             "pause_slam": lambda: st().pause_slam(),
             "stop_slam": lambda: st().stop_slam(),
             "show_timeline": lambda: st().toggle_timeline(),
+            "open_timeline": lambda: st().show_timeline(),
             "toggle_visuals": self._toggle_visuals_drawer,
             "set_color_live_rgb": lambda: st().set_color_mode("live_rgb"),
             "set_color_rgb": lambda: st().set_color_mode("rgb"),
@@ -295,6 +313,7 @@ class CaptureRailPanel(Panel):
             "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
             "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
             "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "train": lambda: st().train(),
@@ -559,7 +578,7 @@ class CaptureRailPanel(Panel):
         s.touch(timeline=False)
 
     def _packed_options_open(self, controller):
-        if controller.metadata.get("packed_fisheye_layout"):
+        if controller.metadata.get("packed_fisheye_layout") or controller.metadata.get("assume_equirectangular"):
             return True
         if self._layout_options_source == controller.capture_path and self._layout_options_override is not None:
             return self._layout_options_override
@@ -889,11 +908,13 @@ class CaptureRailPanel(Panel):
             return str(s.snap.get("state") or "Running")
         return ""
 
-    @staticmethod
-    def _sum5() -> str:
+    @classmethod
+    def _sum5(cls) -> str:
         s = controller_mod.get()
         if s.dataset_export_only and s.handoff_phase == "exporting":
-            return lf.ui.tr("capture.dataset_exporting")
+            label = lf.ui.tr("capture.dataset_exporting")
+            pct = cls._handoff_progress_pct()
+            return f"{label} · {pct}" if pct else label
         if s.handoff_phase == "handed_off":
             return "Training tab active"
         if s.handoff_phase in ("exporting", "loading", "settling"):
@@ -963,15 +984,72 @@ class CaptureRailPanel(Panel):
         return f"Proposed: {prop:,} / {tot:,} {unit}{suffix}"
 
     @staticmethod
-    def _handoff_progress() -> str:
+    def _export_phase_fraction(phase: int, completed: int, total: int, *, undistort: bool = False) -> float:
+        sub = min(1.0, max(0.0, float(completed) / float(total))) if total > 0 else 0.0
+        if undistort:
+            ranges = (
+                (0.02, 0.04),  # 0: preparing
+                (0.04, 0.56),  # 1: images
+                (0.56, 0.66),  # 2: masks
+                (0.66, 0.90),  # 3: undistort
+                (0.94, 0.98),  # 4: writing sparse model
+            )
+        else:
+            ranges = (
+                (0.02, 0.04),  # 0: preparing
+                (0.04, 0.78),  # 1: images
+                (0.78, 0.90),  # 2: masks
+                (0.90, 0.94),  # 3: undistort (unused when off)
+                (0.94, 0.98),  # 4: writing sparse model
+            )
+        if 0 <= phase < len(ranges):
+            lo, hi = ranges[phase]
+            return lo + (hi - lo) * sub
+        return 0.02
+
+    @classmethod
+    def _handoff_progress_value(cls) -> float:
         s = controller_mod.get()
-        return {"loading": "0.70", "settling": "0.90"}.get(s.handoff_phase, "0")
+        phase_name = getattr(s, "handoff_phase", "")
+        shown = getattr(s, "_shown_export_progress", None)
+        if phase_name == "exporting":
+            p, done, total = shown or (0, 0, 0)
+            undistort = bool(getattr(s, "_export_has_undistort", getattr(s, "dataset_export_undistort", False)))
+            frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=undistort)
+            if not getattr(s, "dataset_export_only", True):
+                return frac * 0.70
+            return frac
+        if phase_name == "loading":
+            if shown is not None:
+                p, done, total = shown
+                frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=False)
+                return frac * 0.88
+            return 0.75
+        if phase_name == "settling":
+            return 0.92
+        return 0.0
+
+    @classmethod
+    def _handoff_progress(cls) -> str:
+        val = cls._handoff_progress_value()
+        return "0" if val <= 0.0 else f"{min(1.0, max(0.0, val)):.3f}"
+
+    @classmethod
+    def _handoff_progress_pct(cls) -> str:
+        s = controller_mod.get()
+        if getattr(s, "handoff_phase", "") not in ("exporting", "loading", "settling"):
+            return ""
+        val = cls._handoff_progress_value()
+        return f"{int(round(min(1.0, max(0.0, val)) * 100))}%"
 
     @staticmethod
     def _handoff_text() -> str:
         s = controller_mod.get()
-        if s.handoff_phase == "exporting":
-            phase, completed, total = getattr(s, "_shown_export_progress", None) or (0, 0, 0)
+        shown = getattr(s, "_shown_export_progress", None)
+        if s.handoff_phase == "exporting" or (s.handoff_phase == "loading" and shown is not None):
+            phase, completed, total = shown or (0, 0, 0)
+            if s.handoff_phase == "loading" and phase == 4:
+                return "Loading dataset & enabling Mask Mode…"
             phases = (
                 "runtime.export_preparing_data",
                 "capture.dataset_exporting",
@@ -990,6 +1068,32 @@ class CaptureRailPanel(Panel):
             masks = int(s.handoff_counts.get("masks", 0))
             return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
         return ""
+
+    @staticmethod
+    def _mask_busy_text() -> str:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return mk.sam_tool_status(s)
+        if s.people_proposal is not None and not s.people_proposal.ready:
+            return s.people_status
+        if s.sam.busy:
+            return mk.sam_live_phase_text(s)
+        return ""
+
+    @staticmethod
+    def _mask_busy_has_progress() -> bool:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return True
+        return mk.sam_download_progress(s)[0]
+
+    @staticmethod
+    def _mask_busy_progress() -> str:
+        s = controller_mod.get()
+        if s._people_range is not None or s._active_range_job is not None:
+            return str(float((s.mask_range_status or {}).get("progress", 0.0)))
+        has_dl, frac = mk.sam_download_progress(s)
+        return str(frac if has_dl else 0.0)
 
     @staticmethod
     def _timeline_tooltip() -> str:

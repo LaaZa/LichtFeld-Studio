@@ -26,6 +26,7 @@ namespace lfs::slam {
             int width;
             bool allow_proxy;
             std::optional<PackedFisheyeSource> packed;
+            bool assume_equirectangular;
             uint64_t generation, timeline;
         };
         mutable std::mutex mutex;
@@ -234,6 +235,7 @@ namespace lfs::slam {
             std::unique_ptr<RigVideo> rig;
             std::unique_ptr<Video> proxy;
             bool proxy_scrub_only = false;
+            bool panorama = false;
             bool current_from_proxy = false;
             RecordingPlaybackSnapshot current;
             std::optional<RecordingPlaybackSnapshot> pending;
@@ -271,6 +273,7 @@ namespace lfs::slam {
                     rig.reset();
                     proxy.reset();
                     proxy_scrub_only = current_from_proxy = false;
+                    panorama = false;
                     pending.reset();
                     ready = false;
                     playing = false;
@@ -287,7 +290,8 @@ namespace lfs::slam {
                             if (!discovered.empty())
                                 playback_path = discovered.front();
                         }
-                        const auto metadata = readRecordingMetadata(playback_path, input->vendor, stop, input->packed);
+                        const auto metadata = readRecordingMetadata(playback_path, input->vendor, stop, input->packed,
+                                                                    input->assume_equirectangular);
                         const auto& tracks = metadata.report.at("video_tracks");
                         const bool dual_image_sequence =
                             metadata.report.value("input_kind", "") == "dual_image_sequence";
@@ -308,6 +312,8 @@ namespace lfs::slam {
                         decode.preview_max_width = input->width;
                         if (current.lens_count == 1) {
                             decode.video_stream_index = current.stream_indices[0];
+                            panorama = metadata.report.value("equirectangular_tracking", false);
+                            decode.use_demux_timeline = panorama;
                             video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
@@ -323,13 +329,7 @@ namespace lfs::slam {
                                 options.packed_layout = input->packed->layout;
                                 options.reverse_packed_lenses = input->packed->reverse_lenses;
                             }
-                            for (size_t i = 0; i < 2; ++i) {
-                                options.cameras[i].path = playback_path;
-                                options.cameras[i].video_stream_index = current.stream_indices[i];
-                                // Metadata has already been inspected. Display only needs the
-                                // original container clocks; it never consumes IMU data.
-                                options.cameras[i].metadata_format = RigMetadataFormat::None;
-                            }
+                            configureRecordingRigInputs(options, metadata, playback_path);
                             rig = std::make_unique<RigVideo>(std::move(options), stop);
                             current.duration = std::min(tracks[0].value("duration_seconds", 0.0), tracks[1].value("duration_seconds", 0.0));
                         }
@@ -377,7 +377,9 @@ namespace lfs::slam {
                     try {
                         if (!ready)
                             throw std::runtime_error("Open a recording before seeking");
-                        const double target = current.duration > 0 ? std::min(seek->timestamp, current.duration) : seek->timestamp;
+                        const double target = !panorama && current.duration > 0
+                                                  ? std::min(seek->timestamp, current.duration)
+                                                  : seek->timestamp;
                         const auto deadline = seek->approximate ? Clock::now() + std::chrono::milliseconds(25)
                                                                 : Clock::time_point::max();
                         auto selected = current;
@@ -402,6 +404,8 @@ namespace lfs::slam {
                         if (!use_proxy && !current_frame_matches && (current_from_proxy || !decode_forward)) {
                             if (rig)
                                 rig->seek(target);
+                            else if (panorama)
+                                video->seekForTarget(std::numeric_limits<double>::infinity(), target);
                             else
                                 video->seek(target);
                         }
@@ -499,7 +503,7 @@ namespace lfs::slam {
                             } else {
                                 minimum = std::max(minimum, target_time);
                             }
-                            if (current.duration > 0.0 && minimum >= current.duration - max_preview_delay)
+                            if (!panorama && current.duration > 0.0 && minimum >= current.duration - max_preview_delay)
                                 minimum = current.timestamp + 1e-9;
                             decode_deadline = now + std::chrono::milliseconds(100);
                         }
@@ -600,7 +604,7 @@ namespace lfs::slam {
     }
 
     void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy,
-                                 std::optional<PackedFisheyeSource> packed) {
+                                 std::optional<PackedFisheyeSource> packed, const bool assume_equirectangular) {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
@@ -617,7 +621,7 @@ namespace lfs::slam {
                 throw std::runtime_error("Playback object is closed");
             ++d.generation;
             ++d.timeline;
-            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, packed, d.generation, d.timeline};
+            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, packed, assume_equirectangular, d.generation, d.timeline};
             d.settled_timeline = d.timeline;
             d.settled_seek_revision = 0;
             d.requested_seek.reset();

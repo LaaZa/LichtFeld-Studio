@@ -5,6 +5,7 @@
 #include "core/cuda_error_typed.hpp"
 #include "core/nn/ops.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "nn_kernels.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -70,19 +71,16 @@ namespace lfs::core::nn::models {
         }
     } // namespace
 
-    lfs::Result<SemanticDetections> detect_semantic_boxes(
+    lfs::Result<SemanticRawDetections> detect_semantic_raw(
         const LlmDet& detector,
         const Tensor& rgb_nchw,
         const LlmDetText& text,
         const int width,
         const int height,
-        const cudaStream_t stream,
-        const SemanticMaskOptions& options) {
+        const cudaStream_t stream) {
         if (width <= 0 || height <= 0)
             return semantic_error(lfs::ErrorCode::InvalidArgument,
                                   "Semantic detection requires positive target width and height");
-        if (auto valid = validate_options(options); !valid)
-            return std::move(valid.error());
         if (!valid_rgb_nchw(rgb_nchw))
             return semantic_error(lfs::ErrorCode::InvalidArgument,
                                   "Semantic detection requires a CUDA float NCHW [1, 3, H, W] RGB tensor");
@@ -117,11 +115,10 @@ namespace lfs::core::nn::models {
                     return semantic_error(lfs::ErrorCode::InvalidArgument,
                                           "LlmDetText category token index is out of bounds");
 
-        struct Candidate {
-            std::array<float, 4> box;
-            float score;
-        };
-        std::vector<Candidate> candidates;
+        SemanticRawDetections result;
+        result.width = width;
+        result.height = height;
+        result.candidates.reserve(boxes.size(1));
         const float fw = float(width);
         const float fh = float(height);
         for (size_t query = 0; query < boxes.size(1); ++query) {
@@ -129,20 +126,29 @@ namespace lfs::core::nn::models {
             for (const auto& category : text.category_tokens)
                 for (const int token : category)
                     best = std::max(best, probabilities.ptr<float>()[query * tokens + size_t(token)]);
-            if (best <= options.confidence)
-                continue;
             const auto* b = boxes.ptr<float>() + query * 4;
             std::array<float, 4> box{(b[0] - b[2] * 0.5f) * fw, (b[1] - b[3] * 0.5f) * fh,
                                      (b[0] + b[2] * 0.5f) * fw, (b[1] + b[3] * 0.5f) * fh};
             for (int axis = 0; axis < 4; ++axis)
                 box[axis] = std::clamp(box[axis], 0.f, axis % 2 ? fh : fw);
             if (box[2] > box[0] && box[3] > box[1])
-                candidates.push_back({box, best});
+                result.candidates.push_back({box, best});
         }
 
-        std::ranges::stable_sort(candidates, std::greater{}, &Candidate::score);
+        std::ranges::stable_sort(result.candidates, std::greater{}, &SemanticRawDetection::score);
+        return result;
+    }
+
+    lfs::Result<SemanticDetections> filter_semantic_detections(
+        const SemanticRawDetections& raw,
+        const SemanticMaskOptions& options) {
+        if (auto valid = validate_options(options); !valid)
+            return std::move(valid.error());
+
         SemanticDetections result;
-        for (const auto& candidate : candidates) {
+        for (const auto& candidate : raw.candidates) {
+            if (candidate.score <= options.confidence)
+                continue;
             if (std::ranges::any_of(result.boxes, [&](const auto& box) {
                     return box_iou(box, candidate.box) > options.nms_iou;
                 }))
@@ -154,6 +160,25 @@ namespace lfs::core::nn::models {
             result.boxes.push_back(candidate.box);
         }
         return result;
+    }
+
+    lfs::Result<SemanticDetections> detect_semantic_boxes(
+        const LlmDet& detector,
+        const Tensor& rgb_nchw,
+        const LlmDetText& text,
+        const int width,
+        const int height,
+        const cudaStream_t stream,
+        const SemanticMaskOptions& options) {
+        if (width <= 0 || height <= 0)
+            return semantic_error(lfs::ErrorCode::InvalidArgument,
+                                  "Semantic detection requires positive target width and height");
+        if (auto valid = validate_options(options); !valid)
+            return std::move(valid.error());
+        auto raw = detect_semantic_raw(detector, rgb_nchw, text, width, height, stream);
+        if (!raw)
+            return std::move(raw.error());
+        return filter_semantic_detections(*raw, options);
     }
 
     lfs::Result<std::optional<SemanticMaskPrediction>> segment_semantic_boxes(
@@ -189,16 +214,9 @@ namespace lfs::core::nn::models {
         const CUDAStreamGuard guard(stream);
         auto low_union = Tensor::full({1, 256, 256}, -10.f, Device::CUDA);
         auto combined = Tensor::full({size_t(1), size_t(height), size_t(width)}, -10.f, Device::CUDA);
-        float quality = 1.f;
 
-        const auto prediction_quality = [stream](const Sam2Prediction& prediction) -> lfs::Result<float> {
-            auto score = prediction.iou.to(Device::CPU, stream).contiguous();
-            if (auto synced = sync_stream(stream, "semantic mask quality readout"); !synced)
-                return std::move(synced.error());
-            if (!score.numel() || !std::isfinite(score.ptr<float>()[0]))
-                return semantic_error(lfs::ErrorCode::Internal, "SAM2 predicted non-finite mask IoU");
-            return score.ptr<float>()[0];
-        };
+        std::vector<Tensor> iou_scores;
+        iou_scores.reserve(detected.boxes.size());
 
         for (size_t i = 0; i < detected.boxes.size(); ++i) {
             if (cancelled && cancelled())
@@ -207,13 +225,11 @@ namespace lfs::core::nn::models {
                                             Sam2MaskOutput::RawLowResolution);
             if (!prediction)
                 return std::move(prediction.error());
-            auto initial_quality = prediction_quality(*prediction);
-            if (!initial_quality)
-                return std::move(initial_quality.error());
+            if (!prediction->iou.numel())
+                return semantic_error(lfs::ErrorCode::Internal, "SAM2 predicted non-finite mask IoU");
 
-            float selected_quality = *initial_quality;
-            std::optional<Sam2Prediction> refined;
-            const Sam2Prediction* selected = &*prediction;
+            Tensor selected_low = prediction->low_res_logits;
+            Tensor selected_iou = prediction->iou;
             if (refine_boxes) {
                 if (cancelled && cancelled())
                     return std::optional<SemanticMaskPrediction>{std::nullopt};
@@ -224,17 +240,28 @@ namespace lfs::core::nn::models {
                                                     Sam2MaskOutput::RawLowResolution);
                 if (!refined_result)
                     return std::move(refined_result.error());
-                auto refined_quality = prediction_quality(*refined_result);
-                if (!refined_quality)
-                    return std::move(refined_quality.error());
-                if (*refined_quality > *initial_quality) {
-                    refined.emplace(std::move(*refined_result));
-                    selected = &*refined;
-                    selected_quality = *refined_quality;
-                }
+                if (!refined_result->iou.numel())
+                    return semantic_error(lfs::ErrorCode::Internal, "SAM2 predicted non-finite mask IoU");
+
+                // Select between initial and refined predictions on GPU without stalling the stream.
+                auto chosen_low = Tensor::empty(selected_low.shape(), Device::CUDA, DataType::Float32);
+                auto chosen_iou = Tensor::empty(TensorShape{std::vector<size_t>{1}}, Device::CUDA, DataType::Float32);
+                chosen_low.set_stream(stream);
+                chosen_iou.set_stream(stream);
+                const auto init_low_c = selected_low.contiguous();
+                const auto ref_low_c = refined_result->low_res_logits.contiguous();
+                const auto init_iou_c = selected_iou.contiguous();
+                const auto ref_iou_c = refined_result->iou.contiguous();
+                kernels::select_better_mask_f32(
+                    init_low_c.ptr<float>(), init_iou_c.ptr<float>(),
+                    ref_low_c.ptr<float>(), ref_iou_c.ptr<float>(),
+                    chosen_low.ptr<float>(), chosen_iou.ptr<float>(),
+                    int(chosen_low.numel()), stream);
+                selected_low = std::move(chosen_low);
+                selected_iou = std::move(chosen_iou);
             }
 
-            auto original = model.postprocess_masks(selected->low_res_logits);
+            auto original = model.postprocess_masks(selected_low);
             if (!original)
                 return std::move(original.error());
             if (original->ndim() != 3 || original->size(0) != 1 ||
@@ -243,14 +270,26 @@ namespace lfs::core::nn::models {
                                       "SAM2 encoded image dimensions do not match segmentation target");
 
             combined = combined.maximum(*original);
-            low_union = low_union.maximum(selected->low_res_logits);
-            quality = std::min(quality, selected_quality);
+            low_union = low_union.maximum(selected_low);
+            iou_scores.push_back(selected_iou.reshape({1}));
             if (progress)
                 progress(float(i + 1) / float(detected.boxes.size()));
         }
 
         if (cancelled && cancelled())
             return std::optional<SemanticMaskPrediction>{std::nullopt};
+
+        // Single batched readback of all per-box IoU scalars.
+        const auto all_ious = Tensor::cat(iou_scores, 0).to(Device::CPU, stream).contiguous();
+        if (auto synced = sync_stream(stream, "semantic mask quality readout"); !synced)
+            return std::move(synced.error());
+        float quality = 1.f;
+        const float* iou_ptr = all_ious.ptr<float>();
+        for (size_t i = 0; i < detected.boxes.size(); ++i) {
+            if (!std::isfinite(iou_ptr[i]))
+                return semantic_error(lfs::ErrorCode::Internal, "SAM2 predicted non-finite mask IoU");
+            quality = std::min(quality, iou_ptr[i]);
+        }
 
         SemanticMaskPrediction result;
         result.mask = combined.gt(0).to(DataType::Float32);

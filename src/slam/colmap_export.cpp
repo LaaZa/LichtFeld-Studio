@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "colmap_export.hpp"
+#include "bounded_image_writer.hpp"
 #include "calibration.hpp"
 #include "io/sharpness_score.hpp"
 #include "rig_video.hpp"
@@ -14,6 +15,7 @@
 #include <core/camera.hpp>
 #include <core/camera_selection_algorithms.hpp>
 #include <core/camera_types.h>
+#include <core/event_bridge/localization_manager.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
@@ -694,80 +696,6 @@ namespace lfs::slam {
                 std::rethrow_exception(first_error);
         }
 
-        struct BoundedJpegWriter {
-            struct Job {
-                std::filesystem::path path;
-                core::Tensor rgb;
-            };
-            std::mutex mutex;
-            std::condition_variable cv;
-            std::deque<Job> queue;
-            std::vector<std::jthread> workers;
-            std::exception_ptr first_error;
-            bool stop = false;
-            size_t capacity = 8;
-            int quality = 95;
-
-            explicit BoundedJpegWriter(size_t num_workers = 4, size_t max_in_flight = 8, int q = 95)
-                : capacity(max_in_flight), quality(q) {
-                workers.reserve(num_workers);
-                for (size_t i = 0; i < num_workers; ++i)
-                    workers.emplace_back([this] { run(); });
-            }
-
-            ~BoundedJpegWriter() { finish(); }
-
-            void push(std::filesystem::path path, core::Tensor rgb) {
-                std::unique_lock lock(mutex);
-                cv.wait(lock, [&] { return stop || queue.size() < capacity; });
-                if (stop)
-                    return;
-                queue.push_back({std::move(path), std::move(rgb)});
-                lock.unlock();
-                cv.notify_one();
-            }
-
-            void finish() {
-                {
-                    std::lock_guard lock(mutex);
-                    if (stop)
-                        return;
-                    stop = true;
-                }
-                cv.notify_all();
-                workers.clear();
-            }
-
-            void rethrowIfError() const {
-                if (first_error)
-                    std::rethrow_exception(first_error);
-            }
-
-            void run() {
-                for (;;) {
-                    Job job;
-                    {
-                        std::unique_lock lock(mutex);
-                        cv.wait(lock, [&] { return stop || !queue.empty(); });
-                        if (queue.empty())
-                            break;
-                        job = std::move(queue.front());
-                        queue.pop_front();
-                    }
-                    cv.notify_all();
-                    try {
-                        core::save_image_u8(job.path, job.rgb, quality);
-                    } catch (const std::exception& e) {
-                        LOG_ERROR("COLMAP export failed to write native image '{}': {}",
-                                  core::path_to_utf8(job.path), e.what());
-                        std::lock_guard lock(mutex);
-                        if (!first_error)
-                            first_error = std::current_exception();
-                    }
-                }
-            }
-        };
-
         VideoColorMatrix parseColorMatrix(const std::string& mode) {
             if (mode == "bt709")
                 return VideoColorMatrix::BT709;
@@ -904,20 +832,39 @@ namespace lfs::slam {
             return 1.1f;
         }
 
+        struct ResolvedSampleVideo {
+            std::filesystem::path path;
+            bool is_per_clip = false;
+        };
+
+        bool hasMultipleSourceVideos(const Snapshot& state) {
+            return state.video_count > 1 || state.source_video_paths.size() > 1;
+        }
+
+        ResolvedSampleVideo resolveSampleVideo(const Snapshot& state,
+                                               uint32_t clip_index,
+                                               const std::filesystem::path& explicit_path) {
+            if (state.equirectangular)
+                return {};
+            if (!explicit_path.empty())
+                return {explicit_path, true};
+            if (clip_index < state.source_video_paths.size() && !state.source_video_paths[clip_index].empty())
+                return {state.source_video_paths[clip_index], true};
+            if (hasMultipleSourceVideos(state))
+                return {};
+            return {state.source_video_path, false};
+        }
+
+        ResolvedSampleVideo resolveSampleVideo(const Snapshot& state, const CameraSample& sample) {
+            return resolveSampleVideo(state, sample.source_video_index, sample.source_video_path);
+        }
+
         std::vector<const CameraSample*> collectEligibleExportSamples(
             const Snapshot& state,
-            const std::vector<CameraSample>& display_cameras) {
+            const std::vector<CameraSample>& display_cameras,
+            bool require_panorama_faces = false) {
             const auto is_live = [&](uint32_t id) {
                 return id == UINT32_MAX || (state.lens_count == 2 && id == UINT32_MAX - 1);
-            };
-            const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
-            const auto resolve_sample_video = [&](const CameraSample& c) -> std::filesystem::path {
-                if (!c.source_video_path.empty())
-                    return c.source_video_path;
-                if (c.source_video_index < state.source_video_paths.size() &&
-                    !state.source_video_paths[c.source_video_index].empty())
-                    return state.source_video_paths[c.source_video_index];
-                return multi_video ? std::filesystem::path{} : state.source_video_path;
             };
             std::unordered_map<std::string, bool> file_exists_cache;
             const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
@@ -933,13 +880,27 @@ namespace lfs::slam {
             };
 
             std::vector<const CameraSample*> candidates;
+            if (state.equirectangular) {
+                for (const auto& c : display_cameras) {
+                    if (is_live(c.id))
+                        continue;
+                    if (file_exists_cached(c.source_image_path)) {
+                        candidates.push_back(&c);
+                    } else if (require_panorama_faces) {
+                        throw std::runtime_error(LOC("capture.err_panorama_faces_missing"));
+                    }
+                }
+                if (require_panorama_faces && candidates.empty())
+                    throw std::runtime_error(LOC("capture.err_panorama_faces_missing"));
+                return candidates;
+            }
             if (state.lens_count == 2) {
                 for (const auto& c : display_cameras) {
                     if (is_live(c.id))
                         continue;
                     if (c.colmap_model_id > 0 && !c.colmap_params.empty() &&
                         (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
-                         file_exists_cached(resolve_sample_video(c)))) {
+                         file_exists_cached(resolveSampleVideo(state, c).path))) {
                         candidates.push_back(&c);
                     }
                 }
@@ -955,7 +916,7 @@ namespace lfs::slam {
                     if (is_live(c.id))
                         continue;
                     if (file_exists_cached(c.source_image_path) || file_exists_cached(c.image_path) ||
-                        file_exists_cached(resolve_sample_video(c))) {
+                        file_exists_cached(resolveSampleVideo(state, c).path)) {
                         candidates.push_back(&c);
                     }
                 }
@@ -987,16 +948,6 @@ namespace lfs::slam {
             if (traj.size() <= display_cameras.size())
                 return display_cameras;
 
-            const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
-            const auto resolve_video_for_clip = [&](const uint32_t clip_idx,
-                                                    const std::filesystem::path& explicit_path) -> std::filesystem::path {
-                if (!explicit_path.empty())
-                    return explicit_path;
-                if (clip_idx < state.source_video_paths.size() && !state.source_video_paths[clip_idx].empty())
-                    return state.source_video_paths[clip_idx];
-                return multi_video ? std::filesystem::path{} : state.source_video_path;
-            };
-
             std::unordered_map<std::string, bool> file_exists_cache;
             const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
                 if (p.empty())
@@ -1016,7 +967,7 @@ namespace lfs::slam {
                 if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
                     continue;
                 const bool has_img = !t.source_image_path.empty() && file_exists_cached(t.source_image_path);
-                const auto vp = resolve_video_for_clip(t.source_video_index, t.source_video_path);
+                const auto vp = resolveSampleVideo(state, t.source_video_index, t.source_video_path).path;
                 const bool has_vid = (t.source_pts != std::numeric_limits<int64_t>::min()) && file_exists_cached(vp);
                 if (has_img || has_vid)
                     ++extractable_traj;
@@ -1050,7 +1001,7 @@ namespace lfs::slam {
                 const auto& t = traj[ti];
                 if (!matrixFinite(t.rotation) || !vectorFinite(t.center))
                     continue;
-                const auto vp = resolve_video_for_clip(t.source_video_index, t.source_video_path);
+                const auto vp = resolveSampleVideo(state, t.source_video_index, t.source_video_path).path;
                 const bool has_img = !t.source_image_path.empty() && file_exists_cached(t.source_image_path);
                 const bool has_vid = (t.source_pts != std::numeric_limits<int64_t>::min()) && file_exists_cached(vp);
                 if (!has_img && !has_vid)
@@ -1391,21 +1342,10 @@ namespace lfs::slam {
                 });
 
             if (!need_video_indices.empty()) {
-                const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
-                const auto resolve_video = [&](const CameraSample& c) -> std::pair<std::filesystem::path, bool> {
-                    if (!c.source_video_path.empty())
-                        return {c.source_video_path, true};
-                    if (c.source_video_index < state.source_video_paths.size() &&
-                        !state.source_video_paths[c.source_video_index].empty())
-                        return {state.source_video_paths[c.source_video_index], true};
-                    if (multi_video)
-                        return {{}, false};
-                    return {state.source_video_path, false};
-                };
                 std::map<std::pair<std::string, int>, VideoExtractGroup> groups;
                 for (const size_t idx : need_video_indices) {
                     const auto* s = candidates[idx];
-                    const auto [vp, is_per_clip] = resolve_video(*s);
+                    const auto [vp, is_per_clip] = resolveSampleVideo(state, *s);
                     (void)is_per_clip;
                     if (!file_exists(vp)) {
                         sample_scores[idx] = 0.0f;
@@ -1432,7 +1372,7 @@ namespace lfs::slam {
                     reqs.reserve(g.indices.size());
                     for (const size_t idx : g.indices) {
                         const auto* s = candidates[idx];
-                        const auto [vp, is_per_clip] = resolve_video(*s);
+                        const auto [vp, is_per_clip] = resolveSampleVideo(state, *s);
                         (void)vp;
                         const double ts = (is_per_clip && s->source_local_timestamp >= 0.0)
                                               ? s->source_local_timestamp
@@ -2002,21 +1942,6 @@ namespace lfs::slam {
             std::error_code ec;
             return lfs::core::native_fs::is_regular_file(p, ec);
         };
-        const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
-        struct ResolvedSampleVideo {
-            std::filesystem::path path;
-            bool is_per_clip = false;
-        };
-        const auto resolve_sample_video = [&](const CameraSample& c) -> ResolvedSampleVideo {
-            if (!c.source_video_path.empty())
-                return {c.source_video_path, true};
-            if (c.source_video_index < state.source_video_paths.size() &&
-                !state.source_video_paths[c.source_video_index].empty())
-                return {state.source_video_paths[c.source_video_index], true};
-            if (multi_video)
-                return {{}, false};
-            return {state.source_video_path, false};
-        };
         std::unordered_map<std::string, bool> file_exists_cache;
         const auto file_exists_cached = [&](const std::filesystem::path& p) -> bool {
             if (p.empty())
@@ -2028,8 +1953,9 @@ namespace lfs::slam {
             file_exists_cache.emplace(key, exists);
             return exists;
         };
+        const bool multi_video = hasMultipleSourceVideos(state);
         const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
-        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, candidate_storage);
+        auto candidates = collectEligibleExportSamples(state, candidate_storage, /*require_panorama_faces=*/true);
         if (state.lens_count == 2 && candidates.empty()) {
             throw std::runtime_error(
                 "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
@@ -2063,7 +1989,7 @@ namespace lfs::slam {
             if (!matrixFinite(sample->rotation) || !vectorFinite(sample->center))
                 continue;
 
-            const auto resolved_video = resolve_sample_video(*sample);
+            const auto resolved_video = resolveSampleVideo(state, *sample);
             const std::filesystem::path& sample_video_path = resolved_video.path;
             const bool sample_have_video = file_exists_cached(sample_video_path);
             int width = 0;
@@ -2400,7 +2326,7 @@ namespace lfs::slam {
 
         if (!video_extract_groups.empty()) {
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 10, 95);
+            BoundedImageWriter writer(4, 10, 95);
             std::vector<const VideoExtractGroup*> group_list;
             group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
@@ -2439,6 +2365,7 @@ namespace lfs::slam {
             });
             writer.finish();
             writer.rethrowIfError();
+            report(DatasetExportPhase::Images, materialized, images.size());
         }
 
         // Filter out any unmaterialized frames (e.g., corrupted EOF video packet) and renumber ids cleanly.
@@ -2612,8 +2539,13 @@ namespace lfs::slam {
                 }
             }
         }
+        if (report_masks)
+            report(DatasetExportPhase::Masks, images.size(), images.size());
 
-        report(DatasetExportPhase::Preparing);
+        if (!undistortion.empty())
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
+
+        report(DatasetExportPhase::Writing);
         std::vector<ColmapPoint3D> exported_points;
         const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
                                state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
@@ -3043,10 +2975,6 @@ namespace lfs::slam {
             }
         }
 
-        if (!undistortion.empty())
-            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
-
-        report(DatasetExportPhase::Writing);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         for (const auto& img : images) {
@@ -3414,26 +3342,24 @@ namespace lfs::slam {
         const std::filesystem::path& image_cache_dir,
         const PointCloudPruneOptions& prune_options,
         const DatasetFrameSelectionOptions& frame_selection,
-        std::unordered_map<uint32_t, float>* sharpness_cache) {
+        std::unordered_map<uint32_t, float>* sharpness_cache,
+        const DatasetExportProgress& progress) {
         const auto began = std::chrono::steady_clock::now();
+        const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
+            if (progress)
+                progress(phase, done, total);
+        };
+        report(DatasetExportPhase::Preparing);
         const auto file_exists = [](const std::filesystem::path& p) {
             if (p.empty())
                 return false;
             std::error_code ec;
             return lfs::core::native_fs::is_regular_file(p, ec);
         };
-        const bool multi_video = state.video_count > 1 || state.source_video_paths.size() > 1;
-        const auto resolve_sample_video = [&](const CameraSample& c) -> std::filesystem::path {
-            if (!c.source_video_path.empty())
-                return c.source_video_path;
-            if (c.source_video_index < state.source_video_paths.size() &&
-                !state.source_video_paths[c.source_video_index].empty())
-                return state.source_video_paths[c.source_video_index];
-            return multi_video ? std::filesystem::path{} : state.source_video_path;
-        };
 
+        const bool multi_video = hasMultipleSourceVideos(state);
         const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
-        std::vector<const CameraSample*> candidates = collectEligibleExportSamples(state, candidate_storage);
+        auto candidates = collectEligibleExportSamples(state, candidate_storage, /*require_panorama_faces=*/true);
         if (frame_selection.enabled && candidates.size() > 2) {
             const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
             std::unordered_set<uint32_t> keep_ids(
@@ -3462,7 +3388,7 @@ namespace lfs::slam {
         for (const auto* sample : candidates) {
             if (!matrixFinite(sample->rotation) || !vectorFinite(sample->center))
                 continue;
-            const auto sample_video_path = resolve_sample_video(*sample);
+            const auto sample_video_path = resolveSampleVideo(state, *sample).path;
             const bool sample_have_video = file_exists(sample_video_path);
             int width = 0, height = 0, sensor_width = 0, sensor_height = 0;
             const int sample_disp_rot =
@@ -3720,6 +3646,8 @@ namespace lfs::slam {
         std::vector<int> resolved_widths(images.size(), 0);
         std::vector<int> resolved_heights(images.size(), 0);
         std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+        size_t materialized = 0;
+        report(DatasetExportPhase::Images, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
@@ -3738,6 +3666,7 @@ namespace lfs::slam {
                     rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
                     resolved_image_paths[i] = dest;
                 }
+                report(DatasetExportPhase::Images, ++materialized, images.size());
                 continue;
             }
 
@@ -3775,6 +3704,7 @@ namespace lfs::slam {
                     resolved_widths[i] = (img.rotate_cw_turns % 2 != 0) ? staged_h : staged_w;
                     resolved_heights[i] = (img.rotate_cw_turns % 2 != 0) ? staged_w : staged_h;
                 }
+                report(DatasetExportPhase::Images, ++materialized, images.size());
             } else if (sample_have_video) {
                 const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
                 auto& group = video_extract_groups[group_key];
@@ -3791,13 +3721,14 @@ namespace lfs::slam {
             const auto images_dir = ensure_cache_dir() / "images";
             lfs::core::native_fs::create_directories(images_dir);
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedJpegWriter writer(4, 10, 95);
+            BoundedImageWriter writer(4, 10, 95);
             std::vector<const VideoExtractGroup*> group_list;
             group_list.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
                 (void)group_key;
                 group_list.push_back(&group);
             }
+            std::mutex progress_mutex;
             runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
                 const auto& group = *group_list[gi];
                 std::vector<NativeFrameRequest> reqs;
@@ -3823,11 +3754,15 @@ namespace lfs::slam {
                         resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
                         resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
                         writer.push(dest, oriented);
+                        std::lock_guard lock(progress_mutex);
+                        ++materialized;
+                        report(DatasetExportPhase::Images, materialized, images.size());
                     },
                     stop, state.packed_fisheye.has_value());
             });
             writer.finish();
             writer.rethrowIfError();
+            report(DatasetExportPhase::Images, materialized, images.size());
         }
 
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
@@ -3836,6 +3771,12 @@ namespace lfs::slam {
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
         std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
+        const bool report_masks = progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
+                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid() ||
+                                             img.secondary_valid_mask.is_valid();
+                                  });
+        if (report_masks)
+            report(DatasetExportPhase::Masks, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
@@ -4001,12 +3942,17 @@ namespace lfs::slam {
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
             out_cameras.push_back(std::move(cam_obj));
+            if (report_masks)
+                report(DatasetExportPhase::Masks, i + 1, images.size());
         }
+        if (report_masks)
+            report(DatasetExportPhase::Masks, images.size(), images.size());
 
         if (out_cameras.size() < 2) {
             throw std::runtime_error(
                 "In-memory SLAM handoff requires at least 2 persisted keyframe images; use disk COLMAP export instead");
         }
+        report(DatasetExportPhase::Writing);
         cam_centroid /= double(out_cameras.size());
         const double cam_span = (out_cameras.size() >= 2 && vectorFinite(cam_min) && vectorFinite(cam_max))
                                     ? glm::length(cam_max - cam_min)

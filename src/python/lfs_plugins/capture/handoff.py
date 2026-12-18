@@ -128,10 +128,13 @@ class SlamHandoffMixin:
         vpaths = list(getattr(self, "video_paths", []) or [])
         calib_path = str(getattr(self, "calibration_path", "") or "")
         slam_target = self.resolved_slam_path or self.capture_path
+        if vpaths and (self.source_kind == "video" or len(vpaths) > 1):
+            slam_target = vpaths[0]
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
-            "save_camera_images": True,
+            "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
+            "capture_source": self.source,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
         if not self.calibration_info.get("cameras"):
@@ -140,13 +143,14 @@ class SlamHandoffMixin:
             start_kwargs["work_directory"] = work_directory
         if calib_path:
             start_kwargs["calibration"] = calib_path
+        if self.metadata.get("assume_equirectangular"):
+            start_kwargs["assume_equirectangular"] = True
         layout = self.metadata.get("packed_fisheye_layout")
         if layout:
             start_kwargs["packed_fisheye_layout"] = layout
             start_kwargs["reverse_packed_lenses"] = bool(self.metadata.get("reverse_packed_lenses", False))
         if len(vpaths) > 1:
             start_kwargs["videos"] = vpaths
-            slam_target = vpaths[0]
             if self._excluded_clips:
                 # The range and masks use Capture's original clip order.
                 start_kwargs["auto_order_clips"] = False
@@ -226,6 +230,9 @@ class SlamHandoffMixin:
         self.chase = None
         self.camera.mode = "chase"
         self.stage = 4
+        for step in (2, 3):
+            if self.status.get(step) == "ready":
+                self.status[step] = "done"
         self.status[4] = "running"
         self.status[5] = "locked"
         self.collapse_state = "none"
@@ -277,7 +284,7 @@ class SlamHandoffMixin:
 
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
-            self.cutaway_mode = "off" if self.cutaway_mode == "auto" else "auto"
+            self.cutaway_mode = "off" if self.cutaway_mode == "on" else "on"
             if self.publisher is not None:
                 try:
                     self.publisher.set_cutaway_mode(self.cutaway_mode)
@@ -285,6 +292,10 @@ class SlamHandoffMixin:
                     pass
         elif key in self.visual_opts:
             self.visual_opts[key] = not self.visual_opts[key]
+            if key == "show_slam_mask":
+                self.match_rev += 1
+                if hasattr(self, "match_lens_rev"):
+                    self.match_lens_rev = [r + 1 for r in self.match_lens_rev]
             if key in ("show_camera_frustum", "show_overlays"):
                 settings = lf.get_render_settings()
                 if settings is not None:
@@ -607,26 +618,56 @@ class SlamHandoffMixin:
         e, t = cam.eye, cam.target
         return math.degrees(math.atan2(e[0] - t[0], e[2] - t[2]))
 
+    def timeline_is_visible(self) -> bool:
+        if not self.timeline_visible:
+            return False
+        is_enabled = getattr(lf.ui, "is_panel_enabled", None)
+        if callable(is_enabled):
+            try:
+                if not is_enabled("lfs.capture_timeline"):
+                    return False
+            except Exception:
+                pass
+        is_collapsed = getattr(lf.ui, "is_bottom_dock_collapsed", None)
+        if callable(is_collapsed):
+            try:
+                if is_collapsed():
+                    return False
+            except Exception:
+                pass
+        return True
+
     def _sync_timeline_dock(self, force: bool = False) -> None:
         if not force and self._applied_timeline == self.timeline_visible:
             return
         self._applied_timeline = self.timeline_visible
         try:
             if self.timeline_visible:
-                lf.ui.set_panel_enabled("lfs.capture_timeline", True)
-                lf.ui.set_bottom_dock_collapsed(False)
-                lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+                if hasattr(lf.ui, "set_panel_enabled"):
+                    lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+                if hasattr(lf.ui, "set_bottom_dock_collapsed"):
+                    lf.ui.set_bottom_dock_collapsed(False)
+                if hasattr(lf.ui, "activate_bottom_dock_tab"):
+                    lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
             else:
-                lf.ui.set_bottom_dock_collapsed(True)
+                if hasattr(lf.ui, "set_bottom_dock_collapsed"):
+                    lf.ui.set_bottom_dock_collapsed(True)
         except Exception as error:
             self.error = lf.ui.tr("capture.err_timeline_dock").format(error=error)
+
+    def show_timeline(self) -> None:
+        self.timeline_visible = True
+        if self.timeline_mode == "match" and self.slam_phase == "done":
+            self.set_timeline_mode("range")
+        self._sync_timeline_dock(force=True)
+        self.touch()
 
     def toggle_timeline(self) -> None:
         now = time.monotonic()
         if now - self._last_toggle < 0.2:
             return
         self._last_toggle = now
-        self.timeline_visible = not self.timeline_visible
+        self.timeline_visible = not self.timeline_is_visible()
         if self.timeline_visible and self.timeline_mode == "match" and self.slam_phase == "done":
             self.set_timeline_mode("range")
         self._sync_timeline_dock(force=True)
@@ -741,6 +782,10 @@ class SlamHandoffMixin:
 
         def report(phase, completed, total):
             progress_state[0] = (phase, completed, total)
+            try:
+                lf.ui.request_redraw()
+            except Exception:
+                pass
 
         future = self.pool.submit(
             self._export_colmap_dataset, self.session, target, frame_sel,
@@ -750,6 +795,7 @@ class SlamHandoffMixin:
         self.dataset_export_cancel = cancel
         self.dataset_export_progress = progress_state
         self._shown_export_progress = None
+        self._export_has_undistort = bool(undistort)
         self.dataset_export_only = export_only
         self.handoff_phase = "exporting"
         self.status[5] = "running"
@@ -757,6 +803,15 @@ class SlamHandoffMixin:
         self.export_future = future
         self.export_future.add_done_callback(lambda _f: lf.ui.request_redraw())
         self.touch()
+
+    @staticmethod
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None):
+        if progress is not None:
+            try:
+                return prepare(frame_sel, scene_generation, progress=progress)
+            except TypeError:
+                pass
+        return prepare(frame_sel, scene_generation)
 
     def train(self, output_dir: str | None = None) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
@@ -770,8 +825,23 @@ class SlamHandoffMixin:
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
         prepare = getattr(self.session, "_prepare_handoff", None)
         if not explicit_export and callable(prepare):
+            progress_state = [None]
+
+            def report(phase, completed, total):
+                progress_state[0] = (phase, completed, total)
+                try:
+                    lf.ui.request_redraw()
+                except Exception:
+                    pass
+
             self._handoff_frame_selection = frame_sel
-            self.handoff_future = self.pool.submit(prepare, frame_sel, self._handoff_scene_generation)
+            self.dataset_export_progress = progress_state
+            self._shown_export_progress = None
+            self._export_has_undistort = False
+            self.dataset_export_only = False
+            self.handoff_future = self.pool.submit(
+                self._run_prepare_handoff, prepare, frame_sel, self._handoff_scene_generation, report,
+            )
             self.handoff_future.add_done_callback(lambda _f: lf.ui.request_redraw())
             self.handoff_phase = "loading"
             self.status[5] = "running"
@@ -811,6 +881,7 @@ class SlamHandoffMixin:
             self.dataset_export_cancel = None
         self.export_future = None
         self.dataset_export_progress = self._shown_export_progress = None
+        self._export_has_undistort = False
         self._handoff_frame_selection = None
         self._handoff_scene_generation = None
         self.handoff_phase = self.status[5] = "ready"
@@ -820,11 +891,17 @@ class SlamHandoffMixin:
         if self._handoff_scene_stale():
             self._discard_stale_handoff()
             return
+        if self.dataset_export_progress is not None:
+            current_progress = self.dataset_export_progress[0]
+            if current_progress != self._shown_export_progress:
+                self._shown_export_progress = current_progress
+                self.touch()
         if self.handoff_future is not None:
             if not self.handoff_future.done():
                 return
             future, self.handoff_future = self.handoff_future, None
             frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
+            self.dataset_export_progress = self._shown_export_progress = None
             try:
                 apply_dataset = future.result()
                 self._configure_training_params_for_handoff(has_masks=False)
@@ -849,11 +926,6 @@ class SlamHandoffMixin:
             self.handoff_t = time.monotonic()
             self.touch()
             return
-        if self.dataset_export_progress is not None:
-            current_progress = self.dataset_export_progress[0]
-            if current_progress != self._shown_export_progress:
-                self._shown_export_progress = current_progress
-                self.touch()
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
             self.dataset_export_cancel = None
@@ -914,7 +986,8 @@ class SlamHandoffMixin:
         return names
 
     def _apply_range_to_cameras(self, names: list[str]) -> None:
-        kept = self.kept_set()
+        times = getattr(self, "frame_times", ()) or ()
+        rng = getattr(self, "capture_range", None)
         disabled = []
         for name in names:
             base = os.path.splitext(os.path.basename(name))[0]
@@ -929,7 +1002,8 @@ class SlamHandoffMixin:
                     pair = int(base.split("_rig_", 1)[1].split("_")[0])
                 except (IndexError, ValueError):
                     pair = None
-            if pair is not None and 0 <= pair < self.frame_count and pair not in kept:
+            if (pair is not None and 0 <= pair < len(times)
+                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)):
                 try:
                     lf.set_camera_training_enabled(name, False)
                     disabled.append(name)

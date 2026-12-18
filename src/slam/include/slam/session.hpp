@@ -28,6 +28,8 @@
 
 namespace lfs::slam {
 
+    class CaptureSource;
+
     enum class DepthMethod : uint8_t { Automatic,
                                        Learned,
                                        None };
@@ -81,6 +83,7 @@ namespace lfs::slam {
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
         std::filesystem::path calibration;
         std::optional<PackedFisheyeSource> packed_fisheye;
+        bool assume_equirectangular = false;
         std::filesystem::path work_directory;                      // Optional per-run directory for Capture working files.
         std::filesystem::path camera_image_directory;              // Persistent GUI camera images; empty for headless tracking.
         std::filesystem::path depth_weights;                       // DA3METRIC-LARGE .lfw weights for monocular and dual-fisheye rig depth.
@@ -117,6 +120,7 @@ namespace lfs::slam {
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;
         double sparse_publish_interval = 0.1;                 // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
+        bool render_live_preview = true;                      // Render CPU feature/match flow preview overlays (disabled in headless CLI).
         int parallel_submap_workers = 0;                      // 0=auto (parallel for offline multi-video), 1=sequential, 2..4=parallel submap workers.
         bool auto_order_clips = true;                         // Fast multi-video pre-scan (timestamps/GPS/PlaceDB) to order overlapping clips.
         double rig_display_interval_s = 0.5;                  // Periodic rig display sample interval.
@@ -124,6 +128,7 @@ namespace lfs::slam {
         size_t maximum_frames = 0;                            // Optional frame limit; zero means the entire source.
         double start_timestamp = 0;                           // Original source time; zero starts at the beginning.
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
+        std::shared_ptr<const CaptureSource> capture_source;  // Reuse the open panorama timeline while its source is unchanged.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
         bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
         std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
@@ -625,6 +630,7 @@ namespace lfs::slam {
         int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
         std::filesystem::path source_video_path;
+        bool equirectangular = false;
         std::vector<std::filesystem::path> source_video_paths;
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
@@ -771,7 +777,8 @@ namespace lfs::slam {
         [[nodiscard]] InMemoryDatasetResult buildInMemoryDataset(
             const std::filesystem::path& image_cache_dir = {},
             size_t max_points = 0,
-            const DatasetFrameSelectionOptions& frame_selection = {}) const;
+            const DatasetFrameSelectionOptions& frame_selection = {},
+            const DatasetExportProgress& progress = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;
