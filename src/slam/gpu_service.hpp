@@ -33,10 +33,12 @@ namespace lfs::slam {
     };
 
     struct SiftExtractRequest {
-        core::Tensor rgb;
+        core::Tensor rgb; // [H, W, 3] RGB or [H, W] uint8 grayscale, CPU or CUDA.
         bool canonical_order = false;
         bool compute_hashes = false;
         bool allow_low_texture_boost = true;
+        bool skip_physical_groups = false;
+        std::optional<TrackingExtractConfig> config_override;
     };
 
     struct SiftExtractResult {
@@ -60,9 +62,11 @@ namespace lfs::slam {
 
     struct DepthInferResult {
         core::Tensor depth_cpu;  // [1, H, W] float32 metric/canonical depth.
-        core::Tensor mask_cpu;   // [1, H, W] float32 non-sky confidence [0, 1].
+        core::Tensor mask_cpu;   // [1, H, W] float32 non-sky validity mask [0, 1] (after edge suppression).
+        core::Tensor sky_cpu;    // [1, H, W] float32 raw DA3 sky head response (before edge suppression), or invalid.
         core::Tensor normal_cpu; // [1, H, W, 3] float32 OpenCV camera-space unit normals.
         float metric_scale = 1.0f;
+        float sky_threshold = 0.3f;
     };
 
     inline constexpr size_t kNeuralPlaceDescriptorDim = 1024;

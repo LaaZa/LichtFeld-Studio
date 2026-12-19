@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -28,7 +29,10 @@ namespace lfs::training::kernels {
         constexpr int kCount = 7;
         constexpr int kMeanExpectedDepth = 8;
         constexpr int kSigmaP = 9;
-        constexpr int kSlotCount = 10;
+        constexpr int kMeanP = 10;
+        constexpr int kMeanD = 11;
+        constexpr int kSigmaFloor = 12;
+        constexpr int kSlotCount = 14;
     } // namespace depth_loss_slots
 
     // Softening floor for depth inversion, as a fraction of the weighted mean
@@ -38,6 +42,12 @@ namespace lfs::training::kernels {
     constexpr float kDepthLossMinAlpha = 1.0e-3f;
     // Geman-McClure influence peaks at |r| ~ 1.15*sigma and decays beyond; bounded influence replaces validity gates.
     constexpr float kDepthLossResidualScale = 2.0f;
+    // Minimum sigma bounds preventing flat-render gradient collapse (P1).
+    constexpr float kDepthLossTargetSigmaFraction = 0.5f;
+    constexpr float kDepthLossMinRelSigma = 0.02f;
+    constexpr float kDepthLossMetricSigmaAbs = 0.05f;
+    constexpr float kDepthLossMetricSigmaRel = 0.01f;
+    constexpr int kDepthAnchorMinSamples = 256;
     // Ridge term on the prior variance in the affine fits. Near the 8-bit
     // quantization noise floor the slope shrinks toward zero.
     constexpr float kDepthLossTargetVarRidge = 1.5e-5f;
@@ -65,6 +75,10 @@ namespace lfs::training::kernels {
         int samples = 0;
         DepthAnchorCandidate disparity;
         DepthAnchorCandidate depth;
+        // Trainer-only flag (not serialized in anchor sidecar JSON): when true,
+        // uses a physically calibrated metric inverse-depth sigma floor instead of
+        // the relative SSI dispersion floor.
+        bool metric = false;
     };
 
     // Projects sparse points into the camera, samples the prior, and fits both
@@ -99,6 +113,11 @@ namespace lfs::training::kernels {
         bool pinhole_ray_distance = false;
     };
 
+    struct DepthAnchorCollectOptions {
+        bool visibility = false;
+        int min_samples = kDepthAnchorMinSamples;
+    };
+
     [[nodiscard]] std::vector<float2> collect_depth_anchor_samples(
         const float* points_xyz, // [N,3] CUDA
         size_t num_points,
@@ -114,7 +133,8 @@ namespace lfs::training::kernels {
         const float aabb_lo[3],
         const float aabb_hi[3],
         cudaStream_t stream = nullptr,
-        const DepthCameraProjection& projection = {});
+        const DepthCameraProjection& projection = {},
+        DepthAnchorCollectOptions options = {});
 
     // CPU half of fit_depth_anchor: robust affine fits over collected samples.
     // Pure host work — safe to run across a worker thread pool.
@@ -160,6 +180,44 @@ namespace lfs::training::kernels {
         const DepthAnchor* anchor = nullptr,
         cudaStream_t stream = nullptr,
         const float* pixel_weight = nullptr,
-        const DepthRayGrid* ray_grid = nullptr);
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* confidence = nullptr,
+        bool wrap_horizontal = false);
+
+    struct MetricDepthLossOptions {
+        float deadband_m = 0.02f;
+        float sigma_abs_m = 0.02f;
+        float sigma_rel = 0.015f;
+        float mono_sigma_abs_m = 0.05f;
+        float mono_sigma_rel = 0.05f;
+        float mono_confidence_threshold = 0.99f;
+        float huber_k = 1.345f;
+        float outlier_taper_start = 0.0f; // Optional C1 cosine redescending taper start (in sigma units; <= huber_k disables -> pure Huber)
+        float outlier_taper_end = 0.0f;   // Optional C1 cosine redescending taper end where gradient reaches 0
+        float gradient_term_weight = 0.0f;
+        float grad_jump_rel = 0.05f;
+        bool wrap_horizontal = false;
+        const std::uint8_t* mono_source_mask = nullptr;
+    };
+
+    // Physically calibrated metric Huber depth supervision in linear depth (meters)
+    // with per-pixel noise scale sigma(Z) = sigma_abs + sigma_rel * Z and deadband.
+    // Reuses depth_loss_partial_count(num_pixels) for `partial_sums`.
+    void launch_metric_depth_loss(
+        const float* rendered_depth_accum,
+        const float* rendered_alpha_accum,
+        const float* target_depth,
+        float* grad_depth,
+        float* grad_alpha,
+        float* loss_out,
+        float* partial_sums,
+        int width,
+        int height,
+        float weight,
+        const MetricDepthLossOptions& options = {},
+        cudaStream_t stream = nullptr,
+        const float* pixel_weight = nullptr,
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* confidence = nullptr);
 
 } // namespace lfs::training::kernels

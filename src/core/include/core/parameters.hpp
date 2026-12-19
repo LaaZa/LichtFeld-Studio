@@ -224,6 +224,10 @@ namespace lfs::core {
             return !canonical_training_profile_name(profile).empty();
         }
 
+        [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
+            return mode == "metric";
+        }
+
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;
@@ -349,15 +353,19 @@ namespace lfs::core {
             bool use_alpha_as_mask = true;            // Auto-use alpha channel from RGBA images as mask
 
             // Depth supervision
-            bool use_depth_loss = false;         // Use dataset depth maps when available
-            float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
-            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, ssi-depth, or metric
-            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with DA3
+            bool use_depth_loss = false;           // Use dataset depth maps when available
+            float depth_loss_weight = 2.0f;        // Depth supervision weight (decays over training)
+            std::string depth_loss_mode = "ssi";   // ssi (auto prior), ssi-disparity, ssi-depth, or metric
+            bool depth_auto_generate = true;       // Generate missing/mismatched maps from images/ with DA3
+            bool surface_consistent_depth = false; // Use exact ray-density (GUT) / conjugate-plane (FastGS) surface depth (enabled by lidar profile)
+            float lidar_depth_weight = 0.0f;       // Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure; 4e-4 in lidar profile)
+            float lidar_depth_late_floor = 0.0f;   // Late-stage C1 cosine anchor floor for LiDAR depth [0, 1] (0 disables post-45% anchors; 0.15 in lidar profile)
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
             bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with DA3
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
+            float normal_prior_depth_weight = -1.0f;  // Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)
             float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
@@ -499,6 +507,11 @@ namespace lfs::core {
             // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
             // of the run and fits its grid over the last third. Call once the iteration count is final.
             void freeze_all_but_colors();
+            [[nodiscard]] bool geometry_frozen() const noexcept {
+                return means_lr <= 0.0f && means_lr_end <= 0.0f &&
+                       scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
+                       rotation_lr <= 0.0f && opacity_lr <= 0.0f;
+            }
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;

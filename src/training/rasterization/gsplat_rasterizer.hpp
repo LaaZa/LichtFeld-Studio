@@ -105,6 +105,7 @@ namespace lfs::training {
         float radius_clip = 0.0f;
         float scaling_modifier = 1.0f;
         bool calc_compensations = false;
+        bool surface_depth = false;
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         CameraModelType camera_model = PINHOLE;
 
@@ -143,7 +144,8 @@ namespace lfs::training {
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
         const lfs::core::Tensor& bg_image = {},
-        const GsplatTemporalSample* temporal = nullptr);
+        const GsplatTemporalSample* temporal = nullptr,
+        bool surface_depth = false);
 
     // Explicit backward pass - computes gradients and accumulates into optimizer
     void gsplat_rasterize_backward(
@@ -158,7 +160,8 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_depth = {},
         const lfs::core::Tensor& grad_normal = {},
         float flatten_weight = 0.f,
-        TemporalRasterTensors* temporal_gradient_scratch = nullptr);
+        TemporalRasterTensors* temporal_gradient_scratch = nullptr,
+        bool value_only_geometry_grad = false);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;
@@ -172,10 +175,11 @@ namespace lfs::training {
         bool mip_filter = false,
         GsplatRenderMode render_mode = GsplatRenderMode::RGB,
         bool use_gut = false,
-        const lfs::core::Tensor& bg_image = {}) {
+        const lfs::core::Tensor& bg_image = {},
+        bool surface_depth = false) {
         auto result = gsplat_rasterize_forward(
             viewpoint_camera, gaussian_model, bg_color, 0, 0, 0, 0,
-            scaling_modifier, mip_filter, render_mode, use_gut, bg_image);
+            scaling_modifier, mip_filter, render_mode, use_gut, bg_image, nullptr, surface_depth);
         if (!result) {
             throw std::runtime_error(result.error());
         }

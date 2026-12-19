@@ -46,6 +46,10 @@ namespace lfs::core {
     LFS_CORE_API std::tuple<unsigned char*, int, int>
     load_image_grayscale_from_memory(const uint8_t* data, size_t size);
 
+    LFS_CORE_API bool
+    encode_jpeg_memory(const uint8_t* data, int width, int height, int channels,
+                       int quality, std::vector<uint8_t>& out);
+
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div = -1, int max_width = 0);
 
@@ -123,6 +127,15 @@ namespace lfs::core {
     // (e.g. Blender's default view transform) often save normal passes through
     // it; decoding those linearly skews every normal by tens of degrees.
     LFS_CORE_API float srgb_encoding_to_linear(float v);
+    // Neutral [0,1] normal encoding (~0.5, 0.5, 0.5) represents "no normal" (sky/holes).
+    // Checking linear |2*rgb - 1|^2 < 0.01 rejects neutral pixels before sRGB decoding can
+    // map 0.5 -> 0.214 and fabricate a unit-length vector (~(-0.57, -0.57, -0.57)).
+    [[nodiscard]] inline bool is_neutral_normal_prior(const float r, const float g, const float b) noexcept {
+        const float lx = r * 2.0f - 1.0f;
+        const float ly = g * 2.0f - 1.0f;
+        const float lz = b * 2.0f - 1.0f;
+        return (lx * lx + ly * ly + lz * lz) < 0.01f;
+    }
     // In-place sRGB->linear on already-decoded normals (n in [-1,1]).
     LFS_CORE_API void srgb_normal_prior_to_linear_chw(float* data, size_t value_count);
 

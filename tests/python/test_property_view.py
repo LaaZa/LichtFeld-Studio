@@ -760,6 +760,10 @@ EXPECTED_ADVANCED_IDS = (
     "densify_structure_weight",
     "morton_reorder_interval",
     "min_opacity",
+    "surface_consistent_depth",
+    "lidar_depth_weight",
+    "lidar_depth_late_floor",
+    "normal_prior_depth_weight",
     "grow_fraction",
     "opacity_decay",
     "scale_decay",
@@ -809,7 +813,7 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 128
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 132
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -862,18 +866,21 @@ def test_registry_placement_groups_auto_rows_and_leaves_new_ones_in_more_paramet
     assert resolved["learning_rates_registry"] == (
         "means_lr_end", "ray_depth_lr", "scaling_lr_end", "late_lr_anneal", "cropbox_lr_scale"
     )
-    # Crop-at-end has no curated placement and remains in More Parameters.
-    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - {"crop_to_cropbox"})
-    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == ("crop_to_cropbox",)
+    expected_more_parameters = (
+        "crop_to_cropbox",
+        "surface_consistent_depth",
+        "lidar_depth_weight",
+        "lidar_depth_late_floor",
+        "normal_prior_depth_weight",
+    )
+    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - set(expected_more_parameters))
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == expected_more_parameters
 
     future_group = {
         "properties": [*group_info["properties"], {"id": "future_scalar", "type": "float"}]
     }
     resolved = {run.id: run.prop_ids for run in property_view.resolve_runs(future_group)}
-    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (
-        "crop_to_cropbox",
-        "future_scalar",
-    )
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (*expected_more_parameters, "future_scalar")
 
 
 def test_strategy_applicability_filters_auto_rows_and_search(lf):
@@ -1059,7 +1066,11 @@ def test_iteration_edit_through_the_training_panel(lf, monkeypatch, case):
 
     original, original_eval, original_save = snapshot()
     panel = TrainingPanel()
-    panel._auto_scale_steps_locked = case != "unlocked"
+    monkeypatch.setattr(
+        panel,
+        "_step_scaling_auto_effective",
+        lambda: case != "unlocked",
+    )
     row = next(row for row in _all_rows(lf) if row["id"] == "iterations")
     binding = property_view.SectionBinding(
         "training", [row], lambda: params, {}, lambda _: None,
@@ -1106,39 +1117,120 @@ def test_rejected_relock_preserves_panel_and_shows_warmup_error(lf, monkeypatch)
     from lfs_plugins.training_panel import TrainingPanel
 
     params = lf.optimization_params()
-    fields = ("iterations", "steps_scaler", "color_variance_warmup_iters", "color_variance_weight")
-    original = [params.get(name) for name in fields]
-    # The headless store exposes the native scaler and validator without a viewer's camera service.
-    def scale_for_cameras(count):
-        assert count == 300
-        params.apply_step_scaling(count / 300)
-
-    notices = []
-    monkeypatch.setattr(type(params), "has_params", lambda self: True)
-    monkeypatch.setattr(type(params), "auto_scale_steps", lambda self, count: scale_for_cameras(count))
-    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(active_camera_count=300))
-    monkeypatch.setattr(lf.ui, "message_dialog", lambda title, message, style: notices.append((message, style)))
-    panel = TrainingPanel()
-    panel._on_step_scaling_lock_toggle()
-    panel._auto_scaled_for_cameras = 600
-    panel._auto_scale_user_override = True
+    original = (
+        params.iterations,
+        params.steps_scaler,
+        params.color_variance_warmup_iters,
+        params.color_variance_weight,
+        params.eval_steps,
+        params.save_steps,
+    )
     try:
-        for name, value in zip(fields, (60000, 2.0, 59999, 1.0)):
-            params.set(name, value)
-        assert not params.validate()
+        params.apply_step_scaling(2.0)
+        params.color_variance_weight = 1.0
+        params.color_variance_warmup_iters = params.iterations - 1
+        before = (
+            params.iterations,
+            params.steps_scaler,
+            params.color_variance_warmup_iters,
+            params.color_variance_weight,
+        )
+
+        class _RejectingRelockProxy:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.auto_schedule_locked = False
+                self.auto_schedule_static_manual_override = False
+                self.temporal_training = False
+                self.temporal_auto_manual = False
+
+            def has_params(self):
+                return True
+
+            def set_auto_schedule_locked(self, locked, resume_manual=False):
+                assert locked is True
+                assert resume_manual is False
+                # Verify real native scaling rejects the warmup constraint without mutating params.
+                with pytest.raises(ValueError, match="color_variance_warmup_iters"):
+                    self._wrapped.apply_step_scaling(1.0)
+                raise ValueError(
+                    "color_variance_warmup_iters must be less than iterations"
+                )
+
+        proxy = _RejectingRelockProxy(params)
+        notices = []
+        monkeypatch.setattr(lf, "optimization_params", lambda: proxy)
+        monkeypatch.setattr(
+            lf.ui,
+            "message_dialog",
+            lambda title, message, style: notices.append((message, style)),
+        )
+        panel = TrainingPanel()
+
         panel._on_step_scaling_lock_toggle()
-        assert not panel._auto_scale_steps_locked
-        assert panel._auto_scaled_for_cameras == 600
-        assert panel._auto_scale_user_override
-        assert [params.get(name) for name in fields] == [60000, 2.0, 59999, 1.0]
-        assert len(notices) == 1
-        assert "color_variance_warmup_iters must be less than iterations" in notices[0][0]
-        assert notices[0][1] == "error"
+
+        assert not proxy.auto_schedule_locked
+        assert (
+            params.iterations,
+            params.steps_scaler,
+            params.color_variance_warmup_iters,
+            params.color_variance_weight,
+        ) == before
+        assert notices == [
+            (
+                "color_variance_warmup_iters must be less than iterations",
+                "error",
+            )
+        ]
     finally:
-        params.set("color_variance_weight", 0.0)
-        params.set("color_variance_warmup_iters", 0)
-        for name, value in zip(fields, original):
-            params.set(name, value)
+        params.color_variance_weight = original[3]
+        params.color_variance_warmup_iters = original[2]
+        if params.steps_scaler != original[1]:
+            params.apply_step_scaling(1.0)
+            if original[1] != 1.0:
+                params.apply_step_scaling(original[1])
+        params.iterations = original[0]
+        params.clear_eval_steps()
+        for step in original[4]:
+            params.add_eval_step(step)
+        params.clear_save_steps()
+        for step in original[5]:
+            params.add_save_step(step)
+
+
+def test_background_thread_set_scaled_iterations_manual_override_gil_safe(lf):
+    import threading
+
+    params = lf.optimization_params()
+    original = (
+        params.iterations,
+        params.steps_scaler,
+        params.eval_steps,
+        params.save_steps,
+    )
+    errors = []
+    try:
+        def worker():
+            try:
+                params.set_scaled_iterations(45_000, manual_override=True)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+        assert errors == []
+        assert params.iterations == 45_000
+    finally:
+        params.set_scaled_iterations(original[0], manual_override=False)
+        params.steps_scaler = original[1]
+        params.clear_eval_steps()
+        for step in original[2]:
+            params.add_eval_step(step)
+        params.clear_save_steps()
+        for step in original[3]:
+            params.add_save_step(step)
 
 
 def test_direct_step_scaling_preserves_parameters_on_rejection(lf):

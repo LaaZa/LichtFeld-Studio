@@ -320,6 +320,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_align_transform.cpp
         test_scale_distance.cpp
         test_orthographic_zoom.cpp
+        test_orthographic_contracts.cpp
         test_ui_visibility_transition.cpp
         test_summary_labels.cpp
         test_menu_bar_title.cpp
@@ -381,6 +382,7 @@ if(BUILD_VISUALIZER_TESTS)
         COMMENT "Syncing HTML viewer resources for visualizer tests"
     )
     target_include_directories(lichtfeld_visualizer_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/app/include
         $<TARGET_PROPERTY:lfs_visualizer,INCLUDE_DIRECTORIES>
     )
     target_compile_definitions(lichtfeld_visualizer_tests PRIVATE
@@ -389,6 +391,7 @@ if(BUILD_VISUALIZER_TESTS)
     )
     target_link_libraries(lichtfeld_visualizer_tests PRIVATE
         lfs_training
+        lfs_mcp
         lfs_io
         lfs_rendering
         lfs_sequencer
@@ -983,6 +986,7 @@ set(TEST_FILES
     test_video_hdr_logic.cpp
     test_visualizer_post_work.cpp
     test_orthographic_zoom.cpp
+    test_orthographic_contracts.cpp
     test_collision_project_open.cpp
     test_file_association.cpp
     test_panel_registry_animation_demand.cpp

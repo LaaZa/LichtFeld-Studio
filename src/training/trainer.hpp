@@ -353,6 +353,7 @@ namespace lfs::training {
             return is_running() ? project_snapshot_iteration() : get_current_iteration();
         }
         int get_total_iterations() const;
+        [[nodiscard]] size_t get_train_dataset_size() const noexcept { return train_dataset_size_; }
         std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
         float get_current_loss() const { return current_loss_.load(); }
         bool fillCameraLossColors(const std::vector<std::shared_ptr<const lfs::core::Camera>>& cameras,
@@ -851,6 +852,7 @@ namespace lfs::training {
         [[nodiscard]] bool lidar_surface_clamp_active(int iter) const;
         [[nodiscard]] bool lidar_depth_prior_active(int iter) const;
         [[nodiscard]] bool lidar_prior_step_due(int iter) const;
+        [[nodiscard]] bool lidar_depth_anchor_due(int iter) const;
         [[nodiscard]] float effective_lidar_flatness_ratio(int iter, float configured_ratio) const;
         size_t enforce_lidar_support_shell(
             const lfs::core::param::OptimizationParameters& step_params,
@@ -1283,6 +1285,7 @@ namespace lfs::training {
         int last_freespace_sweep_iter_ = 0;
         core::Tensor lidar_depth_buffer_;
         core::Tensor lidar_normal_buffer_;
+        core::Tensor lidar_normal_conf_buffer_;
         core::Tensor lidar_fused_depth_buffer_;
         core::Tensor lidar_fused_depth_weight_;
         core::Tensor lidar_fused_normal_buffer_;

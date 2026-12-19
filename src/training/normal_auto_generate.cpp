@@ -221,7 +221,13 @@ namespace lfs::training {
     } // namespace
 
     bool training_depth_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
-        return opt.use_depth_loss && opt.depth_loss_weight > 0.0f;
+        return opt.use_depth_loss &&
+               (opt.depth_loss_weight > 0.0f || (opt.use_lidar_priors && opt.lidar_depth_weight > 0.0f));
+    }
+
+    bool training_depth_auto_generate_enabled(const lfs::core::param::OptimizationParameters& opt) {
+        return opt.depth_auto_generate &&
+               (!lfs::core::param::is_metric_depth_mode(opt.depth_loss_mode) || opt.use_lidar_priors);
     }
 
     bool training_normal_priors_enabled(const lfs::core::param::OptimizationParameters& opt) {
@@ -291,7 +297,13 @@ namespace lfs::training {
             return outcome;
 
         count_prior_maps(cameras, outcome);
-        const bool generate_depth = depth_enabled && opt.depth_auto_generate && outcome.depth.missing > 0;
+        const bool depth_auto_allowed = training_depth_auto_generate_enabled(opt);
+        if (depth_enabled && opt.depth_auto_generate && !depth_auto_allowed && outcome.depth.missing > 0) {
+            LOG_WARN("Depth auto-generate skipped in metric depth mode without LiDAR priors: "
+                     "auto-generated depth PNGs are normalized to [0.02, 1.0] rather than meters. "
+                     "Supply float metric depth maps or switch to depth_loss_mode='ssi'.");
+        }
+        const bool generate_depth = depth_enabled && depth_auto_allowed && outcome.depth.missing > 0;
         const bool generate_normal = normal_enabled && opt.normal_auto_generate && outcome.normal.missing > 0;
 
         const auto log_skip = [](const std::string_view kind, const bool enabled, const bool auto_generate,
@@ -308,7 +320,7 @@ namespace lfs::training {
                          kind, counts.existing);
             }
         };
-        log_skip("Depth", depth_enabled, opt.depth_auto_generate, outcome.depth);
+        log_skip("Depth", depth_enabled, depth_auto_allowed, outcome.depth);
         log_skip("Normal", normal_enabled, opt.normal_auto_generate, outcome.normal);
 
         if (!generate_depth && !generate_normal)

@@ -22,6 +22,7 @@
 #include "selection/selection_service.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller_pool.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -177,6 +178,23 @@ namespace lfs::vis {
                                                                         bool keep_children = false);
         using DisabledCameraRemovalResult = lfs::Result<size_t>;
         [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
+        enum class CameraTrainingCommitOutcome : uint8_t {
+            Changed,
+            NoChange,
+        };
+        using CameraTrainingCommitResult = lfs::Result<CameraTrainingCommitOutcome>;
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingEnabledWithHistory(
+            core::NodeId camera_id, bool enabled);
+        [[nodiscard]] CameraTrainingCommitResult setCameraGroupTrainingSelectionWithHistory(
+            core::NodeId camera_group_id,
+            const std::unordered_set<core::NodeId>& enabled_camera_ids);
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingFlagsWithHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags);
+        [[nodiscard]] CameraTrainingCommitResult restoreCameraTrainingFlagsFromHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            const ParameterManager::StepScheduleState* expected_schedule = nullptr,
+            const ParameterManager::StepScheduleState* target_schedule = nullptr,
+            const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);
@@ -206,9 +224,29 @@ namespace lfs::vis {
         [[nodiscard]] const SelectionState& selectionState() const { return selection_; }
         void invalidateNodeSelectionMask();
 
+        // Optional axial clip interval along the camera forward direction so ray picking
+        // matches the frame's configured near/far clip planes.
+        struct RayClipBounds {
+            glm::vec3 camera_position{0.0f};
+            glm::vec3 camera_forward{0.0f, 0.0f, -1.0f};
+            float near_clip = -std::numeric_limits<float>::infinity();
+            float far_clip = std::numeric_limits<float>::infinity();
+        };
+
         // Node picking
-        [[nodiscard]] std::string pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
-        [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
+        [[nodiscard]] std::string pickNodeByRay(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
+        [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
+        [[nodiscard]] bool computeVisibleMeshWorldBounds(
+            glm::vec3& out_min, glm::vec3& out_max,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt) const;
         [[nodiscard]] std::vector<std::string> pickNodesInScreenRect(
             const glm::vec2& rect_min, const glm::vec2& rect_max,
             const glm::mat4& view, const glm::mat4& proj,
@@ -413,7 +451,10 @@ namespace lfs::vis {
 
     private:
         [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
-            const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only) const;
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         enum class HistoryMode : uint8_t {
             Record,
             RecordFull,
@@ -453,6 +494,9 @@ namespace lfs::vis {
                                                                       HistoryMode history_mode,
                                                                       TrainingRemovalImpact impact, bool internal_import = false);
         void setupEventHandlers();
+        [[nodiscard]] CameraTrainingCommitResult commitCameraTrainingFlags(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            bool prepare_schedule, bool record_history);
         void finalizeDatasetSceneLoad(const std::filesystem::path& dataset_path,
                                       const std::filesystem::path& scene_path,
                                       lfs::core::events::state::SceneLoaded::Type type,

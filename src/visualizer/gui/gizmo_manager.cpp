@@ -386,7 +386,7 @@ namespace lfs::vis::gui {
                 const glm::ivec2 size(static_cast<int>(panel.size.x), static_cast<int>(panel.size.y));
                 const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
                     size, settings.focal_length_mm, settings.orthographic,
-                    panel.viewport->ortho_scale_override.value_or(settings.ortho_scale));
+                    panel.viewport->effectiveOrthoScale(settings.ortho_scale));
                 const int id = panelGizmoId(gizmo_id_base, panel.panel);
 
                 draw_list.PushClipRect(panel.pos, panel.pos + panel.size, true);
@@ -1492,10 +1492,16 @@ namespace lfs::vis::gui {
         if (!sm || !sm->getScene().isNodeEffectivelyVisible(crop_tool_volume_node_id_))
             return handles;
 
-        // Handles sit on the cap that faces the camera.
+        // Handles sit on the cap that faces the viewer. A perspective eye sees the cap on its
+        // side of the polygon. Parallel rays all arrive along the view axis, so there the
+        // facing cap does not change with where the polygon sits on screen.
         const glm::mat4& to_world = crop_tool_visualizer_transform_;
-        const glm::vec3 camera(glm::inverse(view)[3]);
-        const float plane_z = glm::dot(glm::vec3(to_world[2]), camera - glm::vec3(to_world[3])) >= 0.0f
+        const glm::mat4 camera_to_world = glm::inverse(view);
+        const bool orthographic = lfs::rendering::isOrthographicProjection(projection);
+        const glm::vec3 toward_viewer = orthographic
+                                            ? glm::vec3(camera_to_world[2])
+                                            : glm::vec3(camera_to_world[3]) - glm::vec3(to_world[3]);
+        const float plane_z = glm::dot(glm::vec3(to_world[2]), toward_viewer) >= 0.0f
                                   ? crop_tool_polygon_half_depth_
                                   : -crop_tool_polygon_half_depth_;
         handles.screen = project(crop_tool_polygon_vertices_, to_world, plane_z);
@@ -1732,7 +1738,7 @@ namespace lfs::vis::gui {
             UnifiedToolRegistry::instance().setActiveSubmode(selectionSubModeId(selection_mode_));
 
             if (auto* const tool = viewer_->getSelectionTool()) {
-                tool->onSelectionModeChanged();
+                tool->cancelSelectionGesture();
             }
         });
 
@@ -1893,7 +1899,8 @@ namespace lfs::vis::gui {
         auto* const scale_distance_tool = ctx.viewer->getScaleDistanceTool();
         auto* const selection_tool = ctx.viewer->getSelectionTool();
         auto* const rendering_manager = ctx.viewer->getRenderingManager();
-        ui_hidden = ui_hidden || op::operators().isModal(op::BuiltinOp::ModelAlignment);
+        const bool model_alignment = op::operators().isModal(op::BuiltinOp::ModelAlignment);
+        const bool hide_gizmos = ui_hidden || model_alignment;
         const bool has_selected_node = scene_manager && scene_manager->hasSelectedNode();
         const std::string active_tool_id = UnifiedToolRegistry::instance().getActiveTool();
         const std::string gizmo_type = ctx.editor ? ctx.editor->getGizmoType() : std::string{};
@@ -1906,6 +1913,7 @@ namespace lfs::vis::gui {
         ToolStateStamp stamp;
         stamp.valid = true;
         stamp.ui_hidden = ui_hidden;
+        stamp.model_alignment = model_alignment;
         stamp.gt_compare = rendering_manager && rendering_manager->isGTComparisonActive();
         stamp.has_scene_manager = scene_manager != nullptr;
         stamp.has_selected_node = has_selected_node;
@@ -1918,7 +1926,7 @@ namespace lfs::vis::gui {
         stamp.selected_node_name = scene_manager ? scene_manager->getSelectedNodeName() : std::string{};
         stamp.selection_mode = selection_mode_;
         if (stamp == last_tool_state_stamp_) {
-            if (stamp.gt_compare && is_crop_tool && !ui_hidden)
+            if (stamp.gt_compare && is_crop_tool && !hide_gizmos)
                 (void)ensureCropToolState();
             return;
         }
@@ -1929,9 +1937,9 @@ namespace lfs::vis::gui {
         resetIdleGizmoHover();
 
         if (rendering_manager)
-            rendering_manager->setGaussianSelectionVisible(is_selection_mode);
+            rendering_manager->setGaussianSelectionVisible(is_selection_mode || active_tool_id == "builtin.mirror");
 
-        if (scene_manager && !ui_hidden) {
+        if (scene_manager && !hide_gizmos) {
             bool is_transform_tool = false;
             if (has_selected_node && !gizmo_type.empty()) {
                 is_transform_tool = !is_crop_tool;
@@ -1979,21 +1987,6 @@ namespace lfs::vis::gui {
             const bool enable_scale_distance = is_scale_distance_mode && has_selected_node && !selected_crop_volume;
 
             setPointPickToolsEnabled(align_tool, scale_distance_tool, enable_align, enable_scale_distance);
-            if (selection_tool)
-                selection_tool->setEnabled(is_selection_mode && !selected_crop_volume);
-
-            if (is_selection_mode) {
-                if (rendering_manager) {
-                    rendering_manager->setSelectionPreviewMode(toSelectionPreviewMode(selection_mode_));
-
-                    if (selection_mode_ != previous_selection_mode_) {
-                        if (selection_tool)
-                            selection_tool->onSelectionModeChanged();
-                        previous_selection_mode_ = selection_mode_;
-                    }
-                }
-            }
-
         } else {
             show_node_gizmo_ = false;
             if (selection_volume_source_generation_ != 0)
@@ -2002,8 +1995,21 @@ namespace lfs::vis::gui {
             crop_tool_target_node_id_ = core::NULL_NODE;
             clearCropToolOverlayState();
             setPointPickToolsEnabled(ctx.viewer->getAlignTool(), ctx.viewer->getScaleDistanceTool());
-            if (auto* const tool = ctx.viewer->getSelectionTool())
-                tool->setEnabled(false);
+        }
+
+        // Hide UI keeps viewport selection available. Box and sphere modes need their gizmos.
+        const bool selection_available = scene_manager && is_selection_mode && !model_alignment &&
+                                         (!ui_hidden || !is_selection_volume_tool);
+        if (selection_tool)
+            selection_tool->setEnabled(selection_available && !selected_crop_volume);
+        if (selection_available && rendering_manager) {
+            rendering_manager->setSelectionPreviewMode(toSelectionPreviewMode(selection_mode_));
+
+            if (selection_mode_ != previous_selection_mode_) {
+                if (selection_tool)
+                    selection_tool->cancelSelectionGesture();
+                previous_selection_mode_ = selection_mode_;
+            }
         }
     }
 
@@ -2065,7 +2071,7 @@ namespace lfs::vis::gui {
         const glm::mat4 view = vp.getViewMatrix();
         const glm::ivec2 vp_size(static_cast<int>(active_panel->size.x), static_cast<int>(active_panel->size.y));
         const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
-            vp_size, settings.focal_length_mm, settings.orthographic, vp.ortho_scale_override.value_or(settings.ortho_scale));
+            vp_size, settings.focal_length_mm, settings.orthographic, vp.effectiveOrthoScale(settings.ortho_scale));
 
         const bool use_world_space = (transform_space_ == TransformSpace::World) || is_multi_selection;
 
@@ -2686,7 +2692,7 @@ namespace lfs::vis::gui {
         const glm::mat4 view = vp.getViewMatrix();
         const glm::ivec2 vp_size(static_cast<int>(active_panel->size.x), static_cast<int>(active_panel->size.y));
         const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
-            vp_size, settings.focal_length_mm, settings.orthographic, vp.ortho_scale_override.value_or(settings.ortho_scale));
+            vp_size, settings.focal_length_mm, settings.orthographic, vp.effectiveOrthoScale(settings.ortho_scale));
 
         const glm::vec3 local_size = crop_tool_box_max_ - crop_tool_box_min_;
         const glm::vec3 world_scale = glm::max(extractScale(crop_tool_visualizer_transform_), glm::vec3(1e-6f));
@@ -2960,7 +2966,7 @@ namespace lfs::vis::gui {
         const glm::mat4 view = vp.getViewMatrix();
         const glm::ivec2 vp_size(static_cast<int>(active_panel->size.x), static_cast<int>(active_panel->size.y));
         const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
-            vp_size, settings.focal_length_mm, settings.orthographic, vp.ortho_scale_override.value_or(settings.ortho_scale));
+            vp_size, settings.focal_length_mm, settings.orthographic, vp.effectiveOrthoScale(settings.ortho_scale));
 
         const glm::vec3 cropbox_min = cropbox_node->cropbox->min;
         const glm::vec3 cropbox_max = cropbox_node->cropbox->max;
@@ -3240,7 +3246,7 @@ namespace lfs::vis::gui {
         const glm::mat4 view = vp.getViewMatrix();
         const glm::ivec2 vp_size(static_cast<int>(active_panel->size.x), static_cast<int>(active_panel->size.y));
         const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
-            vp_size, settings.focal_length_mm, settings.orthographic, vp.ortho_scale_override.value_or(settings.ortho_scale));
+            vp_size, settings.focal_length_mm, settings.orthographic, vp.effectiveOrthoScale(settings.ortho_scale));
 
         // Vertex handles take the pointer only on themselves; elsewhere the gizmos keep it.
         CropPolygonHandles polygon_handles;
@@ -3526,7 +3532,7 @@ namespace lfs::vis::gui {
         const glm::mat4 view = vp.getViewMatrix();
         const glm::ivec2 vp_size(static_cast<int>(active_panel->size.x), static_cast<int>(active_panel->size.y));
         const glm::mat4 projection = lfs::rendering::createProjectionMatrixFromFocal(
-            vp_size, settings.focal_length_mm, settings.orthographic, vp.ortho_scale_override.value_or(settings.ortho_scale));
+            vp_size, settings.focal_length_mm, settings.orthographic, vp.effectiveOrthoScale(settings.ortho_scale));
 
         const glm::vec3 radii = ellipsoid_node->ellipsoid->radii;
         const glm::mat4 world_transform = scene_coords::nodeVisualizerWorldTransform(scene_manager->getScene(), ellipsoid_id);

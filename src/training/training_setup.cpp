@@ -8,6 +8,7 @@
 #include "components/background_sh.hpp"
 #include "components/temporal_capture.hpp"
 #include "components/temporal_motion_state.hpp"
+#include "core/camera_training.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
 #include "core/events.hpp"
@@ -1039,11 +1040,10 @@ namespace lfs::training {
             .min_track_length = effectiveMinTrackLengthForLoad(params),
             .validate_only = false,
             .load_masks = params.optimization.mask_mode != lfs::core::param::MaskMode::None,
-            .load_depths = params.optimization.use_depth_loss &&
-                           params.optimization.depth_loss_weight > 0.0f,
+            .load_depths = training_depth_priors_enabled(params.optimization),
             .load_normals = training_normal_priors_enabled(params.optimization) || params.optimization.enable_eval,
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate,
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization),
             .centralize = parse_centralize(params.dataset.centralize_dataset),
             .progress = [&data_path](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
@@ -1286,15 +1286,6 @@ namespace lfs::training {
         }));
     }
 
-    std::expected<double, lfs::Error> temporalObservationTime(const core::Camera* camera) {
-        if (!camera)
-            return temporalObservationError("Temporal capture contains a null camera");
-        const auto seconds = camera->capture_seconds();
-        if (!seconds || !std::isfinite(*seconds) || *seconds < 0.0)
-            return temporalObservationError(std::format("Invalid capture time for camera '{}'", core::path_to_utf8(camera->image_path())));
-        return *seconds;
-    }
-
     std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSelectedTemporalTrainingCapture(
         const core::param::TrainingParameters& params,
         const std::vector<std::shared_ptr<core::Camera>>& active,
@@ -1307,7 +1298,9 @@ namespace lfs::training {
 
         std::map<double, std::map<std::filesystem::path, const core::Camera*>> observations;
         for (const auto& camera : active) {
-            const auto seconds = temporalObservationTime(camera.get());
+            if (!camera || !camera->has_image())
+                continue;
+            const auto seconds = core::temporalObservationTime(camera.get());
             if (!seconds)
                 return std::unexpected(seconds.error());
             if (!observations[*seconds].emplace(camera->image_path(), camera.get()).second)
@@ -2143,11 +2136,10 @@ namespace lfs::training {
             .min_track_length = params.dataset.min_track_length,
             .validate_only = true,
             .load_masks = params.optimization.mask_mode != lfs::core::param::MaskMode::None,
-            .load_depths = params.optimization.use_depth_loss &&
-                           params.optimization.depth_loss_weight > 0.0f,
+            .load_depths = training_depth_priors_enabled(params.optimization),
             .load_normals = training_normal_priors_enabled(params.optimization),
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate};
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization)};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
         if (!result) {
@@ -2177,7 +2169,7 @@ namespace lfs::training {
             } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
                 if (params.temporal_training) {
                     for (const auto& camera : data.cameras) {
-                        if (auto time = temporalObservationTime(camera.get()); !time)
+                        if (auto time = core::temporalObservationTime(camera.get()); !time)
                             return std::unexpected(std::string(time.error().user_message()));
                     }
                 }

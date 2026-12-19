@@ -2763,6 +2763,69 @@ TEST(ArgumentParserTest, ResumeCliFlagsPopulateExplicitOverrides) {
     EXPECT_EQ(restored.optimization.max_cap, 42);
 }
 
+TEST(ArgumentParserTest, ResumeCliDepthAndNormalFlagsPopulateAndClearOverrides) {
+    const auto directory = make_test_path("lfs_arg_parser_resume_depth_normal");
+    const auto project = std::filesystem::path(directory) / "session.licht";
+    std::ofstream(project).put('\n');
+    const auto project_text = project.string();
+
+    // 1. Metric depth mode + auto-generate + normal window flags are captured into resume overrides.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "metric",
+            "--no-depth-auto-generate",
+            "--no-normal-auto-generate",
+            "--normal-start-fraction",
+            "0.10",
+            "--normal-end-fraction",
+            "0.60",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_loss_mode_v2"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_auto_generate"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_auto_generate"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_start_fraction"));
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("normal_end_fraction"));
+
+        lfs::core::param::TrainingParameters restored;
+        restored.optimization.depth_loss_mode = "ssi";
+        restored.optimization.depth_auto_generate = true;
+        restored.optimization.normal_auto_generate = true;
+        apply_explicit_training_overrides(restored, (*parsed)->overrides);
+        EXPECT_EQ(restored.optimization.depth_loss_mode, "metric");
+        EXPECT_FALSE(restored.optimization.depth_auto_generate);
+        EXPECT_FALSE(restored.optimization.normal_auto_generate);
+        EXPECT_FLOAT_EQ(restored.optimization.normal_start_fraction, 0.10f);
+        EXPECT_FLOAT_EQ(restored.optimization.normal_end_fraction, 0.60f);
+    }
+
+    // 2. Switching back to a non-metric depth mode clears a previously saved metric overlay.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--resume",
+            project_text.c_str(),
+            "--depth-loss-mode",
+            "ssi-depth",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_TRUE((*parsed)->overrides.has_optimization_key("depth_loss_mode_v2"));
+
+        lfs::core::param::TrainingParameters restored;
+        restored.optimization.depth_loss_mode = "metric";
+        apply_explicit_training_overrides(restored, (*parsed)->overrides);
+        EXPECT_EQ(restored.optimization.depth_loss_mode, "ssi-depth");
+    }
+}
+
 TEST(ArgumentParserTest, ResumeRejectsExplicitInitFile) {
     const auto directory = make_test_path("lfs_arg_parser_resume_init_conflict");
     const auto project = std::filesystem::path(directory) / "session.licht";
@@ -4222,4 +4285,118 @@ TEST(ArgumentParserTest, RejectsCameraImportCombinedWithResume) {
     const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_FALSE(parsed);
     EXPECT_EQ(parsed.error(), "--import-cameras cannot be used together with --resume");
+}
+
+TEST(ArgumentParserTest, SurfaceDepthAndMetricLidarParamsCliJsonAndResumeOverrides) {
+    const auto data_path = make_test_path("lfs_surface_depth_params_data");
+    const auto output_path = make_test_path("lfs_surface_depth_params_output");
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--headless",
+            "--data-path",
+            data_path.c_str(),
+            "--output-path",
+            output_path.c_str(),
+            "--surface-depth",
+            "--lidar-depth-weight",
+            "0.0012",
+            "--lidar-depth-late-floor",
+            "0.15",
+            "--normal-prior-depth-weight",
+            "0.0",
+        };
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        const auto& opt = (*parsed)->optimization;
+        EXPECT_TRUE(opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(opt.lidar_depth_weight, 0.0012f);
+        EXPECT_FLOAT_EQ(opt.lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(opt.normal_prior_depth_weight, 0.0f);
+
+        // Resume overrides JSON captures all 4 flags.
+        const auto ov = nlohmann::json::parse((*parsed)->overrides.optimization_json);
+        EXPECT_TRUE(ov.at("surface_consistent_depth").get<bool>());
+        EXPECT_FLOAT_EQ(ov.at("lidar_depth_weight").get<float>(), 0.0012f);
+        EXPECT_FLOAT_EQ(ov.at("lidar_depth_late_floor").get<float>(), 0.15f);
+        EXPECT_FLOAT_EQ(ov.at("normal_prior_depth_weight").get<float>(), 0.0f);
+
+        // JSON roundtrip preserves values.
+        const auto cfg_path = std::filesystem::path(output_path) / "surface_depth_roundtrip.json";
+        std::filesystem::create_directories(cfg_path.parent_path());
+        std::ofstream(cfg_path) << opt.to_json().dump(2);
+        const auto reloaded = lfs::core::param::read_optim_params_from_json(cfg_path);
+        ASSERT_TRUE(reloaded.has_value()) << reloaded.error();
+        EXPECT_TRUE(reloaded->surface_consistent_depth);
+        EXPECT_FLOAT_EQ(reloaded->lidar_depth_weight, 0.0012f);
+        EXPECT_FLOAT_EQ(reloaded->lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(reloaded->normal_prior_depth_weight, 0.0f);
+    }
+
+    // Profile defaults: SfM leaves surface_consistent_depth off and lidar_depth_weight at 0;
+    // LiDAR enables surface_consistent_depth and calibrated metric Huber depth (4e-4, 0.15 floor).
+    {
+        auto sfm_opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        EXPECT_FALSE(sfm_opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(sfm_opt.lidar_depth_weight, 0.0f);
+        EXPECT_FLOAT_EQ(sfm_opt.lidar_depth_late_floor, 0.0f);
+        EXPECT_FLOAT_EQ(sfm_opt.normal_prior_depth_weight, -1.0f);
+
+        auto lidar_opt = sfm_opt;
+        lidar_opt.apply_training_profile(lfs::core::param::kTrainingProfileLidar);
+        EXPECT_TRUE(lidar_opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(lidar_opt.lidar_depth_weight, 4.0e-4f);
+        EXPECT_FLOAT_EQ(lidar_opt.lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(lidar_opt.normal_prior_depth_weight, -1.0f);
+    }
+
+    // Validation rejects out-of-range values while accepting -1 sentinel on normal_prior_depth_weight.
+    {
+        auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        opt.normal_prior_depth_weight = -1.0f;
+        EXPECT_TRUE(opt.validate().empty());
+        opt.normal_prior_depth_weight = -0.5f;
+        EXPECT_FALSE(opt.validate().empty());
+        opt.normal_prior_depth_weight = 0.0f;
+        opt.lidar_depth_late_floor = 1.5f;
+        EXPECT_FALSE(opt.validate().empty());
+        opt.lidar_depth_late_floor = 0.0f;
+        opt.lidar_depth_weight = -1e-4f;
+        EXPECT_FALSE(opt.validate().empty());
+    }
+}
+
+TEST(ArgumentParserTest, PpispAutomaticActivationSentinelSurvivesParsing) {
+    const char* argv[] = {
+        "lichtfeld-studio", "--ppisp-controller", "--no-exposure-correction",
+        "--steps-scaler", "2"};
+    const auto parsed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    const auto& optimization = (*parsed)->optimization;
+    EXPECT_TRUE(optimization.ppisp_use_controller);
+    EXPECT_EQ(optimization.ppisp_controller_activation_step, -1);
+    EXPECT_EQ(optimization.iterations, 60'000u);
+    EXPECT_EQ(optimization.resolved_ppisp_controller_activation_step(
+                  optimization.resolved_total_iterations()),
+              50'000);
+}
+
+TEST(ArgumentParserTest, PpispExplicitActivationRemainsAbsolute) {
+    auto optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    optimization.use_exposure_correction = false;
+    optimization.ppisp_use_controller = true;
+    optimization.ppisp_controller_activation_step = 1'234;
+    const auto path = std::filesystem::temp_directory_path() /
+                      "lfs_ppisp_explicit_activation.json";
+    std::ofstream(path) << optimization.to_json().dump();
+    const auto path_text = path.string();
+    const char* argv[] = {"lichtfeld-studio", "--config", path_text.c_str()};
+    const auto parsed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(argv)), argv);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_EQ((*parsed)->optimization.ppisp_controller_activation_step, 1'234);
+    EXPECT_EQ((*parsed)->optimization.resolved_ppisp_controller_activation_step(90'000),
+              1'234);
 }

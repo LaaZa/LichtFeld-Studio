@@ -468,7 +468,8 @@ namespace lfs::training {
         bool render_depth,
         float dilation_scale,
         bool update_screen_share,
-        const GsplatTemporalSample* temporal) {
+        const GsplatTemporalSample* temporal,
+        bool surface_depth) {
         // Get camera parameters
         const int full_width = viewpoint_camera.image_width();
         const int full_height = viewpoint_camera.image_height();
@@ -650,7 +651,8 @@ namespace lfs::training {
                  gaussian_model._max_screen_share.numel() >= static_cast<size_t>(n_primitives))
                     ? gaussian_model._max_screen_share.ptr<float>()
                     : nullptr,
-                dilation_scale);
+                dilation_scale,
+                surface_depth);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(
@@ -872,6 +874,9 @@ namespace lfs::training {
         core::Tensor grad_depth_2d;
         const float* grad_depth_ptr = nullptr;
         if (grad_depth.is_valid() && grad_depth.numel() > 0) {
+            if (!ctx.depth.is_valid() || ctx.depth.numel() == 0) {
+                throw std::runtime_error("grad_depth requires forward render_depth=true");
+            }
             grad_depth_2d = grad_depth;
             if (grad_depth_2d.ndim() == 3 && grad_depth_2d.shape()[0] == 1) {
                 grad_depth_2d = grad_depth_2d.squeeze(0);
@@ -1048,6 +1053,7 @@ namespace lfs::training {
             }
             depth_coherence.weight = fused_extra_gradients.depth_coherence_reg_weight;
             depth_coherence.lidar_depth_map = fused_extra_gradients.lidar_depth_map;
+            depth_coherence.lidar_los_block_mask = fused_extra_gradients.lidar_los_block_mask;
             depth_coherence.lidar_los_weight = fused_extra_gradients.lidar_los_weight;
             depth_coherence.lidar_solid_depth_map = fused_extra_gradients.lidar_solid_depth_map;
             depth_coherence.lidar_solid_weight = fused_extra_gradients.lidar_solid_weight;
