@@ -443,6 +443,7 @@ namespace lfs::training {
         std::shared_ptr<lfs::io::PipelinedImageLoader> getActiveImageLoader() const;
         // Builds the GPU image decoders in the background so the first training batch skips their setup.
         void prewarm_image_decoders();
+        void restore_camera_poses_before_reset();
         GTLoadConfigSnapshot getGTLoadConfigSnapshot() const;
         std::expected<CameraMetricsSnapshot, std::string> computeCameraMetrics(
             lfs::core::Camera& camera,
@@ -495,6 +496,14 @@ namespace lfs::training {
         }
         [[nodiscard]] bool skybox_active() const noexcept {
             return skybox_state() == SkyboxState::Active;
+        }
+        [[nodiscard]] lfs::core::param::BackgroundMode effective_bg_mode(
+            const lfs::core::param::OptimizationParameters& opt) const noexcept {
+            if (opt.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                lidar_enclosed_random_bg_.load(std::memory_order_acquire)) {
+                return lfs::core::param::BackgroundMode::Random;
+            }
+            return opt.bg_mode;
         }
         [[nodiscard]] SkyboxNotice skybox_notice() const noexcept {
             return skybox_notice_.load(std::memory_order_acquire);
@@ -678,6 +687,7 @@ namespace lfs::training {
         friend struct TrainerGradientResidualTestAccess;
         friend struct TrainerMaskSupervisionTestAccess;
         friend struct TrainerBlurTolerantSsimTestAccess;
+        friend struct TrainerBackgroundTestAccess;
 
         // Release GPU state that is only needed while a train step is active.
         // The model, optimizer, and source background image remain resident so
@@ -691,7 +701,9 @@ namespace lfs::training {
         void clear_skybox_snapshot();
         [[nodiscard]] bool has_skybox_segment_masks() const;
         void compute_sky_capture_volume();
-        void resolve_skybox_state_after_load();
+        void resolve_skybox_state_after_load(bool saved_enclosed, bool had_skybox_block);
+        void evaluate_lidar_enclosure_switch();
+        void evaluate_solid_bg_hole_sealing();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
@@ -987,7 +999,9 @@ namespace lfs::training {
         void apply_pending_params_at_safe_point();
         void apply_param_side_effects(
             const lfs::core::param::TrainingParameters& params,
-            bool background_image_path_changed);
+            bool background_image_path_changed,
+            bool bg_setting_changed,
+            bool mask_setting_changed);
 
         void updateGTLoadConfigSnapshot();
         void clearActiveImageLoader();
@@ -1051,11 +1065,17 @@ namespace lfs::training {
         std::unordered_map<uint64_t, BackgroundImageCacheEntry> bg_image_cache_;
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
-        lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        lfs::core::Tensor random_bg_buffer_{};         // Reusable buffer for random background
+        lfs::core::Tensor solid_penalty_grad_alpha_{}; // Reusable [H, W] buffer for SolidColor penalty
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;
         std::atomic<SkyboxState> skybox_state_{SkyboxState::Off};
         std::atomic<SkyboxNotice> skybox_notice_{SkyboxNotice::None};
+        std::atomic<bool> lidar_enclosed_random_bg_{false};
+        bool lidar_scene_enclosed_ = false;
+        std::optional<std::array<float, 3>> cached_lidar_up_axis_;
+        std::atomic<bool> solid_bg_hole_sealing_enabled_{false};
+        bool user_edited_bg_ = false;
         bool skybox_disable_nullspace_reg_ = false;
         std::array<float, 3> sky_capture_center_{0.0f, 0.0f, 0.0f};
         float sky_capture_radius_ = 0.0f;

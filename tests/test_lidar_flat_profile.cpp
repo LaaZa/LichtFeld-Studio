@@ -11,6 +11,7 @@
 #include "lfs/training/joint_adam_codec.hpp"
 #include "losses/mask_loss.hpp"
 #include "training/kernels/densification_kernels.hpp"
+#include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/lidar/lidar_mono_fusion.hpp"
 #include "training/lidar_prior_projector.hpp"
@@ -5488,6 +5489,194 @@ namespace {
         EXPECT_FALSE(opt.geometry_frozen());
         opt.freeze_all_but_colors();
         EXPECT_TRUE(opt.geometry_frozen());
+    }
+
+    TEST(LidarFlatProfileTest, EnclosureNoReturnFractionDistinguishesClosedBoxFromOpenBox) {
+        auto build_box = [](const bool include_ceiling) {
+            std::vector<float> pts;
+            constexpr float step = 0.04f;
+            auto add_face = [&](int fixed_axis, float fixed_val) {
+                for (int a = -35; a <= 35; ++a) {
+                    for (int b = -35; b <= 35; ++b) {
+                        float p[3] = {0.0f, 0.0f, 0.0f};
+                        p[fixed_axis] = fixed_val;
+                        p[(fixed_axis + 1) % 3] = static_cast<float>(a) * step;
+                        p[(fixed_axis + 2) % 3] = static_cast<float>(b) * step;
+                        pts.push_back(p[0]);
+                        pts.push_back(p[1]);
+                        pts.push_back(p[2]);
+                    }
+                }
+            };
+            add_face(0, -1.4f);
+            add_face(0, +1.4f);
+            add_face(2, -1.4f);
+            add_face(2, +1.4f);
+            add_face(1, +1.4f); // floor (+Y down)
+            if (include_ceiling) {
+                add_face(1, -1.4f); // ceiling (-Y up)
+            }
+            return pts;
+        };
+
+        // Cameras inside the box looking horizontally & slightly upward.
+        std::vector<std::shared_ptr<Camera>> cams;
+        const std::vector<std::array<float, 9>> rots = {
+            {1, 0, 0, 0, 1, 0, 0, 0, 1},
+            {-1, 0, 0, 0, 1, 0, 0, 0, -1},
+            {1, 0, 0, 0, 0, 1, 0, -1, 0}, // looking straight up at ceiling (-Y)
+            {0, 0, 1, 0, 1, 0, -1, 0, 0},
+        };
+        for (size_t i = 0; i < rots.size(); ++i) {
+            Tensor R = Tensor::from_vector(std::vector<float>(rots[i].begin(), rots[i].end()), {3, 3}, Device::CPU);
+            Tensor T = Tensor::zeros({3}, Device::CPU);
+            auto cam = std::make_shared<Camera>(
+                R, T, 90.0f, 90.0f, 64.0f, 64.0f,
+                Tensor(), Tensor(), CameraModelType::PINHOLE,
+                "cam.png", "", "", 128, 128, static_cast<int>(i), 1);
+            (void)cam->world_view_transform();
+            cams.push_back(std::move(cam));
+        }
+
+        const auto closed_pts = build_box(true);
+        LidarPriorProjector closed_proj;
+        ASSERT_TRUE(closed_proj.initialize(
+            Tensor::from_vector(closed_pts, {closed_pts.size() / 3, 3}, Device::CUDA), Tensor()));
+        const auto closed_stats = closed_proj.measure_no_return_fraction(cams, false, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(closed_stats.views_sampled, 4u);
+        EXPECT_EQ(closed_stats.total_valid_pixels, 4u * 128u * 128u);
+        EXPECT_LT(closed_stats.no_return_fraction, 0.01f);
+        EXPECT_LT(closed_stats.max_view_no_return_fraction, 0.01f);
+
+        const auto open_pts = build_box(false);
+        LidarPriorProjector open_proj;
+        ASSERT_TRUE(open_proj.initialize(
+            Tensor::from_vector(open_pts, {open_pts.size() / 3, 3}, Device::CUDA), Tensor()));
+        const auto open_stats = open_proj.measure_no_return_fraction(cams, false, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(open_stats.views_sampled, 4u);
+        EXPECT_GT(open_stats.no_return_fraction, 0.15f);
+        EXPECT_GT(open_stats.max_view_no_return_fraction, 0.50f);
+
+        // 1 open view diluted among 120 views (max_views=128): pooled no-return falls below 0.01,
+        // proving max_view_no_return_fraction (> 0.50) independently catches the aperture.
+        std::vector<std::shared_ptr<Camera>> diluted_cams;
+        for (int i = 0; i < 119; ++i)
+            diluted_cams.push_back(cams[0]); // looking horizontally at closed wall
+        diluted_cams.push_back(cams[2]);     // looking straight up through open ceiling
+        const auto diluted_stats = open_proj.measure_no_return_fraction(diluted_cams, false, 1, 128, false, 0.5f, nullptr, 128, 128);
+        EXPECT_EQ(diluted_stats.views_sampled, 120u);
+        EXPECT_LT(diluted_stats.no_return_fraction, 0.01f);
+        EXPECT_GT(diluted_stats.max_view_no_return_fraction, 0.50f);
+
+        // Alternating 96-camera multi-camera rig (even=wall, odd=sky) with max_views=48:
+        // fixed stride would select only even views; golden-ratio sampling must catch odd sky views.
+        std::vector<std::shared_ptr<Camera>> rig_cams;
+        rig_cams.reserve(96);
+        for (int i = 0; i < 96; ++i)
+            rig_cams.push_back((i % 2 == 0) ? cams[0] : cams[2]);
+        const std::array<float, 3> up_neg_y = {0.0f, -1.0f, 0.0f};
+        const auto rig_stats = open_proj.measure_no_return_fraction(
+            rig_cams, false, 1, 128, false, 0.5f, nullptr, 48, 128, &up_neg_y);
+        EXPECT_EQ(rig_stats.views_sampled, 48u);
+        EXPECT_GT(rig_stats.no_return_fraction, 0.15f);
+        EXPECT_GT(rig_stats.max_view_no_return_fraction, 0.50f);
+
+        // Masked cameras (binarized UInt8 {0, 1} ignore mask): must count exact retained pixels
+        // (4 * 96 * 128 = 49152), exclude fully masked cameras from views_sampled, and not leak cache.
+        std::vector<uint8_t> mask_h(128 * 128, 255u);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 128; ++x)
+                mask_h[y * 128 + x] = 0u;
+        }
+        for (auto& c : cams) {
+            c->set_mask_tensor(make_u8_cuda_tensor(mask_h, {128, 128}).cpu());
+        }
+        const auto masked_closed = closed_proj.measure_no_return_fraction(
+            cams, /*apply_ignore_masks=*/true, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(masked_closed.views_sampled, 4u);
+        EXPECT_EQ(masked_closed.total_valid_pixels, 4u * 96u * 128u);
+        EXPECT_LT(masked_closed.no_return_fraction, 0.01f);
+        for (const auto& c : cams) {
+            EXPECT_FALSE(c->has_cached_mask());
+        }
+
+        // 1 informative camera + 3 fully ignored cameras must report views_sampled == 1 (< 4).
+        std::vector<uint8_t> zero_mask_h(128 * 128, 0u);
+        for (size_t i = 1; i < cams.size(); ++i) {
+            cams[i]->set_mask_tensor(make_u8_cuda_tensor(zero_mask_h, {128, 128}).cpu());
+        }
+        const auto sparse_masked = closed_proj.measure_no_return_fraction(
+            cams, /*apply_ignore_masks=*/true, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(sparse_masked.views_sampled, 1u);
+        EXPECT_EQ(sparse_masked.total_valid_pixels, 96u * 128u);
+    }
+
+    TEST(LidarFlatProfileTest, MatchedTransmittancePenalty) {
+        // 5 pixels:
+        //   0: near-black (d=0.04 -> s=1.0), T=0.03 (alpha=0.97) -> zero penalty
+        //   1: near-black (d=0.04 -> s=1.0), T=0.125 (alpha=0.875 -> u=0.5, g_t=0.5) -> -0.5*w*sup
+        //   2: transition (d=0.11 -> s=0.5), T=0.35 (alpha=0.65 -> g_t=1.0) -> -0.5*w*sup
+        //   3: mid-gray   (d=0.50 -> s=0.0), T=0.80 (alpha=0.20 -> g_t=1.0) -> zero penalty
+        //   4: NaN channel (r=NaN, g=0, b=0), T=0.80 -> must NOT pass < 0.14 gate -> zero penalty
+        constexpr size_t kN = 5;
+        std::vector<float> gt_f(3 * kN, 0.50f);
+        auto set_rgb = [&](size_t i, float r, float g, float b) {
+            gt_f[0 * kN + i] = r;
+            gt_f[1 * kN + i] = g;
+            gt_f[2 * kN + i] = b;
+        };
+        set_rgb(0, 0.03f, 0.02f, 0.04f);
+        set_rgb(1, 0.01f, 0.03f, 0.02f);
+        set_rgb(2, 0.11f, 0.05f, 0.05f);
+        set_rgb(3, 0.50f, 0.40f, 0.30f);
+        set_rgb(4, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+
+        const std::vector<float> alpha_v = {0.97f, 0.875f, 0.65f, 0.20f, 0.20f};
+        const std::vector<float> support_v = {1.0f, 0.5f, 0.8f, 1.0f, 1.0f};
+        const std::vector<float> base_grad = {0.10f, 0.20f, -0.30f, 0.40f, 0.50f};
+        constexpr float kWeight = 0.25f;
+
+        Tensor gt = Tensor::from_vector(gt_f, {3, 1, kN}, Device::CUDA);
+        Tensor alpha = Tensor::from_vector(alpha_v, {1, kN}, Device::CUDA);
+        Tensor support = Tensor::from_vector(support_v, {1, kN}, Device::CUDA);
+        Tensor grad_alpha = Tensor::from_vector(base_grad, {1, kN}, Device::CUDA);
+
+        kernels::launch_solid_color_transmittance_penalty(
+            gt.data_ptr(), /*gt_is_u8=*/false, alpha.ptr<float>(), support.ptr<float>(),
+            grad_alpha.ptr<float>(), kN, 0.0f, 0.0f, 0.0f, kWeight);
+        cudaDeviceSynchronize();
+        auto ga = grad_alpha.cpu().to_vector();
+        EXPECT_NEAR(ga[0], base_grad[0], 1e-6f);                                // T=0.03 <= 0.05 -> untouched
+        EXPECT_NEAR(ga[1], base_grad[1] - kWeight * 0.5f * 1.0f * 0.5f, 1e-5f); // T=0.125, s=1, sup=0.5
+        EXPECT_NEAR(ga[2], base_grad[2] - kWeight * 0.8f * 0.5f * 1.0f, 1e-4f); // T=0.35, s=0.5, sup=0.8
+        EXPECT_NEAR(ga[3], base_grad[3], 1e-6f);                                // unmatched color -> untouched
+        EXPECT_NEAR(ga[4], base_grad[4], 1e-6f);                                // NaN channel -> untouched
+
+        // UInt8 path over white background (bg=[1,1,1]), null support, overwrite mode (accumulate=false)
+        // starting from non-zero garbage values to verify every pixel is written cleanly:
+        std::vector<uint8_t> gt_u8_v(3 * 4, 0u);
+        auto set_u8 = [&](int x, uint8_t r, uint8_t g, uint8_t b) {
+            gt_u8_v[0 * 4 + x] = r;
+            gt_u8_v[1 * 4 + x] = g;
+            gt_u8_v[2 * 4 + x] = b;
+        };
+        set_u8(0, 250, 248, 252);
+        set_u8(1, 250, 248, 252);
+        set_u8(2, 10, 12, 8);
+        set_u8(3, 255, 255, 255);
+        Tensor gt_u8 = make_u8_cuda_tensor(gt_u8_v, {3, 1, 4});
+        Tensor alpha_u8 = Tensor::from_vector({0.97f, 0.75f, 0.20f, 0.80f}, {1, 4}, Device::CUDA);
+        Tensor grad_u8 = Tensor::full({1, 4}, 99.0f, Device::CUDA);
+
+        kernels::launch_solid_color_transmittance_penalty(
+            gt_u8.data_ptr(), /*gt_is_u8=*/true, alpha_u8.ptr<float>(), /*support=*/nullptr,
+            grad_u8.ptr<float>(), 4u, 1.0f, 1.0f, 1.0f, kWeight, /*accumulate=*/false);
+        cudaDeviceSynchronize();
+        auto gu = grad_u8.cpu().to_vector();
+        EXPECT_NEAR(gu[0], 0.0f, 1e-6f);     // T=0.03 <= 0.05 -> overwritten to 0
+        EXPECT_NEAR(gu[1], -kWeight, 1e-5f); // T=0.25, full weight
+        EXPECT_NEAR(gu[2], 0.0f, 1e-6f);     // unmatched dark pixel on white bg -> overwritten to 0
+        EXPECT_NEAR(gu[3], -kWeight, 1e-5f); // T=0.20 boundary -> u=1, full weight
     }
 
 } // namespace
