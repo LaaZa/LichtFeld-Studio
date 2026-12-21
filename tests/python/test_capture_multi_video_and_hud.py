@@ -616,15 +616,17 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
     panel = capture_modules.rail.CaptureRailPanel
 
-    # Monotonic progress across Preparing -> Images -> Masks -> Writing (no undistort).
+    # Monotonic progress across Preparing -> Images -> Masks -> Writing -> Finalizing (no undistort).
     samples = [
         (0, 0, 0),
+        (0, 10, 20),
         (1, 0, 20),
         (1, 10, 20),
         (1, 20, 20),
         (2, 15, 20),
         (2, 20, 20),
         (4, 0, 0),
+        (5, 0, 0),
     ]
     values = []
     for sample in samples:
@@ -634,14 +636,23 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
         assert 0.0 < val < 1.0
         assert panel._handoff_progress_pct().endswith("%")
     assert values == sorted(values)
-    assert values[0] < values[2] < values[4] < values[-1]
+    assert values[0] < values[1] < values[3] < values[5] < values[7] < values[-1]
 
+    state._shown_export_progress = (0, 10, 20)
+    assert panel._handoff_text() == "capture.export_scoring_sharpness · 10 / 20"
+    state._shown_export_progress = (1, 10, 20)
+    assert panel._handoff_text() == "capture.export_extracting_images · 10 / 20"
+    state._export_phase_timing = (1, capture_modules.rail.time.monotonic() - 2.0, 0)
+    assert "5/s" in panel._handoff_text() and "~2s" in panel._handoff_text()
+    state._export_phase_timing = None
     state._shown_export_progress = (2, 15, 20)
-    assert panel._handoff_text().startswith("capture.stage_mask")
+    assert panel._handoff_text().startswith("capture.export_writing_masks")
     assert panel._handoff_text().endswith("15 / 20")
     assert panel._sum5().endswith(panel._handoff_progress_pct())
     state._shown_export_progress = (4, 0, 0)
     assert panel._handoff_text() == "runtime.export_writing_colmap"
+    state._shown_export_progress = (5, 0, 0)
+    assert panel._handoff_text() == "capture.export_finalizing"
 
     # With undistort enabled, phase 3 advances monotonically between Masks and Writing.
     state._export_has_undistort = True
@@ -807,11 +818,146 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     original.write_text("unchanged", encoding="utf-8")
     session = SimpleNamespace(export_colmap=Mock())
     publish = capture_modules.controller.CaptureController._export_colmap_dataset
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match="Output folder already exists"):
         publish(session, target, None, binary=True, undistort=False, exact_path=True)
     session.export_colmap.assert_not_called()
     assert original.read_text(encoding="utf-8") == "unchanged"
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder(
+    capture_modules, monkeypatch, tmp_path,
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    existing = tmp_path / "output"
+    existing.mkdir()
+    (existing / "sparse").mkdir()
+    (existing / "sparse" / "stale.bin").write_text("old-sparse", encoding="utf-8")
+    (existing / "masks").mkdir()
+    (existing / "masks" / "stale.png").write_text("old-mask", encoding="utf-8")
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    ctrl._cli_output_path = str(existing)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
+    confirm = Mock()
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
+
+    def write_dataset(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+        (Path(path) / "sparse" / "fresh.bin").write_text("new-sparse", encoding="utf-8")
+        (Path(path) / "images").mkdir()
+
+    ctrl.session = SimpleNamespace(export_colmap=write_dataset)
+
+    try:
+        ctrl.train()
+        confirm.assert_called_once()
+        title, message, buttons, respond = confirm.call_args.args
+        assert title == "capture.stage_dataset_export"
+        assert str(existing) in message
+        assert str(tmp_path / "output_2") in message
+        assert buttons == ["export.overwrite", "Use output_2", "common.cancel"]
+
+        # Cancel leaves everything untouched.
+        respond(buttons[2])
+        assert ctrl.export_future is None
+        assert ctrl.handoff_phase == "ready"
+
+        # Suffixed folder writes output_2 without mutating existing output.
+        respond(buttons[1])
+        assert ctrl.export_future is not None
+        exported = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert Path(exported) == tmp_path / "output_2"
+        assert (tmp_path / "output_2" / "sparse" / "fresh.bin").is_file()
+        assert (existing / "sparse" / "stale.bin").is_file()
+
+        # Overwrite replaces sparse/images and clears stale masks while keeping unrelated files.
+        ctrl.handoff_phase = "ready"
+        ctrl.train()
+        _, _, buttons, respond = confirm.call_args.args
+        respond(buttons[0])
+        assert ctrl.export_future is not None
+        overwritten = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert Path(overwritten) == existing
+    assert (existing / "sparse" / "fresh.bin").is_file()
+    assert not (existing / "sparse" / "stale.bin").exists()
+    assert not (existing / "masks").exists()
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert module.lf.load_file.call_args.args == (str(existing),)
+
+
+def test_export_dataset_overwrite_replaces_existing_destination(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.insv")
+    existing = tmp_path / "walk_capture_dataset"
+    existing.mkdir()
+    (existing / "sparse").mkdir()
+    (existing / "sparse" / "old.bin").write_text("old", encoding="utf-8")
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    confirm = Mock()
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
+    ctrl.session = SimpleNamespace(
+        export_colmap=lambda path, *_args, **_kwargs: (
+            (Path(path) / "sparse").mkdir(),
+            (Path(path) / "sparse" / "new.bin").write_text("new", encoding="utf-8"),
+        ),
+    )
+
+    try:
+        ctrl.export_dataset()
+        confirm.assert_called_once()
+        _, _, buttons, respond = confirm.call_args.args
+        respond(buttons[0])
+        assert ctrl.export_future is not None
+        exported = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert Path(exported) == existing
+    assert (existing / "sparse" / "new.bin").is_file()
+    assert not (existing / "sparse" / "old.bin").exists()
+    assert ctrl.exported_dataset_dir == str(existing)
+
+
+def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterations(capture_modules, monkeypatch):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    reconciled = []
+
+    def reconcile():
+        reconciled.append(True)
+        params.iterations = 173300
+
+    params = SimpleNamespace(
+        has_params=lambda: True,
+        iterations=30000,
+        set_scaled_iterations=Mock(),
+        clear_auto_schedule_manual_override_and_reconcile=reconcile,
+    )
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
+
+    ctrl._set_iteration_budget()
+
+    assert reconciled == [True]
+    params.set_scaled_iterations.assert_not_called()
+    assert params.iterations == 173300
+    assert ctrl.handoff_counts["iterations"] == 173300
 
 
 def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeypatch, tmp_path):
@@ -2819,4 +2965,110 @@ def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_mo
         assert len(submitted) == 1
         submitted[0]()
         assert opened_arg == [[str(c) for c in clips]]
+
+
+def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+
+    class ModelCapture:
+        def __init__(self):
+            self.bindings = {}
+
+        def bind_func(self, name, fn):
+            self.bindings[name] = fn
+
+        def bind(self, name, getter, _setter=None):
+            self.bindings[name] = getter
+
+        def bind_event(self, _name, _fn):
+            pass
+
+        def get_handle(self):
+            return SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None)
+
+    rail_model = ModelCapture()
+    timeline_model = ModelCapture()
+    capture_modules.rail.CaptureRailPanel().on_bind_model(
+        SimpleNamespace(create_data_model=lambda _name: rail_model)
+    )
+    capture_modules.timeline.CaptureTimelinePanel().on_bind_model(
+        SimpleNamespace(create_data_model=lambda _name: timeline_model)
+    )
+
+    def read_states():
+        rail_active = [bool(rail_model.bindings[f"step{i}_on"]()) for i in range(4)]
+        rail_done = [bool(rail_model.bindings[f"step{i}_done"]()) for i in range(4)]
+        tl_active = [bool(timeline_model.bindings[f"step{i}_active"]()) for i in range(4)]
+        tl_done = [bool(timeline_model.bindings[f"step{i}_done"]()) for i in range(4)]
+        assert rail_active == tl_active
+        assert rail_done == tl_done
+        return rail_active, rail_done
+
+    # Idle / stopped: nothing lit or done in either panel.
+    for idle_phase in ("ready", "stopped"):
+        ctrl.slam_phase = idle_phase
+        ctrl.snap = {"phase": "tracking", "state": "Tracking", "loop_closures": 54}
+        active, done = read_states()
+        assert active == [False, False, False, False]
+        assert done == [False, False, False, False]
+        assert not rail_model.bindings["step3_has_progress"]()
+
+    # Tracking with live loop closures: ONLY step 0 active (step 1 must not light out of sync).
+    ctrl.slam_phase = "running"
+    ctrl.snap = {"phase": "tracking", "state": "Tracking", "loop_closures": 54, "keyframes": 1733}
+    active, done = read_states()
+    assert active == [True, False, False, False]
+    assert done == [False, False, False, False]
+    assert rail_model.bindings["step1_v"]() == "54 loops"
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Dedicated loop-closure phase: step 0 done, step 1 active.
+    ctrl.slam_phase = "finishing"
+    ctrl.snap = {"phase": "loop_closure", "state": "Closing loops", "loop_closures": 54}
+    active, done = read_states()
+    assert active == [False, True, False, False]
+    assert done == [True, False, False, False]
+
+    # Refining / post-tracking optimization: steps 0-1 done, step 2 active.
+    ctrl.slam_phase = "finishing"
+    ctrl.snap = {"phase": "refining", "state": "Refining", "message": "Finishing map optimization"}
+    active, done = read_states()
+    assert active == [False, False, True, False]
+    assert done == [True, True, False, False]
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Colorizing / draining depth: steps 0-2 done, step 3 active with progress bar enabled.
+    ctrl.snap = {
+        "phase": "colorizing",
+        "state": "Draining depth",
+        "depth_message": "Estimating depth 4/10",
+        "depth_views": 4,
+        "depth_total": 10,
+    }
+    active, done = read_states()
+    assert active == [False, False, False, True]
+    assert done == [True, True, True, False]
+    assert rail_model.bindings["step3_has_progress"]()
+    assert 0.05 < float(rail_model.bindings["track_progress"]()) < 0.98
+
+    # Done: all 4 steps done, none active.
+    ctrl.slam_phase = "done"
+    ctrl.snap = {"phase": "finished", "state": "Colorizing", "loop_closures": 57}
+    active, done = read_states()
+    assert active == [False, False, False, False]
+    assert done == [True, True, True, True]
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Verify capture_rail.rml binds the step 3 progress bar cleanly inside Stage 4's cs-steps container.
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    steps_box = next(el for el in root.iter("div") if "cs-steps" in el.get("class", "").split())
+    step_bars = [el.get("data-if") for el in steps_box.iter("progress") if "cs-step-progress" in el.get("class", "").split()]
+    assert step_bars == ["step0_on", "step3_has_progress"]
+
 

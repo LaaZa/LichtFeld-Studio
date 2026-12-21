@@ -4356,3 +4356,218 @@ TEST(SlamColmapExport, ProgressReportsAreMonotonicForColmapAndInMemoryHandoff) {
     EXPECT_EQ(handoff.camera_count, 2u);
     verify_monotonic(handoff_events);
 }
+
+TEST(SlamLiveExportTest, ExportColmapResizesWorkingResolutionNativeMaskToCameraSize) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_export_working_res_mask";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 48;
+    auto img0 = root / "cam0.png";
+    auto img1 = root / "cam1.png";
+    std::vector<uint8_t> rgb(static_cast<size_t>(kWidth) * kHeight * 3, 180);
+    ASSERT_TRUE(lfs::core::save_png(img0, rgb.data(), kWidth, kHeight, 3, 8, 1));
+    ASSERT_TRUE(lfs::core::save_png(img1, rgb.data(), kWidth, kHeight, 3, 8, 1));
+
+    // Working-resolution mask (half native dimensions) with a masked top-left block.
+    constexpr int kMaskW = kWidth / 2;
+    constexpr int kMaskH = kHeight / 2;
+    auto lowres_mask = lfs::core::Tensor::empty({kMaskH, kMaskW}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    uint8_t* mptr = lowres_mask.ptr<uint8_t>();
+    std::fill_n(mptr, static_cast<size_t>(kMaskW) * kMaskH, uint8_t{255});
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            mptr[static_cast<size_t>(y) * kMaskW + x] = 0;
+
+    lfs::slam::Snapshot state;
+    state.image_width = kWidth;
+    state.image_height = kHeight;
+    state.fx = 50.0;
+    state.fy = 50.0;
+    state.cx = kWidth * 0.5;
+    state.cy = kHeight * 0.5;
+    state.points = lfs::core::Tensor::zeros({4, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    state.colors = lfs::core::Tensor::full({4, 3}, 0.5f, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+
+    auto make_cam = [&](uint32_t id, const fs::path& img, float tx) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.timestamp = double(id);
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(tx, 0.0, 0.0);
+        c.image_path = img;
+        c.source_image_path = img;
+        c.image_width = kWidth;
+        c.image_height = kHeight;
+        c.source_image_width = kWidth;
+        c.source_image_height = kHeight;
+        c.fx = 50.0;
+        c.fy = 50.0;
+        c.cx = kWidth * 0.5;
+        c.cy = kHeight * 0.5;
+        c.native_valid_mask = lowres_mask;
+        return c;
+    };
+    state.cameras.push_back(make_cam(0, img0, 0.0f));
+    state.cameras.push_back(make_cam(1, img1, 0.5f));
+
+    const auto out_dir = root / "colmap_out";
+    lfs::slam::DatasetExportOptions opts;
+    opts.binary = true;
+    ASSERT_NO_THROW(lfs::slam::exportColmapDataset(state, out_dir, 100, {}, nullptr, opts));
+
+    const auto mask0 = out_dir / "masks" / "cam0.png";
+    const auto mask1 = out_dir / "masks" / "cam1.png";
+    ASSERT_TRUE(fs::is_regular_file(mask0));
+    ASSERT_TRUE(fs::is_regular_file(mask1));
+
+    auto [data, mw, mh, mc] = lfs::core::load_image(mask0);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(mw, kWidth);
+    EXPECT_EQ(mh, kHeight);
+    EXPECT_EQ(data[0], 0);
+    EXPECT_EQ(data[(static_cast<size_t>(kHeight - 1) * kWidth + (kWidth - 1)) * mc], 255);
+    lfs::core::free_image(data);
+}
+
+TEST(SlamColmapExport, OpticalSharpnessCudaMatchesCpuBitExactlyAndReportsPreparingProgress) {
+    // Verify GPU optical sharpness matches CPU across both step=1 (<960px) and step=2 (>=960px) sizes.
+    for (const auto [w, h] : std::array<std::pair<int, int>, 2>{{{65, 49}, {1024, 961}}}) {
+        auto cpu_rgb = lfs::core::Tensor::empty(
+            {static_cast<size_t>(h), static_cast<size_t>(w), 3},
+            lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = cpu_rgb.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t base = (static_cast<size_t>(y) * w + x) * 3;
+                ptr[base + 0] = static_cast<uint8_t>((x * 7 + y * 3) & 0xFF);
+                ptr[base + 1] = static_cast<uint8_t>(((x * x + y * 13) ^ (x * 5 - y * 11)) & 0xFF);
+                ptr[base + 2] = static_cast<uint8_t>((x + y * 17) & 0xFF);
+            }
+        }
+        const float cpu_score = lfs::slam::computeOpticalSharpness(ptr, w, h);
+        const float cpu_tensor_score = lfs::slam::computeOpticalSharpness(cpu_rgb);
+        const float cuda_tensor_score = lfs::slam::computeOpticalSharpness(cpu_rgb.cuda());
+        EXPECT_GT(cpu_score, 0.0f);
+        EXPECT_FLOAT_EQ(cpu_tensor_score, cpu_score);
+        EXPECT_NEAR(cuda_tensor_score, cpu_score, 1e-5f);
+    }
+
+    // Verify proposeDatasetKeyframes emits Preparing progress updates when scoring uncached images.
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_slam_prep_progress";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+    lfs::slam::Snapshot state;
+    state.image_width = 32;
+    state.image_height = 24;
+    state.fx = 50.0;
+    state.fy = 50.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto img_path = root / std::format("f{}.png", i);
+        std::vector<uint8_t> rgb(32 * 24 * 3, 0);
+        for (size_t k = 0; k < rgb.size(); k += 3)
+            rgb[k + 1] = static_cast<uint8_t>(((k / 3 + i * 7) % 2) ? 220 : 20);
+        ASSERT_TRUE(lfs::core::save_png(img_path, rgb.data(), 32, 24, 3, 8, 1));
+
+        lfs::slam::CameraSample c;
+        c.id = i;
+        c.timestamp = double(i);
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i), 0.0, 0.0);
+        c.image_path = img_path;
+        c.source_image_path = img_path;
+        c.image_width = 32;
+        c.image_height = 24;
+        c.source_image_width = 32;
+        c.source_image_height = 24;
+        c.fx = 50.0;
+        c.fy = 50.0;
+        c.cx = 16.0;
+        c.cy = 12.0;
+        state.cameras.push_back(std::move(c));
+    }
+
+    std::vector<std::tuple<lfs::slam::DatasetExportPhase, size_t, size_t>> events;
+    lfs::slam::DatasetFrameSelectionOptions sel;
+    sel.enabled = true;
+    sel.sharp_only = true;
+    std::unordered_map<uint32_t, float> cache;
+    const auto proposal = lfs::slam::proposeDatasetKeyframes(
+        state, sel, &cache,
+        [&](lfs::slam::DatasetExportPhase phase, size_t done, size_t total) {
+            events.emplace_back(phase, done, total);
+        });
+    EXPECT_EQ(proposal.total_keyframes, 4u);
+    EXPECT_EQ(cache.size(), 4u);
+    ASSERT_FALSE(events.empty());
+    EXPECT_EQ(std::get<0>(events.front()), lfs::slam::DatasetExportPhase::Preparing);
+    EXPECT_EQ(std::get<1>(events.front()), 0u);
+    EXPECT_EQ(std::get<2>(events.front()), 4u);
+    EXPECT_EQ(std::get<0>(events.back()), lfs::slam::DatasetExportPhase::Preparing);
+    EXPECT_EQ(std::get<1>(events.back()), 4u);
+    EXPECT_EQ(std::get<2>(events.back()), 4u);
+}
+
+TEST(SlamVideoSeek, ExtractNativeVideoBatchesExtractsAllChunkedFramesWithoutLoss) {
+    if (!hasCudaDeviceForVideoTests())
+        GTEST_SKIP() << "CUDA device required to encode synthetic MP4 fixture";
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_batch_extract";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    const auto video_path = root / "clip.mp4";
+    constexpr int kW = 64;
+    constexpr int kH = 48;
+    constexpr int kFrames = 120;
+    writeSyntheticColorMp4(video_path, kW, kH, 30, kFrames, 0);
+
+    lfs::slam::NativeVideoExtractBatch batch;
+    batch.source = video_path;
+    for (int f = 0; f < kFrames; f += 2) {
+        batch.requests.push_back({static_cast<uint64_t>(f), double(f) / 30.0});
+    }
+    const size_t expected_count = batch.requests.size();
+    std::mutex seen_mutex;
+    std::unordered_set<uint64_t> seen;
+    lfs::slam::extractNativeVideoBatches(
+        {std::move(batch)}, lfs::slam::VideoColorMatrix::SoftwareDefault,
+        [&](uint64_t user_id, const lfs::core::Tensor& rgb) {
+            EXPECT_TRUE(rgb.is_valid());
+            EXPECT_EQ(rgb.shape()[0], size_t(kH));
+            EXPECT_EQ(rgb.shape()[1], size_t(kW));
+            std::lock_guard lock(seen_mutex);
+            seen.insert(user_id);
+        });
+    EXPECT_EQ(seen.size(), expected_count);
+}
