@@ -15,16 +15,21 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
+    using lfs::core::DataType;
     using lfs::core::Device;
     using lfs::core::Tensor;
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
+    using lfs::training::kernels::AppearanceGradientGate;
     using lfs::training::kernels::GridCoordinates;
+    using lfs::training::kernels::kSealSolidAlpha;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw_reference;
@@ -579,6 +584,76 @@ namespace {
                 }
             }
         }
+    }
+
+    // Fails if the parameter gate alters RGB gradients, ignores tile offsets or mapped coordinates,
+    // or if raw launchers accept a seal without alpha or a tile overrunning seal bounds.
+    TEST_F(BilateralGridBackwardTiledTest, SealGateMatchesZeroedUpstreamAndRejectsInvalidGates) {
+        constexpr int tile_h = 5, tile_w = 7, full_h = 10, full_w = 12, off_x = 4, off_y = 3;
+        const auto hwc_tile = random_image({tile_h, tile_w, 3}, 2.0f);
+        const auto chw_tile = hwc_to_chw(hwc_tile);
+        std::vector<float> seal_values(static_cast<size_t>(full_h * full_w), 0.0f);
+        for (const auto [x, y] : {std::pair{0, 0}, {6, 1}, {2, 3}, {5, 4}})
+            seal_values[static_cast<size_t>((y + off_y) * full_w + x + off_x)] = 1.0f;
+        const auto seal = Tensor::from_vector(seal_values, {size_t{full_h}, size_t{full_w}}, Device::CUDA).to(DataType::UInt8);
+        std::vector<float> alpha_values(static_cast<size_t>(tile_h * tile_w), 0.1f);
+        for (const auto [idx, val] : {std::pair{0, 0.5f}, {tile_w + 6, kSealSolidAlpha - 0.001f}, {3 * tile_w + 2, 0.0f}, {4 * tile_w + 5, kSealSolidAlpha}})
+            alpha_values[static_cast<size_t>(idx)] = val;
+        const auto alpha = Tensor::from_vector(alpha_values, {size_t{tile_h}, size_t{tile_w}}, Device::CUDA);
+        const AppearanceGradientGate gate{seal.ptr<uint8_t>(), alpha.ptr<float>(), full_w, full_h, off_x, off_y};
+
+        for (const bool chw : {true, false}) {
+            const auto& image = chw ? chw_tile : hwc_tile;
+            const auto grad_output = random_grad(image.shape(), 47.0f);
+            auto expected_values = cpu_copy(grad_output);
+            for (const int pixel : {0, tile_w + 6, 3 * tile_w + 2})
+                for (int c = 0; c < 3; ++c)
+                    expected_values[static_cast<size_t>(chw ? c * tile_h * tile_w + pixel : 3 * pixel + c)] = 0.0f;
+            const auto expected_upstream = Tensor::from_vector(expected_values, image.shape(), Device::CUDA);
+
+            for (const auto param : {BilateralGridParameterization::Affine, BilateralGridParameterization::ExposureChroma}) {
+                for (const bool mapped : {false, true}) {
+                    const auto uv = mapped ? make_mapped_uv(tile_h, tile_w, true) : Tensor{};
+                    const GridCoordinates coords = mapped ? GridCoordinates{reinterpret_cast<const float2*>(uv.ptr<float>()), true} : GridCoordinates{};
+                    const std::string ctx = std::string(chw ? "CHW " : "HWC ") + (param == BilateralGridParameterization::Affine ? "affine" : "chroma") + (mapped ? " mapped" : " id");
+                    BilateralGrid grid(1, 8, 8, 4, 20, {}, param);
+                    fill_grid(grid, mapped ? 5.3f : 4.7f);
+                    const auto run = [&](const Tensor& in, const AppearanceGradientGate g = {}) {
+                        auto rgb = in.clone();
+                        grid.backward_in_place(image, rgb, 0, coords, g);
+                        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        return std::pair{cpu_copy(rgb), cpu_copy(grid.grad_slice())};
+                    };
+                    const auto [rgb_ungated, grid_ungated] = run(grad_output);
+                    const auto [rgb_gated, grid_gated] = run(grad_output, gate);
+                    const auto [_, grid_expected] = run(expected_upstream);
+                    EXPECT_EQ(rgb_gated, rgb_ungated) << ctx;
+                    expect_rel_near(grid_gated, grid_expected, 2e-5f, ctx, 2e-6f);
+                    EXPECT_GT(relative_error(grid_gated, grid_ungated).normwise, 1e-6) << ctx;
+                }
+            }
+        }
+
+        BilateralGrid grid(1, 8, 8, 4, 20);
+        const auto grid_cuda = grid.grids().cuda().contiguous();
+        auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
+        for (const auto& [launch, chw] : std::initializer_list<std::pair<decltype(&launch_bilateral_grid_slice_backward), bool>>{
+                 {launch_bilateral_grid_slice_backward, false},
+                 {launch_bilateral_grid_slice_backward_chw, true},
+                 {launch_bilateral_grid_slice_backward_exposure_chroma, false},
+                 {launch_bilateral_grid_slice_backward_exposure_chroma_chw, true}}) {
+            const auto& image = chw ? chw_tile : hwc_tile;
+            auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
+            for (const AppearanceGradientGate& bad : {
+                     AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .full_width = full_w, .full_height = full_h},
+                     AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_x_offset = 6},
+                     AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_y_offset = 6}})
+                EXPECT_THROW(launch(grid_cuda.ptr<float>(), image.ptr<float>(), image.ptr<float>(), grad_grid.ptr<float>(),
+                                    grad_rgb.ptr<float>(), grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                    tile_h, tile_w, grid.shared_offset().ptr<float>(), nullptr, {}, bad),
+                             std::runtime_error);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
 
     TEST_F(BilateralGridBackwardTiledTest, DISABLED_MicroBenchBackwardMapped) {

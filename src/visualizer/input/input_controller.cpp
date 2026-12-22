@@ -1075,10 +1075,12 @@ namespace lfs::vis {
         }
 
         constexpr float SPLITTER_HIT_HALF_WIDTH = 12.0f;
+        const float top_clearance =
+            services().guiOrNull() ? services().guiOrNull()->splitDividerTopClearance() : 0.0f;
         const float content_left = viewport_bounds_.x + content_bounds.x;
         return x >= content_left &&
                x < content_left + content_bounds.width &&
-               y >= viewport_bounds_.y &&
+               y >= viewport_bounds_.y + top_clearance &&
                y < viewport_bounds_.y + viewport_bounds_.height &&
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
@@ -1315,11 +1317,7 @@ namespace lfs::vis {
             is_left_button &&
             action == input::ACTION_PRESS) {
             if (isInViewport(x, y) && isIndependentSplitViewActive()) {
-                const SplitViewPanelId panel = splitPanelForScreenX(x);
-                focusSplitPanel(panel);
-                if (selection_tool_) {
-                    selection_tool_->setFilterPanel(panel);
-                }
+                focusSplitPanel(splitPanelForScreenX(x));
             }
 
             // Check for double-click on camera frustum
@@ -2702,7 +2700,6 @@ namespace lfs::vis {
             case input::Action::TOGGLE_SELECTION_DEPTH_FILTER:
                 if (selection_tool_ && selection_tool_->isEnabled()) {
                     selection_tool_->toggleDepthFilter();
-                    selection_tool_->syncDepthFilterToCamera(activeKeyboardViewport());
                     if (auto* const viewer = lfs::python::get_visualizer()) {
                         viewer->projectMarkSessionChapterCommitted("VIEW");
                     }
@@ -4837,9 +4834,6 @@ namespace lfs::vis {
     void InputController::publishCameraMove(Viewport* target_viewport) {
         LOG_PERF("InputController::publishCameraMove drag_mode={}", static_cast<int>(drag_mode_));
         auto* const active_viewport = target_viewport ? target_viewport : &viewport_;
-        if (selection_tool_ && selection_tool_->isEnabled()) {
-            selection_tool_->syncDepthFilterToCamera(*active_viewport);
-        }
 
         if (auto* const rendering = services().renderingOrNull()) {
             if (auto* alignment = op::ModelAlignmentOperator::active())

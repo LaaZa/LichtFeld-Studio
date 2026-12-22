@@ -1516,6 +1516,8 @@ TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
     EXPECT_EQ(exported_images[1], std::make_pair(2u, std::string("clip01_frame_000001.png")));
     EXPECT_EQ(exported_images[2], std::make_pair(3u, std::string("clip02_frame_000001.png")));
 
+    imgs_in.close();
+    cams_in.close();
     fs::remove_all(root);
 }
 
@@ -1694,7 +1696,147 @@ TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotat
     }
     EXPECT_EQ(shifted_count, kDense + 4u);
 
+    ply_s.close();
+    ply_l.close();
+    ply.close();
     fs::remove_all(root);
+}
+
+namespace {
+    constexpr size_t kSparseSupplementDensePoints = 1000;
+
+    struct SparseSupplementLandmark {
+        std::array<float, 3> p, c;
+        int32_t trk = 8;
+        float par = 5.0f;
+    };
+
+    std::vector<SparseSupplementLandmark> makePairs(std::initializer_list<SparseSupplementLandmark> items) {
+        std::vector<SparseSupplementLandmark> out;
+        for (const auto& lm : items) {
+            out.push_back(lm);
+            out.push_back({{lm.p[0], lm.p[1], lm.p[2] + 0.02f}, lm.c, lm.trk, lm.par});
+        }
+        return out;
+    }
+
+    lfs::slam::Snapshot makeSparseSupplementSnapshot(const std::filesystem::path& root, const bool gravity) {
+        std::filesystem::remove_all(root);
+        std::filesystem::create_directories(root / "images");
+        const auto img = lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        lfs::slam::Snapshot state;
+        state.image_width = 64;
+        state.image_height = 48;
+        state.fx = state.fy = 50.0;
+        state.cx = 31.5;
+        state.cy = 23.5;
+        state.gravity_alignment.available = gravity;
+        for (uint32_t i = 0; i < 3; ++i) {
+            const auto path = root / "images" / std::format("frame_{}.jpg", i);
+            lfs::core::save_image_u8(path, img, 90);
+            state.cameras.push_back({.center = {static_cast<double>(i) - 1.0, 0.0, 0.0}, .id = i + 1, .is_slam_keyframe = true, .image_path = path, .source_image_path = path, .image_width = 64, .image_height = 48});
+        }
+        std::vector<float> pts, cols, nrms;
+        for (size_t i = 0; i < kSparseSupplementDensePoints; ++i) {
+            pts.insert(pts.end(), {0.02f * static_cast<float>(i % 20) - 0.2f, 0.02f * static_cast<float>((i / 20) % 20) - 0.2f, 2.0f + 0.02f * static_cast<float>(i / 400)});
+            cols.insert(cols.end(), {0.3f, 0.4f, 0.2f});
+            nrms.insert(nrms.end(), {0.0f, 0.0f, -1.0f});
+        }
+        state.depth_points = lfs::core::Tensor::from_vector(pts, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        state.depth_colors = lfs::core::Tensor::from_vector(cols, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        state.depth_normals = lfs::core::Tensor::from_vector(nrms, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        return state;
+    }
+
+    std::expected<lfs::core::PointCloud, std::string> exportSparseSupplement(
+        lfs::slam::Snapshot& state, const std::vector<SparseSupplementLandmark>& lms,
+        const std::filesystem::path& out, const size_t budget = 2000) {
+        std::vector<float> pts, cols, par;
+        std::vector<int32_t> trk;
+        for (const auto& lm : lms) {
+            pts.insert(pts.end(), lm.p.begin(), lm.p.end());
+            cols.insert(cols.end(), lm.c.begin(), lm.c.end());
+            trk.push_back(lm.trk);
+            par.push_back(lm.par);
+        }
+        state.points = lfs::core::Tensor::from_vector(pts, {lms.size(), 3}, lfs::core::Device::CPU);
+        state.colors = lfs::core::Tensor::from_vector(cols, {lms.size(), 3}, lfs::core::Device::CPU);
+        state.point_track_lengths = lfs::core::Tensor::from_vector(trk, {lms.size()}, lfs::core::Device::CPU);
+        state.point_parallax_deg = lfs::core::Tensor::from_vector(par, {lms.size()}, lfs::core::Device::CPU);
+        lfs::slam::exportColmapDataset(state, out, budget);
+        return lfs::io::load_ply_point_cloud(out / "sparse" / "0" / "points3D.ply");
+    }
+} // namespace
+
+TEST(SlamColmapExport, SparseSupplementFiltersSkyCloudsByGravityColorAndStrength) {
+    const auto root = std::filesystem::temp_directory_path() / "lfs_test_sparse_sky_filters";
+    auto state = makeSparseSupplementSnapshot(root, true);
+    constexpr std::array<float, 3> kGrey{0.60f, 0.58f, 0.56f};
+    const auto cloud = exportSparseSupplement(state, makePairs({
+                                                         {{0, -2, 5.5f}, kGrey, 3, 1.0f},                                // rejected weak cloud
+                                                         {{2, -5, 9.0f}, kGrey, 3, 1.0f},                                // rejected high weak cloud
+                                                         {{0, 2, 5.5f}, kGrey},                                          // kept below-horizon mountain
+                                                         {{0, -4, 30.0f}, kGrey, 8, 5.0f},                               // kept strong elevated ridge
+                                                         {{-2, -5, 9.0f}, lfs::slam::engine::Landmark{}.color, 3, 1.0f}, // kept unmeasured placeholder grey
+                                                     }),
+                                              root / "gravity");
+    ASSERT_TRUE(cloud.has_value());
+    ASSERT_EQ(cloud->means.shape()[0], kSparseSupplementDensePoints + 6u);
+    int mountain = 0, ridge = 0, unmeasured = 0;
+    for (size_t i = kSparseSupplementDensePoints; i < cloud->means.shape()[0]; ++i) {
+        const float* p = cloud->means.ptr<float>() + 3 * i;
+        mountain += (p[1] > 1.5f);
+        ridge += (std::abs(p[1] + 4.0f) < 1e-4f && p[2] > 25.0f);
+        unmeasured += (std::abs(p[1] + 5.0f) < 1e-4f && p[0] < -1.5f);
+    }
+    EXPECT_EQ((std::array{mountain, ridge, unmeasured}), (std::array{2, 2, 2}));
+
+    // Without gravity leveling, the weak far grey cloud above the horizon is kept.
+    state.gravity_alignment.available = false;
+    const auto no_grav = exportSparseSupplement(state, makePairs({{{0, -2, 5.5f}, kGrey, 3, 1.0f}}), root / "no_gravity");
+    ASSERT_TRUE(no_grav.has_value());
+    ASSERT_EQ(no_grav->means.shape()[0], kSparseSupplementDensePoints + 2u);
+    for (size_t i = kSparseSupplementDensePoints; i < no_grav->means.shape()[0]; ++i)
+        EXPECT_LT(no_grav->means.ptr<float>()[3 * i + 1], 0.0f);
+    std::filesystem::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryParityUnderMatchedAndBindingBudgets) {
+    const auto root = std::filesystem::temp_directory_path() / "lfs_test_sparse_supplement_parity";
+    auto state = makeSparseSupplementSnapshot(root, true);
+    const auto expect_parity = [&](const std::string& tag, const std::vector<SparseSupplementLandmark>& lms,
+                                   const size_t budget, const size_t total, const size_t sparse) {
+        const auto disk = exportSparseSupplement(state, lms, root / (tag + "_d"), budget);
+        ASSERT_TRUE(disk.has_value());
+        const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(state, root / (tag + "_m"), {.target_max_points = budget});
+        ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
+        const auto& mem = std::get<lfs::io::LoadedScene>(handoff.load_result.data).point_cloud;
+        ASSERT_NE(mem, nullptr);
+        ASSERT_EQ((std::pair{disk->means.shape()[0], mem->means.shape()[0]}), (std::pair{total, total}));
+        ASSERT_TRUE(disk->means.dtype() == lfs::core::DataType::Float32 && mem->means.dtype() == lfs::core::DataType::Float32);
+        ASSERT_TRUE(disk->colors.dtype() == lfs::core::DataType::UInt8 && mem->colors.dtype() == lfs::core::DataType::UInt8);
+        const float *dp = disk->means.ptr<float>(), *mp = mem->means.ptr<float>();
+        const uint8_t *dc = disk->colors.ptr<uint8_t>(), *mc = mem->colors.ptr<uint8_t>();
+        size_t ds = 0, ms = 0;
+        for (size_t i = 0; i < total; ++i) {
+            ds += dp[3 * i + 2] > 4.0f;
+            ms += mp[3 * i + 2] > 4.0f;
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_FLOAT_EQ(dp[3 * i + c], mp[3 * i + c]);
+                EXPECT_EQ(dc[3 * i + c], mc[3 * i + c]);
+            }
+        }
+        EXPECT_EQ((std::pair{ds, ms}), (std::pair{sparse, sparse}));
+    };
+    expect_parity("matched", makePairs({{{0, 0, 4.5f}, {0.20f, 0.70f, 0.20f}}, {{0, 2, 5.5f}, {0.60f, 0.58f, 0.56f}}, {{0, -2, 5.5f}, {0.60f, 0.58f, 0.56f}, 3, 1.0f}, {{2, 0, 4.5f}, {0.20f, 0.70f, 0.20f}, 2}}),
+                  2000, kSparseSupplementDensePoints + 4u, 4u);
+
+    std::vector<SparseSupplementLandmark> wall;
+    for (int r = 0; r < 10; ++r)
+        for (int c = 0; c < 70; ++c)
+            wall.push_back({{-1.05f + 0.03f * static_cast<float>(c), 0.03f * static_cast<float>(r), 4.5f}, {0.20f, 0.70f, 0.20f}});
+    expect_parity("binding", wall, 1100, 1100u, 550u);
+    std::filesystem::remove_all(root);
 }
 
 TEST(SlamRigDepthSchedule, MonoAdmissionFillsEarlierUncoveredHoles) {
@@ -3415,7 +3557,217 @@ TEST(SlamQualityPolish, InMemoryHandoffPreservesDenseMetricLidarCloudAndVisualSi
     ASSERT_TRUE(loaded_vis.has_value());
     EXPECT_EQ(loaded_vis->means.shape()[0], 2u);
 
+    const auto staging = root / "persistent";
+    fs::create_directory(staging);
+    const auto persisted = lfs::slam::buildLoadedSceneFromSnapshot(snap, staging, {}, {}, nullptr, {}, true);
+    EXPECT_EQ(persisted.point_count, handoff.point_count);
+    for (const auto* name : {"cameras.bin", "images.bin", "points3D.bin", "points3D.ply", "points3D_visual.ply"})
+        EXPECT_TRUE(fs::is_regular_file(staging / "sparse" / "0" / name)) << name;
+    const auto points = lfs::io::read_colmap_point3D_binary_records(staging / "sparse" / "0" / "points3D.bin");
+    ASSERT_TRUE(points.has_value()) << points.error().format();
+    EXPECT_EQ(points->value.size(), handoff.point_count);
+
     fs::remove_all(root, ec);
+}
+
+namespace {
+    class PersistentSlamHandoffTest : public testing::Test {
+    protected:
+        void SetUp() override {
+            std::filesystem::create_directories(staging);
+            auto rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+            std::fill_n(rgb.ptr<uint8_t>(), 24 * 32 * 3, 150);
+            lfs::core::save_image_u8(jpeg, rgb, 90);
+            ASSERT_TRUE(lfs::core::save_png(png, rgb.ptr<uint8_t>(), 32, 24, 3, 8, 1));
+            const std::vector<uint8_t> pixels(16 * 12, 0);
+            ASSERT_TRUE(lfs::core::save_png(mask, pixels.data(), 16, 12, 1, 8, 1));
+
+            state.lens_count = 1;
+            state.image_width = 32;
+            state.image_height = 24;
+            state.fx = state.fy = 24.0;
+            state.cx = 16.0;
+            state.cy = 12.0;
+            lfs::slam::CameraSample first;
+            first.id = 1;
+            first.is_slam_keyframe = true;
+            first.source_image_path = png;
+            first.image_path = jpeg;
+            first.source_mask_path = mask;
+            first.image_width = 32;
+            first.image_height = 24;
+            first.rotation = glm::dmat3(1.0);
+            first.center = glm::dvec3(0.0);
+            auto second = first;
+            second.id = 2;
+            second.source_image_path = jpeg;
+            second.source_mask_path.clear();
+            second.center.x = 1.0;
+            state.cameras = {first, second};
+        }
+
+        void TearDown() override {
+            std::error_code error;
+            std::filesystem::remove_all(root, error);
+        }
+
+        const std::filesystem::path root = std::filesystem::temp_directory_path() /
+                                           std::format("lfs_persistent_handoff_{}",
+                                                       std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::filesystem::path staging = root / "staging";
+        const std::filesystem::path png = root / "Frame.png";
+        const std::filesystem::path jpeg = root / "frame.jpg";
+        const std::filesystem::path mask = root / "input-mask.png";
+        lfs::slam::Snapshot state;
+    };
+} // namespace
+
+TEST_F(PersistentSlamHandoffTest, MaterializesOriginalEncodingsAndRebasesIndependentAssets) {
+    namespace fs = std::filesystem;
+    auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    auto& cameras = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    ASSERT_EQ(cameras.size(), 2u);
+    const auto& first = cameras[0];
+    const auto& second = cameras[1];
+    EXPECT_EQ(first->image_path().extension(), ".png");
+    EXPECT_EQ(second->image_path().extension(), ".jpg");
+    EXPECT_NE(first->image_path().stem(), second->image_path().stem());
+    EXPECT_FALSE(fs::equivalent(first->image_path(), png));
+    EXPECT_FALSE(fs::equivalent(second->image_path(), jpeg));
+    EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
+    ASSERT_TRUE(second->has_mask());
+    ASSERT_TRUE(fs::is_regular_file(second->mask_path()));
+    EXPECT_EQ(built.mask_count, 2u);
+    EXPECT_EQ(fs::file_size(first->image_path()), fs::file_size(png));
+    EXPECT_EQ(fs::file_size(second->image_path()), fs::file_size(jpeg));
+
+    const auto published = root / "published";
+    fs::rename(staging, published);
+    for (const auto& camera : cameras)
+        camera->rebase_asset_paths(staging, published);
+    fs::remove(png);
+    fs::remove(jpeg);
+    fs::remove(mask);
+    EXPECT_EQ(first->image_path().parent_path(), published / "images");
+    EXPECT_EQ(first->mask_path().parent_path(), published / "masks");
+    EXPECT_EQ(second->mask_path().parent_path(), published / "masks");
+    EXPECT_TRUE(fs::is_regular_file(first->image_path()));
+    EXPECT_TRUE(fs::is_regular_file(second->image_path()));
+    EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
+    EXPECT_TRUE(fs::is_regular_file(second->mask_path()));
+}
+
+TEST_F(PersistentSlamHandoffTest, FailsBeforeSparseModelWhenGeneratedMaskCannotBeWritten) {
+    using lfs::slam::DatasetExportPhase;
+    const auto block_mask = [&](DatasetExportPhase phase, size_t done, size_t) {
+        if (phase == DatasetExportPhase::Masks && done == 0)
+            std::filesystem::create_directories(staging / "masks" / "frame.png");
+    };
+    EXPECT_THROW((void)lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, block_mask, true),
+                 std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(staging / "sparse" / "0" / "images.bin"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(mask));
+}
+
+TEST_F(PersistentSlamHandoffTest, AcceptsParentAliasButRejectsDestinationAndSparseLinks) {
+    namespace fs = std::filesystem;
+    const auto output_parent = root / "output";
+    fs::create_directory(output_parent);
+    const auto alias = root / "alias";
+    std::error_code error;
+    fs::create_directory_symlink(output_parent, alias, error);
+    if (error)
+        GTEST_SKIP() << "Cannot create a directory symlink: " << error.message();
+    const auto destination = alias / "new_dataset";
+    EXPECT_NO_THROW(lfs::slam::validateDatasetExportDestination(state, destination));
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias), std::runtime_error);
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias / ""), std::runtime_error);
+    ASSERT_NO_THROW(lfs::slam::exportColmapDataset(state, alias, 100));
+    EXPECT_TRUE(fs::is_regular_file(output_parent / "sparse" / "0" / "images.bin"));
+    fs::create_directories(destination / "sparse");
+    fs::create_directory_symlink(staging, destination / "sparse" / "0", error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, destination), std::runtime_error);
+    EXPECT_THROW(lfs::slam::exportColmapDataset(state, destination, 100), std::runtime_error);
+    EXPECT_TRUE(fs::is_empty(staging));
+}
+
+TEST_F(PersistentSlamHandoffTest, WritesTheIntrinsicsUsedByTheInMemoryCamera) {
+    state.image_width = 64;
+    state.image_height = 48;
+    state.fx = 48.0;
+    state.fy = 42.0;
+    state.cx = 30.0;
+    state.cy = 22.0;
+    for (auto& sample : state.cameras) {
+        sample.image_width = 64;
+        sample.image_height = 48;
+    }
+
+    const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    const auto& memory = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    const auto read = lfs::io::read_colmap_cameras_only(staging / "sparse" / "0");
+    ASSERT_TRUE(read);
+    const auto& saved = std::get<0>(*read);
+    ASSERT_EQ(saved.size(), 2u);
+    ASSERT_EQ(memory.size(), saved.size());
+    EXPECT_EQ(memory.front()->camera_width(), 32);
+    EXPECT_EQ(memory.front()->camera_height(), 24);
+    EXPECT_FLOAT_EQ(memory.front()->focal_x(), 24.0f);
+    // The SLAM principal point is expressed at pixel centers.
+    EXPECT_FLOAT_EQ(memory.front()->center_y(), (22.0f + 0.5f) * 0.5f);
+    for (size_t i = 0; i < saved.size(); ++i) {
+        EXPECT_EQ(saved[i]->camera_width(), memory[i]->camera_width());
+        EXPECT_EQ(saved[i]->camera_height(), memory[i]->camera_height());
+        EXPECT_FLOAT_EQ(saved[i]->focal_x(), memory[i]->focal_x());
+        EXPECT_FLOAT_EQ(saved[i]->focal_y(), memory[i]->focal_y());
+        EXPECT_FLOAT_EQ(saved[i]->center_x(), memory[i]->center_x());
+        EXPECT_FLOAT_EQ(saved[i]->center_y(), memory[i]->center_y());
+    }
+}
+
+TEST_F(PersistentSlamHandoffTest, MaterializesRelativeSourceSymlink) {
+    namespace fs = std::filesystem;
+    const auto link = root / "relative.png";
+    std::error_code error;
+    fs::create_symlink(png.filename(), link, error);
+    if (error)
+        GTEST_SKIP() << "Cannot create a relative symlink: " << error.message();
+    state.cameras.front().source_image_path = link;
+
+    const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    const auto& processed = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    ASSERT_EQ(processed.size(), 2u);
+    const auto saved = processed.front()->image_path();
+    EXPECT_FALSE(fs::is_symlink(saved));
+    EXPECT_FALSE(fs::equivalent(saved, png));
+    fs::remove(png);
+    EXPECT_TRUE(fs::is_regular_file(saved));
+}
+
+TEST_F(PersistentSlamHandoffTest, RejectsTruncatedSameSizePngMaskAndProtectedExternalMasks) {
+    namespace fs = std::filesystem;
+    // Create a valid 32x24 PNG mask and truncate its IDAT payload while keeping a valid IHDR header.
+    const auto truncated_mask = root / "truncated_mask.png";
+    const std::vector<uint8_t> pixels(32 * 24, 128);
+    ASSERT_TRUE(lfs::core::save_png(truncated_mask, pixels.data(), 32, 24, 1, 8, 1));
+    const auto full_size = fs::file_size(truncated_mask);
+    ASSERT_GT(full_size, 48u);
+    fs::resize_file(truncated_mask, 48u);
+    state.cameras.front().source_mask_path = truncated_mask;
+    EXPECT_THROW((void)lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true),
+                 std::runtime_error);
+    EXPECT_FALSE(fs::exists(staging / "sparse" / "0" / "images.bin"));
+
+    // Protected external mask paths (file or directory) inside destination/masks must block overwrite.
+    const auto dest = root / "target_dataset";
+    const auto dropped_file = dest / "masks" / "operator.png";
+    fs::create_directories(dropped_file.parent_path());
+    ASSERT_TRUE(lfs::core::save_png(dropped_file, pixels.data(), 32, 24, 1, 8, 1));
+    const std::array<fs::path, 1> protected_file{dropped_file};
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, dest, protected_file), std::runtime_error);
+    const std::array<fs::path, 1> protected_dir{dest / "masks"};
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, dest, protected_dir), std::runtime_error);
 }
 
 TEST(SlamColmapExport, MonoRadialK3ExportsFullOpenCvModel) {

@@ -1265,13 +1265,17 @@ namespace lfs::vis::gui {
             glm::vec2 b{0.0f};
             float depth_a = 0.0f;
             float depth_b = 0.0f;
+            // Set when the segment crosses the panorama seam: b lies past the panel edge, and a
+            // copy moved by this much draws the rest at the other edge.
+            float seam_shift = 0.0f;
         };
 
         [[nodiscard]] std::optional<ProjectedSegment> projectSegmentToScreenClipped(
             const VulkanGuidePanelTarget& panel,
             const RenderSettings& settings,
             const glm::vec3& world_a,
-            const glm::vec3& world_b) {
+            const glm::vec3& world_b,
+            const float near_plane = 1e-4f) {
             const float ortho_scale = panelRenderOrthoScale(panel, settings);
             const auto& camera = panel.camera_override;
             const bool orthographic = !camera && settings.orthographic;
@@ -1305,13 +1309,18 @@ namespace lfs::vis::gui {
 
                 const auto pa = project_equirect(world_a);
                 const auto pb = project_equirect(world_b);
-                if (!pa || !pb || std::abs((pa->screen.x - panel.pos.x) / panel.size.x - (pb->screen.x - panel.pos.x) / panel.size.x) > 0.5f) {
+                if (!pa || !pb) {
                     return std::nullopt;
                 }
-                return ProjectedSegment{.a = pa->screen, .b = pb->screen, .depth_a = pa->depth, .depth_b = pb->depth};
+                ProjectedSegment segment{.a = pa->screen, .b = pb->screen, .depth_a = pa->depth, .depth_b = pb->depth};
+                // A straight line spans less than half a turn, so a wider gap goes over the seam.
+                if (const float dx = segment.b.x - segment.a.x; std::abs(dx) > 0.5f * panel.size.x) {
+                    segment.seam_shift = std::copysign(panel.size.x, dx);
+                    segment.b.x -= segment.seam_shift;
+                }
+                return segment;
             }
 
-            constexpr float kMinViewZ = -1e-4f;
             const glm::vec3 view_a = glm::transpose(rotation) * (world_a - translation);
             const glm::vec3 view_b = glm::transpose(rotation) * (world_b - translation);
 
@@ -1329,14 +1338,14 @@ namespace lfs::vis::gui {
             const std::array<GuideClipPlane, 5> clip_planes =
                 orthographic
                     ? std::array<GuideClipPlane, 5>{{
-                          {{0.0f, 0.0f, -1.0f}, kMinViewZ},
+                          {{0.0f, 0.0f, -1.0f}, -near_plane},
                           {{ortho_scale, 0.0f, 0.0f}, cx},
                           {{-ortho_scale, 0.0f, 0.0f}, cx},
                           {{0.0f, -ortho_scale, 0.0f}, cy},
                           {{0.0f, ortho_scale, 0.0f}, cy},
                       }}
                     : std::array<GuideClipPlane, 5>{{
-                          {{0.0f, 0.0f, -1.0f}, kMinViewZ},
+                          {{0.0f, 0.0f, -1.0f}, -near_plane},
                           {{fx, 0.0f, -cx}, 0.0f},
                           {{-fx, 0.0f, cx - panel.render_size.x}, 0.0f},
                           {{0.0f, -fy, -cy}, 0.0f},
@@ -1556,13 +1565,19 @@ namespace lfs::vis::gui {
                 }
             }
 
+            const float top_clearance =
+                (rendering_manager.isIndependentSplitViewActive() && viewer.getGuiManager())
+                    ? viewer.getGuiManager()->splitTopBarClearance()
+                    : 0.0f;
             bool hover_taken = false;
             for (const auto& panel : panels) {
                 if (!panel.valid()) {
                     continue;
                 }
+                const glm::vec2 gizmo_pos{panel.pos.x, panel.pos.y + top_clearance};
+                const glm::vec2 gizmo_size{panel.size.x, std::max(0.0f, panel.size.y - top_clearance)};
                 const auto layout = buildViewportGizmoLayout(panel.viewport->getRotationMatrix(),
-                                                             panel.pos, panel.size, ui_scale);
+                                                             gizmo_pos, gizmo_size, ui_scale);
                 if (!layout) {
                     continue;
                 }
@@ -1586,6 +1601,25 @@ namespace lfs::vis::gui {
             }
         }
 
+        void appendProjectedSegment(VulkanViewportPassParams& params,
+                                    const VulkanGuidePanelTarget& panel,
+                                    const ProjectedSegment& segment,
+                                    const glm::vec4& color,
+                                    const float thickness,
+                                    const bool depth_aware = false) {
+            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+            const auto append = [&](const glm::vec2& shift) {
+                appendShapeOverlayLine(params.shape_overlay_triangles, params,
+                                       segment.a + shift, segment.b + shift, color, thickness,
+                                       depth_aware ? segment.depth_a : 0.0f,
+                                       depth_aware ? segment.depth_b : 0.0f,
+                                       clip, depth_aware);
+            };
+            append({0.0f, 0.0f});
+            if (segment.seam_shift != 0.0f)
+                append({segment.seam_shift, 0.0f});
+        }
+
         void addProjectedOverlayLine(VulkanViewportPassParams& params,
                                      const VulkanGuidePanelTarget& panel,
                                      const RenderSettings& settings,
@@ -1594,19 +1628,8 @@ namespace lfs::vis::gui {
                                      const glm::vec4& color,
                                      const float thickness,
                                      const bool depth_aware = false) {
-            if (const auto projected = projectSegmentToScreenClipped(panel, settings, a, b)) {
-                appendShapeOverlayLine(params.shape_overlay_triangles,
-                                       params,
-                                       projected->a,
-                                       projected->b,
-                                       color,
-                                       thickness,
-                                       depth_aware ? projected->depth_a : 0.0f,
-                                       depth_aware ? projected->depth_b : 0.0f,
-                                       lfs::rendering::OverlayClipRect{.min = panel.pos,
-                                                                       .max = panel.pos + panel.size},
-                                       depth_aware);
-            }
+            if (const auto projected = projectSegmentToScreenClipped(panel, settings, a, b))
+                appendProjectedSegment(params, panel, *projected, color, thickness, depth_aware);
         }
 
         struct ProjectedWorldPoint {
@@ -4537,81 +4560,95 @@ namespace lfs::vis::gui {
             }
         }
 
-        void appendDepthFilterEdge(VulkanViewportPassParams& params,
-                                   const VulkanGuidePanelTarget& panel,
-                                   const RenderSettings& settings,
-                                   const glm::vec3& a,
-                                   const glm::vec3& b) {
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(0.0f, 0.0f, 0.0f, 0.85f), 5.0f);
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 2.5f);
+        // The finite depth box. The near and far faces carry the colors of the Near and Far
+        // labels in the toolbar, so any view tells which end is which. All halos go below all
+        // edges, and the near face on top, so crossing edges never cut each other.
+        void appendDepthFilterBox(VulkanViewportPassParams& params,
+                                  const VulkanGuidePanelTarget& panel,
+                                  const RenderSettings& settings) {
+            struct Edge {
+                size_t a, b;
+                glm::vec4 color;
+                float thickness;
+            };
+            const auto& palette = theme().palette;
+            const glm::vec4 near_color = guideColor(palette.info, 1.0f);
+            const glm::vec4 far_color = guideColor(palette.warning, 1.0f);
+            constexpr glm::vec4 kSideColor{1.0f, 1.0f, 1.0f, 0.75f};
+            constexpr glm::vec4 kHaloColor{0.0f, 0.0f, 0.0f, 0.8f};
+            // boxCorners lists the min-z face first, which is the far one: the box looks down -Z.
+            const std::array<Edge, 12> edges{{
+                {0, 1, far_color, 3.0f},
+                {1, 2, far_color, 3.0f},
+                {2, 3, far_color, 3.0f},
+                {3, 0, far_color, 3.0f},
+                {0, 4, kSideColor, 2.0f},
+                {1, 5, kSideColor, 2.0f},
+                {2, 6, kSideColor, 2.0f},
+                {3, 7, kSideColor, 2.0f},
+                {4, 5, near_color, 3.0f},
+                {5, 6, near_color, 3.0f},
+                {6, 7, near_color, 3.0f},
+                {7, 4, near_color, 3.0f},
+            }};
+            const auto corners = boxCorners(settings.depth_filter_min, settings.depth_filter_max,
+                                            settings.depth_filter_transform.toMat4());
+
+            // Straight edges bend in an equirectangular view.
+            const bool equirectangular =
+                panel.camera_override ? panel.camera_override->equirectangular : settings.equirectangular;
+            const int pieces = equirectangular ? 24 : 1;
+            std::vector<std::pair<const Edge*, ProjectedSegment>> segments;
+            segments.reserve(edges.size() * static_cast<size_t>(pieces));
+            for (const auto& edge : edges) {
+                glm::vec3 previous = corners[edge.a];
+                for (int i = 1; i <= pieces; ++i) {
+                    const glm::vec3 current = glm::mix(corners[edge.a], corners[edge.b],
+                                                       static_cast<float>(i) / static_cast<float>(pieces));
+                    if (const auto segment = projectSegmentToScreenClipped(
+                            panel, settings, previous, current, lfs::rendering::DEFAULT_NEAR_PLANE))
+                        segments.emplace_back(&edge, *segment);
+                    previous = current;
+                }
+            }
+            for (const auto& [edge, segment] : segments)
+                appendProjectedSegment(params, panel, segment, kHaloColor, edge->thickness + 3.0f);
+            for (const auto& [edge, segment] : segments)
+                appendProjectedSegment(params, panel, segment, edge->color, edge->thickness);
         }
 
-        // Depth filter guide. A finite camera-aligned box is drawn as a box. The ordinary
-        // filter is a depth range across the whole viewport: seen from its own camera it has
-        // no outline, so that panel gets a border, and another split camera sees the part of
-        // the owner's view volume between the near and far depth.
+        // Depth filter guide. A finite box (including the GUI's automatic depth box) draws the
+        // exact 8 stored corners in every panel so outline, dimming, and selection match 1:1.
+        // An explicit whole-viewport slab draws only a crisp border on its owning panel rather
+        // than inventing a smaller finite wireframe that disagrees with the unbounded shader slab.
         void appendDepthFilterGuide(VulkanViewportPassParams& params,
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
                                     const VulkanGuidePanelTarget* const owner) {
-            constexpr std::array<std::pair<int, int>, 12> edges{{{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}}};
-            const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
-            const auto draw = [&](const std::array<glm::vec3, 8>& corners) {
-                for (const auto& [a, b] : edges)
-                    appendDepthFilterEdge(params, panel, settings, corners[static_cast<size_t>(a)],
-                                          corners[static_cast<size_t>(b)]);
-            };
-
             if (!depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)) {
-                draw(boxCorners(settings.depth_filter_min, settings.depth_filter_max, filter_to_world));
+                appendDepthFilterBox(params, panel, settings);
                 return;
             }
 
-            if (owner == &panel) {
-                constexpr float kInsetPx = 2.0f;
-                const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
-                const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
-                if (hi.x <= lo.x || hi.y <= lo.y)
-                    return;
-                const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
-                const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
-                for (size_t i = 0; i < corners.size(); ++i) {
-                    const auto& a = corners[i];
-                    const auto& b = corners[(i + 1) % corners.size()];
-                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                           glm::vec4(0.0f, 0.0f, 0.0f, 0.35f), 3.0f, 0.0f, 0.0f, clip);
-                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                           glm::vec4(1.0f, 1.0f, 1.0f, 0.55f), 1.5f, 0.0f, 0.0f, clip);
-                }
+            if (owner != &panel || panel.size.x <= 0.0f || panel.size.y <= 0.0f) {
                 return;
             }
-            if (!owner || owner == &panel || owner->size.x <= 0.0f || owner->size.y <= 0.0f)
-                return;
 
-            const auto range = depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
-            const float aspect = owner->size.x / owner->size.y;
-            const bool orthographic = settings.orthographic && !settings.equirectangular;
-            const float ortho_half_height =
-                0.5f * owner->size.y / owner->viewport->effectiveOrthoScale(settings.ortho_scale);
-            const float tan_half_fov = std::tan(lfs::rendering::focalLengthToVFovRad(settings.focal_length_mm) * 0.5f);
-            // Half extents of the owner's view at a depth. A perspective view starts at the eye.
-            const auto rect = [&](const float depth) {
-                const float half_height = orthographic ? ortho_half_height : depth * tan_half_fov;
-                return glm::vec3(half_height * aspect, half_height, depth);
-            };
-            const auto near_rect = rect(orthographic ? range.depth_near : std::max(range.depth_near, 0.0f));
-            const auto far_rect = rect(range.depth_far);
-            std::array<glm::vec3, 8> corners{};
-            const std::array signs{glm::vec2(-1.0f, -1.0f), glm::vec2(1.0f, -1.0f), glm::vec2(1.0f, 1.0f),
-                                   glm::vec2(-1.0f, 1.0f)};
-            for (size_t i = 0; i < signs.size(); ++i) {
-                const auto place = [&](const glm::vec3& r) {
-                    return glm::vec3(filter_to_world * glm::vec4(signs[i].x * r.x, signs[i].y * r.y, -r.z, 1.0f));
-                };
-                corners[i] = place(far_rect);
-                corners[i + 4] = place(near_rect);
+            constexpr float kInsetPx = 3.0f;
+            const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
+            const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
+            if (hi.x <= lo.x || hi.y <= lo.y)
+                return;
+            const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
+            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+            for (size_t i = 0; i < corners.size(); ++i) {
+                const auto& a = corners[i];
+                const auto& b = corners[(i + 1) % corners.size()];
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       glm::vec4(1.0f, 1.0f, 1.0f, 0.90f), 2.0f, 0.0f, 0.0f, clip);
             }
-            draw(corners);
         }
 
         void appendCropAndFilterOverlays(VulkanViewportPassParams& params,
@@ -4833,11 +4870,11 @@ namespace lfs::vis::gui {
             auto panels = collectVulkanGuidePanels(viewer, viewport_layout, rendering_manager);
             const bool gt_compare = rendering_manager.isGTComparisonActive();
             if (gt_compare) {
-                const auto gt = rendering_manager.getGTComparisonGuideCamera();
+                auto& panel = panels.front();
+                const auto gt = rendering_manager.resolveGTComparisonGuideCamera(panel.render_size);
                 if (!gt)
                     return;
-                auto& panel = panels.front();
-                const auto bounds = rendering_manager.getContentBounds(panel.render_size);
+                const auto bounds = rendering_manager.resolveGTComparisonContentBounds(*gt, panel.render_size);
                 panel.pos = viewport_layout.pos + glm::vec2(bounds.x, bounds.y);
                 panel.size = {bounds.width, bounds.height};
                 panel.render_size = gt->render_size;
@@ -10285,7 +10322,7 @@ namespace lfs::vis::gui {
 
         state::DiskSpaceSaveFailed::when([this](const auto& e) {
             using namespace lichtfeld::Strings;
-            if (!e.is_disk_space_error)
+            if (!e.is_disk_space_error || e.is_project_save)
                 return;
 
             auto formatBytes = [](size_t bytes) -> std::string {
@@ -10301,24 +10338,11 @@ namespace lfs::vis::gui {
                 return std::format("{} bytes", bytes);
             };
 
-            const bool project_save = e.is_project_save;
-            const auto open_project_path = project_save && e.path.empty() ? viewer_->projectGetDisplayInfo().path
-                                                                          : std::nullopt;
-            const std::filesystem::path path = open_project_path ? *open_project_path : e.path;
-            if (path.empty()) {
-                LOG_ERROR("Project save failed without a destination: {}", e.error);
+            const auto& path = e.path;
+            if (path.empty())
                 return;
-            }
-            size_t available_bytes = e.available_bytes;
-            if (project_save) {
-                std::error_code space_error;
-                const auto space = lfs::core::native_fs::space(path.parent_path(), space_error);
-                if (!space_error)
-                    available_bytes = static_cast<size_t>(space.available);
-            }
-            const std::string subtitle = !project_save     ? std::string(LOC(DiskSpaceDialog::EXPORT_FAILED))
-                                         : e.iteration > 0 ? LOCF(DiskSpaceDialog::CHECKPOINT_SAVE_FAILED, e.iteration)
-                                                           : std::string(LOC(ErrorModal::SAVE_FAILED));
+            const auto available_bytes = e.available_bytes;
+            const auto subtitle = LOC(DiskSpaceDialog::EXPORT_FAILED);
 
             std::string body;
             body += std::format("<div>{}</div>", LOC(DiskSpaceDialog::INSUFFICIENT_SPACE_PREFIX));
@@ -10345,55 +10369,18 @@ namespace lfs::vis::gui {
                 {LOC(DiskSpaceDialog::CHANGE_LOCATION), "warning"},
                 {LOC(DiskSpaceDialog::RETRY), "primary"}};
 
-            req.on_result = [this, path, project_save, iteration = e.iteration](const lfs::core::ModalResult& result) {
-                // A project save that fails for lack of space reopens this dialog through its error.
-                const auto save_to = [&](const std::filesystem::path& destination, const bool replace_approved) {
-                    const auto open_path = viewer_->projectGetDisplayInfo().path;
-                    const auto saved = open_path && *open_path == destination ? viewer_->projectSave()
-                                       : replace_approved                     ? viewer_->projectSaveAsExplicit(destination)
-                                                                              : viewer_->projectSaveAs(destination);
-                    if (saved)
-                        return;
-                    if (lfs::core::is_disk_space_save_error(saved.error().user_message())) {
-                        state::DiskSpaceSaveFailed{.iteration = iteration,
-                                                   .path = destination,
-                                                   .error = std::string(saved.error().user_message()),
-                                                   .required_bytes = 0,
-                                                   .available_bytes = 0,
-                                                   .is_disk_space_error = true,
-                                                   .is_project_save = true}
-                            .emit();
-                    } else {
-                        LOG_ERROR("Project save failed: {}", lfs::format_for_developer(saved.error()));
-                    }
-                };
+            req.on_result = [path](const lfs::core::ModalResult& result) {
                 if (result.button_label == LOC(DiskSpaceDialog::RETRY)) {
-                    if (project_save)
-                        save_to(path, true); // the failed save already had the user's choice of this path
-                    else
-                        LOG_INFO("Export disk-space failure: re-export manually from File > Export");
+                    LOG_INFO("Export disk-space failure: re-export manually from File > Export");
                 } else if (result.button_label == LOC(DiskSpaceDialog::CHANGE_LOCATION)) {
-                    const std::filesystem::path new_location = PickFolderDialog(path.parent_path());
-                    if (new_location.empty())
-                        return;
-                    if (project_save)
-                        save_to(new_location / path.filename(), false);
-                    else
-                        LOG_INFO("Re-export manually using File > Export to: {}",
-                                 lfs::core::path_to_utf8(new_location));
-                } else if (project_save) {
-                    LOG_WARN("Project save cancelled by user; the trained state is not saved");
+                    const auto new_location = PickFolderDialog(path.parent_path());
+                    if (!new_location.empty())
+                        LOG_INFO("Re-export manually using File > Export to: {}", lfs::core::path_to_utf8(new_location));
                 } else {
                     LOG_INFO("Export cancelled by user");
                 }
             };
-            req.on_cancel = [project_save]() {
-                if (project_save)
-                    LOG_WARN("Project save cancelled by user; the trained state is not saved");
-                else
-                    LOG_INFO("Export cancelled by user");
-            };
-
+            req.on_cancel = [] { LOG_INFO("Export cancelled by user"); };
             enqueueModal(std::move(req));
         });
 

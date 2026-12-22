@@ -26,6 +26,34 @@ namespace {
     static_assert(sizeof(raster::InstanceKey) == sizeof(uint64_t));
     static_assert(sizeof(raster::InstanceKey) == 8);
 
+    // Both blend variants consume these indirections. Check them before either
+    // launch, while the ordered list is immutable and no block barriers are live.
+    __global__ void validateNativeLensBlend(const uint2* ranges, const uint* order, const uint* indices,
+                                            const uint* work, uint tiles, uint instances, uint primitives, uint visible,
+                                            raster::FastGSForwardStatus* status) {
+        const uint tile = order ? order[blockIdx.x] : blockIdx.x;
+        if (tile >= tiles) {
+            if (!threadIdx.x)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusTileIndexOutOfRange,
+                                             blockIdx.x, tile, tile, {}, tiles, tile);
+            return;
+        }
+        const auto range = ranges[tile];
+        if (range.x > range.y || range.y > instances) {
+            if (!threadIdx.x)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusTileInstanceRangeOutOfRange,
+                                             blockIdx.x, tile, range.x, {}, instances, range.y);
+            return;
+        }
+        for (uint i = range.x + threadIdx.x; i < range.y; i += blockDim.x) {
+            const uint primitive = indices[i];
+            const uint slot = primitive < primitives ? work[primitive] : ~0u;
+            if (slot >= visible)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusPrimitiveIndexOutOfRange,
+                                             primitive, tile, i, make_uint4(range.x, range.y, primitives, visible), visible, slot);
+        }
+    }
+
     constexpr size_t kCubWorkspaceAlignment = 256;
     static_assert((kCubWorkspaceAlignment & (kCubWorkspaceAlignment - 1)) == 0);
 
@@ -284,7 +312,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     float* max_screen_share,
     float dilation_scale,
     int visible_capacity_hint,
-    bool surface_depth) {
+    bool surface_depth,
+    bool radial_sort,
+    const NativeLens& lens, const NativeLensTiles& tiles) {
 
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
@@ -380,8 +410,8 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     const bool sh_is_q16 = (sh_value_bounds != nullptr && sh_value_n_cells > 0u);
     const bool render_depth_planes = (depth != nullptr);
     const bool compute_surface_depth = surface_depth && render_depth_planes;
-    auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16>() {
-        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
+    auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>(const NativeLensArg&... native_lens) {
+        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
             means,
             scales_raw,
             rotations_raw,
@@ -425,23 +455,33 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             mip_filter,
             dilation_scale,
             compute_surface_depth,
-            max_screen_share);
+            radial_sort,
+            max_screen_share,
+            native_lens...);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass");
     };
-    auto launch_preprocess_for_bases = [&]<int ACTIVE_SH_BASES>() {
+    auto launch_preprocess_for_bases = [&]<int ACTIVE_SH_BASES>(const auto&... native_lens) {
         if (sh_is_q16)
-            launch_preprocess.template operator()<ACTIVE_SH_BASES, true>();
+            launch_preprocess.template operator()<ACTIVE_SH_BASES, true>(native_lens...);
         else
-            launch_preprocess.template operator()<ACTIVE_SH_BASES, false>();
+            launch_preprocess.template operator()<ACTIVE_SH_BASES, false>(native_lens...);
     };
-    if (active_sh_bases <= 1)
-        launch_preprocess.template operator()<1, false>();
-    else if (active_sh_bases <= 4)
-        launch_preprocess_for_bases.template operator()<4>();
-    else if (active_sh_bases <= 9)
-        launch_preprocess_for_bases.template operator()<9>();
+    auto launch_preprocess_for_sh = [&](const auto&... native_lens) {
+        if (active_sh_bases <= 1)
+            launch_preprocess.template operator()<1, false>(native_lens...);
+        else if (active_sh_bases <= 4)
+            launch_preprocess_for_bases.template operator()<4>(native_lens...);
+        else if (active_sh_bases <= 9)
+            launch_preprocess_for_bases.template operator()<9>(native_lens...);
+        else
+            launch_preprocess_for_bases.template operator()<16>(native_lens...);
+    };
+    if (lens.kind != ProjectionKind::Pinhole)
+        dispatch_native_lens(lens, compute_surface_depth, [&]<class Lens>(const Lens& calibration) {
+            launch_preprocess_for_sh(ForwardNativeLens<Lens>{calibration, tiles});
+        });
     else
-        launch_preprocess_for_bases.template operator()<16>();
+        launch_preprocess_for_sh();
     check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
     sync_fastgs_phase_if_requested("preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
@@ -494,6 +534,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         n_instances = checked_fastgs_instance_count(
             h_scan.n_instances, static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
+        // Signed blend batch offsets include padded lanes beyond the last instance.
+        if (lens.kind != ProjectionKind::Pinhole && n_instances > std::numeric_limits<int>::max() - config::block_size_blend_forward)
+            throw std::overflow_error("FastGS native blend batch offset overflow");
         if (n_instances > 0) {
             auto sort_instances = [&]<typename Key, bool DepthOrdered>(const uint* depth_work_order, const int sort_end_bit) {
                 FastGSSortWorkspace<Key> sort_workspace;
@@ -551,21 +594,32 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     sort_workspace.primitive_indices_current(),
                     sort_workspace.primitive_indices_alternate());
 
-                kernels::forward::create_instances_cu<Key, DepthOrdered><<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
-                    per_primitive_buffers.n_touched_tiles,
-                    per_primitive_buffers.offset,
-                    per_primitive_buffers.depth_keys,
-                    per_primitive_buffers.screen_bounds,
-                    per_primitive_buffers.projected,
-                    visible_indices,
-                    depth_work_order,
-                    keys.Current(),
-                    primitive_indices.Current(),
-                    forward_status,
-                    grid.x,
-                    static_cast<uint>(n_visible),
-                    static_cast<uint>(n_instances));
-                LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
+                if (lens.kind != ProjectionKind::Pinhole && lfs::core::cuda_sync_debug_enabled()) {
+                    // In diagnostic sync mode, poison sort inputs so any short emit is caught cleanly.
+                    LFS_CUDA_CHECK(cudaMemsetAsync(keys.Current(), 0, n * sizeof(Key), stream));
+                    LFS_CUDA_CHECK(cudaMemsetAsync(primitive_indices.Current(), 0xff, n * sizeof(uint), stream));
+                }
+                auto emit = [&](auto... support) {
+                    kernels::forward::create_instances_cu<Key, DepthOrdered><<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
+                        per_primitive_buffers.n_touched_tiles,
+                        per_primitive_buffers.offset,
+                        per_primitive_buffers.depth_keys,
+                        per_primitive_buffers.screen_bounds,
+                        per_primitive_buffers.projected,
+                        visible_indices,
+                        depth_work_order,
+                        keys.Current(),
+                        primitive_indices.Current(),
+                        forward_status,
+                        grid.x,
+                        static_cast<uint>(n_visible),
+                        static_cast<uint>(n_instances), support...);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
+                };
+                if (lens.kind != ProjectionKind::Pinhole)
+                    emit(tiles);
+                else
+                    emit();
                 check_cuda_with_fastgs_status(cudaGetLastError(), "create_instances", forward_status, "create_instances", static_cast<uint64_t>(n_primitives), n_tiles_u64);
                 sync_fastgs_phase_if_requested("create_instances", forward_status, "create_instances", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
@@ -624,11 +678,15 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                  (n_tiles_u32 <= 65536u ||
                   static_cast<uint64_t>(n_instances) >= 2ull * static_cast<uint64_t>(n_visible)));
             if (depth_ordered) {
+                cub::DoubleBuffer<uint> query_keys(
+                    static_cast<uint*>(nullptr),
+                    static_cast<uint*>(nullptr));
+                cub::DoubleBuffer<uint> query_values(
+                    static_cast<uint*>(nullptr),
+                    static_cast<uint*>(nullptr));
                 size_t depth_cub_bytes = 0;
                 LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                       nullptr, depth_cub_bytes,
-                                       static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
-                                       static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+                                       nullptr, depth_cub_bytes, query_keys, query_values,
                                        n_visible, 0, 32, stream),
                                    "FastGS visible-depth sort query");
                 size_t scan_cub_bytes = 0;
@@ -649,25 +707,33 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     visible_sort_scratch_size += aligned_bytes;
                     return memory;
                 };
+                // Reuse disjoint lifetimes on the same stream via DoubleBuffer:
+                // - Passing DoubleBuffer lets CUB ping-pong in place instead of allocating two
+                //   extra full-size temporary arrays inside depth_cub_bytes.
+                // - per_primitive_buffers.depth_keys is unused after SortPairs (kPackedKey == false)
+                //   and per_primitive_buffers.offset is overwritten by InclusiveSum afterward.
+                // - work_order_buf.Alternate() is dead once SortPairs finishes, so gather reuses it.
+                // - SortPairs and InclusiveSum run sequentially and share one CUB workspace.
                 auto* work_in = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* sorted_depth = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* depth_work_order = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* ordered_counts = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* depth_scratch = allocate(depth_cub_bytes);
-                auto* scan_scratch = allocate(scan_cub_bytes);
+                auto* work_alt = reinterpret_cast<uint*>(allocate(key_bytes));
+                auto* cub_scratch = allocate(std::max(depth_cub_bytes, scan_cub_bytes));
                 kernels::forward::iota_u32_cu<<<div_round_up(static_cast<uint>(n_visible), 256u), 256, 0, stream>>>(
                     work_in, static_cast<uint>(n_visible));
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.depth_work_iota");
+                cub::DoubleBuffer<uint> depth_keys_buf(per_primitive_buffers.depth_keys, per_primitive_buffers.offset);
+                cub::DoubleBuffer<uint> work_order_buf(work_in, work_alt);
                 LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                       depth_scratch, depth_cub_bytes, per_primitive_buffers.depth_keys, sorted_depth,
-                                       work_in, depth_work_order, n_visible, 0, 32, stream),
+                                       cub_scratch, depth_cub_bytes, depth_keys_buf, work_order_buf,
+                                       n_visible, 0, 32, stream),
                                    "FastGS stable visible-depth sort");
+                uint* const depth_work_order = work_order_buf.Current();
+                uint* const ordered_counts = work_order_buf.Alternate();
                 kernels::forward::gather_depth_ordered_counts_cu<<<div_round_up(static_cast<uint>(n_visible), 256u), 256, 0, stream>>>(
                     depth_work_order, per_primitive_buffers.n_touched_tiles,
                     ordered_counts, static_cast<uint>(n_visible));
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.depth_ordered_counts");
                 LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
-                                       scan_scratch, scan_cub_bytes,
+                                       cub_scratch, scan_cub_bytes,
                                        ordered_counts, per_primitive_buffers.offset, n_visible, stream),
                                    "FastGS depth-ordered instance offsets");
                 const int tile_bits = std::max(1, key_end_bit - kInstanceDepthBits);
@@ -758,6 +824,18 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 per_tile_buffers.tile_ids_in, per_tile_buffers.tile_order,
                 n_tiles, 0, count_bits, stream),
             "FastGS forward tile LPT sort");
+    }
+
+    if (lens.kind != ProjectionKind::Pinhole && n_instances > 0 && lfs::core::cuda_sync_debug_enabled()) {
+        validateNativeLensBlend<<<n_tiles_u32, 128, 0, stream>>>(
+            per_tile_buffers.instance_ranges, use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
+            sorted_primitive_indices, primitive_work_indices, n_tiles_u32, n_instances, n_primitives, n_visible, forward_status);
+        LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.validate_native_blend");
+        FastGSForwardStatus status{};
+        LFS_CUDA_CHECK(cudaMemcpyAsync(&status, forward_status, sizeof(status), cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (status.flags)
+            throw std::runtime_error(format_fastgs_forward_status(status, "native blend", n_primitives, n_tiles_u64));
     }
 
     auto launch_blend = [&]<bool RENDER_NORMAL, bool RENDER_DEPTH>() {

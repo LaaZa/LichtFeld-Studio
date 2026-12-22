@@ -5,6 +5,8 @@
 #pragma once
 
 #include "fused_adam_types.h"
+#include "lfs/training/fastgs_phase_memory.hpp"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include <cstddef> // Added for size_t
 #include <cstdint>
@@ -55,6 +57,8 @@ namespace fast_lfs::rasterization {
         // The forward's dilation factor; the backward differentiates the same kernel.
         float dilation_scale = 1.0f;
         bool surface_depth = false;
+        // The forward's lens; the backward replays its projection.
+        NativeLens lens{};
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
@@ -112,7 +116,9 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_bits = 0, // 0=fp32, 16=q16(+bounds) or IEEE f16
         float* max_screen_share_ptr = nullptr,
         float dilation_scale = 1.0f,
-        bool surface_depth = false);
+        bool surface_depth = false,
+        bool radial_sort = false, // Order by squared distance to the camera centre (split views).
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {});
 
     void release_forward_context(const ForwardContext& forward_ctx);
 
@@ -122,6 +128,7 @@ namespace fast_lfs::rasterization {
     // context. Its memory is reused by backward_raw, so nothing allocated from it
     // may be read after that begins.
     std::function<char*(size_t)> begin_loss_phase(const ForwardContext& forward_ctx);
+    lfs::training::FastGSPhaseMemory phase_memory(const ForwardContext& forward_ctx);
     size_t loss_phase_available_bytes(const ForwardContext& forward_ctx);
 
     // Read-only device buffers for correctness captures. Their lifetime is the

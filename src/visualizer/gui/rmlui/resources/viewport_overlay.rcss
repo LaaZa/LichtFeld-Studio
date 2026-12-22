@@ -140,7 +140,7 @@ body {
 .panel-toolbar-root {
     position: absolute;
     top: 0;
-    height: 100%;
+    bottom: 0;
     display: flex;
     align-items: center;
     pointer-events: none;
@@ -454,12 +454,16 @@ body {
     z-index: 9;
 }
 
-/* Shared bars span both panels; keep them below the axes and centered tool rails. */
+/* Shared bars stay in a dedicated top strip across both split panels;
+   vertical rails and both axis gizmos shift cleanly below its measured height. */
 #viewport-content.split-view #depth-view-block,
+#viewport-content.split-view #gt-compare-mode-block,
 #viewport-content.split-view .viewport-selection-overlay,
-#viewport-content.split-view .viewport-transform-overlay {
-    top: auto;
-    bottom: 5dp;
+#viewport-content.split-view .viewport-transform-overlay,
+#viewport-content.split-view #viewport-export-block {
+    top: 5dp;
+    bottom: auto;
+    left: 12dp;
     right: 12dp;
 }
 
@@ -560,6 +564,11 @@ body {
     flex-shrink: 0;
 }
 
+#selection-block.narrow .viewport-selection-depth-fields {
+    flex-direction: column;
+    align-items: flex-end;
+}
+
 .viewport-selection-depth-axis {
     display: flex;
     align-items: center;
@@ -569,8 +578,10 @@ body {
 }
 
 .viewport-selection-depth-axis > .viewport-transform-axis-label {
-    width: 24dp;
+    width: auto;
     min-width: 24dp;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .viewport-selection-slider {
@@ -582,6 +593,10 @@ body {
     position: relative;
     top: 0;
 }
+
+/* The 4dp track and 10dp thumb, centered on the 22dp row like the label and the field. */
+#selection-block .viewport-selection-slider slidertrack { margin-top: 9dp; }
+#selection-block .viewport-selection-slider sliderbar { margin-top: 6dp; }
 
 .viewport-selection-depth-axis > .number-input.viewport-selection-depth-input {
     width: 72dp;
@@ -863,7 +878,6 @@ body {
     gap: 0;
     padding: 0;
     border-width: 1dp;
-
     flex-shrink: 0;
 }
 
@@ -951,6 +965,13 @@ body {
     min-height: 30dp;
     padding: 3dp;
 }
+
+/* Less room than a full row of tools: the rows stay whole and everything in them gets smaller. */
+#selection-block.compact .viewport-selection-panel { padding: 5dp 2dp; }
+#selection-block.compact .viewport-selection-slider { width: 40dp; min-width: 40dp; }
+#selection-block.compact .viewport-selection-depth-input { width: 56dp; min-width: 56dp; }
+#selection-block.compact .icon-btn { width: 15dp; min-width: 15dp; padding: 1dp; }
+#selection-block.compact .icon-btn img { width: 13dp; height: 13dp; }
 
 #transform-block .viewport-transform-option img,
 #transform-block .viewport-transform-action img,
@@ -2419,12 +2440,6 @@ body {
 .gamepad-indicator-panel { font-size: 11dp; }
 .gamepad-indicator-status { margin-left: 13dp; font-size: 11dp; max-width: 280dp; }
 
-#viewport-content.split-view.has-left-dock-corner #depth-view-block,
-#viewport-content.split-view.has-right-dock-corner #depth-view-block,
-#viewport-content.split-view.has-left-dock-corner .viewport-selection-overlay,
-#viewport-content.split-view.has-right-dock-corner .viewport-selection-overlay,
-#viewport-content.split-view.has-left-dock-corner .viewport-transform-overlay,
-#viewport-content.split-view.has-right-dock-corner .viewport-transform-overlay,
 #viewport-content.has-left-dock-corner .gamepad-navigation-indicator,
 #viewport-content.has-right-dock-corner .viewport-transfer-queue { bottom: 28dp; }
 .gamepad-navigation-indicator.hidden { display: none; }

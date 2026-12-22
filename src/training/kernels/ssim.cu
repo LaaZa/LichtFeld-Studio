@@ -5,6 +5,7 @@
 #include "core/cuda_error.hpp"
 #include "core/cuda_safe_format.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/tensor/internal/cuda_event_pool.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "lfs/kernels/loss_tensor_contract.hpp"
 #include "lfs/kernels/ssim.cuh"
@@ -856,9 +857,9 @@ namespace {
     __device__ float load_mask_window(
         const MaskT* mask, int H, int W,
         float (&tile)[SHARED_Y][SHARED_X],
-        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support, bool separate = false) {
+        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support, bool separate = false, int row_offset = 0) {
         const auto block = cg::this_thread_block();
-        const int start_y = block.group_index().y * BLOCK_Y;
+        const int start_y = block.group_index().y * BLOCK_Y + row_offset;
         const int start_x = block.group_index().x * BLOCK_X;
         // A common scale cancels from normalized moments and center/mass.
         // Removing it improves second-moment precision for structure weights.
@@ -2232,6 +2233,11 @@ namespace lfs::training::kernels {
         const int W = static_cast<int>(img1.shape()[3]);
 
         workspace.ensure_size(img1.shape().dims());
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        if (workspace.ssim_map.stream() != stream) {
+            workspace.ssim_map.set_stream(stream);
+            workspace.cs_map.set_stream(stream);
+        }
 
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
@@ -2404,7 +2410,7 @@ namespace lfs::training::kernels {
                 img1.ptr<float>(),
                 img2_ptr,
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>(),
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
                 workspace.dm_dmu1.ptr<__half>(),
                 workspace.dm_dsigma1_sq.ptr<__half>(),
                 workspace.dm_dsigma12.ptr<__half>());
@@ -2544,7 +2550,7 @@ namespace lfs::training::kernels {
                 workspace.dm_dsigma1_sq.ptr<__half>(),
                 workspace.dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>());
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
@@ -2660,7 +2666,7 @@ namespace lfs::training::kernels {
                 workspace.raw_dm_dsigma1_sq.ptr<__half>(),
                 workspace.raw_dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>());
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
@@ -2835,7 +2841,11 @@ namespace lfs::training::kernels {
             LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_out.numel() &&
                        raw.precomputed.data_ptr() != grad_out.data_ptr());
+            const auto producer_stream = raw.precomputed.stream();
             grad_out.copy_from(raw.precomputed);
+            const auto copy_stream = grad_out.stream();
+            if (producer_stream != copy_stream && !lfs::core::bridgeStreams(copy_stream, producer_stream))
+                throw std::runtime_error("CUDA decoupled raw gradient stream synchronization failed");
             return;
         }
         dispatch_decoupled_raw_gradient</*Accumulate=*/false>(raw, grad_out);
@@ -2849,9 +2859,16 @@ namespace lfs::training::kernels {
                        raw.precomputed.numel() == grad_image.numel());
             const size_t n = grad_image.numel();
             const auto stream = lfs::core::getCurrentCUDAStream();
+            const auto producer_stream = raw.precomputed.stream();
+            // Bridge producer stream and order producer stream after this read so borrowed
+            // scratch cannot be reused on another stream while accumulation is in flight.
+            raw.precomputed.sync_to_stream(stream);
+            grad_image.sync_to_stream(stream);
             add_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
                 grad_image.ptr<float>(), raw.precomputed.ptr<float>(), n);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed");
+            if (producer_stream != stream && !lfs::core::bridgeStreams(stream, producer_stream))
+                throw std::runtime_error("CUDA decoupled raw gradient stream synchronization failed");
             return;
         }
         dispatch_decoupled_raw_gradient</*Accumulate=*/true>(raw, grad_image);
@@ -2900,7 +2917,7 @@ namespace lfs::training::kernels {
                     workspace.dm_dsigma1_sq.ptr<__half>(),
                     workspace.dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.ptr<float>());
+                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -2971,6 +2988,9 @@ namespace lfs::training::kernels {
             workspace.reduction_temp = lfs::core::Tensor::empty({2048}, lfs::core::Device::CUDA);
             workspace.loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             workspace.mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+        } else if (workspace.ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&workspace.ssim_map, &workspace.reduction_temp, &workspace.loss, &workspace.mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
 
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
@@ -3102,7 +3122,7 @@ namespace lfs::training::kernels {
                     workspace.raw_dm_dsigma1_sq.ptr<__half>(),
                     workspace.raw_dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.ptr<float>());
+                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -3201,6 +3221,17 @@ namespace lfs::training::kernels {
             const float err = fmaxf(1.0f - sum * inv_c, 0.0f);
             error_map[idx] = square ? err * err : err;
         }
+
+        __global__ void ssim_to_error_map_inplace_kernel(
+            float* __restrict__ map,
+            int HW, bool square) {
+
+            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= HW)
+                return;
+            const float err = fmaxf(1.0f - map[idx], 0.0f);
+            map[idx] = square ? err * err : err;
+        }
     } // namespace
 
     void launch_ssim_to_error_map(
@@ -3236,11 +3267,19 @@ namespace lfs::training::kernels {
         dim3 grid((HW + THREADS - 1) / THREADS);
         dim3 block(THREADS);
 
-        ssim_to_error_map_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
-            ssim_map.ptr<float>(),
-            error_map.ptr<float>(),
-            C, H, W, square);
-        LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        if (C == 1 && ssim_map.data_ptr() == error_map.data_ptr()) {
+            ssim_to_error_map_inplace_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                error_map.ptr<float>(), HW, square);
+            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        } else {
+            LFS_ASSERT_MSG(ssim_map.data_ptr() != error_map.data_ptr(),
+                           "Multi-channel SSIM to error map conversion cannot alias input and output");
+            ssim_to_error_map_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                ssim_map.ptr<float>(),
+                error_map.ptr<float>(),
+                C, H, W, square);
+            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        }
     }
 
     // =========================================================================
@@ -3295,6 +3334,15 @@ namespace lfs::training::kernels {
             __device__ float operator()(const int d) const { return cGauss[HALO + d]; }
         };
 
+        // All image addressing stays global. Only derivatives use a compact plane.
+        struct BlurBand {
+            int first_row, pixels, output_row;
+
+            __device__ int index(int plane, int pixel, int width) const {
+                return plane * pixels + pixel - first_row * width;
+            }
+        };
+
         struct Partials {
             __half* p[4]; // raw mean, raw sigma^2, raw sigma12, corrected mean
             // Independent centers can exceed the local window mass by an
@@ -3310,7 +3358,6 @@ namespace lfs::training::kernels {
 
         __device__ __forceinline__ void unpack(const float2 a, float (&v)[2]) { v[0] = a.x, v[1] = a.y; }
         __device__ __forceinline__ void unpack(const float4 a, float (&v)[4]) { v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w; }
-        __device__ __forceinline__ void unpack(const Half4 a, float (&v)[4]) { unpack(make_float4(__low2float(a.lo), __high2float(a.lo), __low2float(a.hi), __high2float(a.hi)), v); }
         __device__ __forceinline__ float2 pack(const float (&a)[2]) { return make_float2(a[0], a[1]); }
         __device__ __forceinline__ float4 pack(const float (&a)[4]) { return make_float4(a[0], a[1], a[2], a[3]); }
 
@@ -3319,8 +3366,8 @@ namespace lfs::training::kernels {
         struct BtBlock {
             int H, W, x0, y0;
             const MaskT* mask;
-            __device__ BtBlock(const int H, const int W, const MaskT* mask)
-                : H(H), W(W), x0(blockIdx.x * BLOCK_X), y0(blockIdx.y * BLOCK_Y), mask(mask) {}
+            __device__ BtBlock(const int H, const int W, const MaskT* mask, int first_row)
+                : H(H), W(W), x0(blockIdx.x * BLOCK_X), y0(first_row + blockIdx.y * BLOCK_Y), mask(mask) {}
             __device__ bool inside(const int y, const int x) const { return y0 + y >= 0 && y0 + y < H && x0 + x >= 0 && x0 + x < W; }
             __device__ int index(const int y, const int x) const { return (y0 + y) * W + x0 + x; }
             // The loss weight of a pixel (the blur keeps the pixels above 0): the mask, or 1 inside the image.
@@ -3446,10 +3493,10 @@ namespace lfs::training::kernels {
         __global__ void __launch_bounds__(BT_THREADS) blurTolerantForwardCUDA(
             const int H, const int W, const int CH, const float ssim_weight, const float* __restrict__ xc,
             const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* mask, const float* centers,
-            const BlurTaps taps, const Partials sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
+            const BlurBand band, const BlurTaps taps, const Partials sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
             float* __restrict__ cs_map, float* __restrict__ blend_map) {
             constexpr int E = SHARED_X + 2 * R; // the SSIM tile and the blur's reach
-            const BtBlock<Masked, MaskT> at(H, W, mask);
+            const BtBlock<Masked, MaskT> at(H, W, mask, band.first_row);
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
             __shared__ float2 source[E][E + 1]; // keep corrected, keep raw; G corrected, G raw over the tile once blurred
@@ -3465,20 +3512,27 @@ namespace lfs::training::kernels {
             float inv_window = 1.f, center = 1.f;
             if constexpr (Masked) {
                 bool full_support;
-                inv_window = load_mask_window(mask, H, W, weights, s.mask_scratch, full_support, centers != nullptr);
+                inv_window = load_mask_window(mask, H, W, weights, s.mask_scratch, full_support, centers != nullptr, band.first_row);
                 center = centers && in_image ? centers[pix] : weights[threadIdx.y + HALO][threadIdx.x + HALO];
                 if (!__syncthreads_or(in_image && center != 0.0f)) { // no loss term in the block
                     for (int c = 0; in_image && c < CH; ++c) {
+                        const int q = band.index(b * CH + c, pix, W);
                         if (sharp.wide) {
-                            sharp.wide[(b * CH + c) * num_pix + pix] = sharp.wide_blur[(b * CH + c) * num_pix + pix] = make_float4(0, 0, 0, 0);
+                            sharp.wide[q] = sharp.wide_blur[q] = make_float4(0, 0, 0, 0);
                             continue;
                         }
                         for (int k = 0; k < 4; ++k)
-                            sharp.p[k][(b * CH + c) * num_pix + pix] = __float2half(0.f);
-                        blurred[(b * CH + c) * num_pix + pix] = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
+                            sharp.p[k][q] = __float2half(0.f);
+                        blurred[q] = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
                     }
-                    if (in_image)
-                        ssim_map[b * num_pix + pix] = cs_map[b * num_pix + pix] = blend_map[b * num_pix + pix] = 1.f;
+                    if (in_image) {
+                        const int out_idx = b * num_pix + pix;
+                        if (ssim_map)
+                            ssim_map[out_idx] = 1.f;
+                        if (cs_map)
+                            cs_map[out_idx] = 1.f;
+                        blend_map[out_idx] = 1.f;
+                    }
                     return;
                 }
             }
@@ -3540,27 +3594,31 @@ namespace lfs::training::kernels {
                 blend_sum += flat ? s0 : fmaxf(s0, s1) + (log1pf(e) - 0.69314718055994531f) / BLUR_TOLERANT_SSIM_TEMPERATURE;
                 cs_sum += w0 * cs0 + w1 * cs1;
                 // Partial scaling as the masked decoupled kernels: the masked raw mean partial is stored / 16.
+                const int q = band.index(b * CH + c, pix, W);
                 const float dw = center * inv_window;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const float scale = Masked && k == 0 ? dw * (1.f / 16.f) : dw;
                     p0[k] *= w0 * scale;
                     if (!sharp.wide)
-                        sharp.p[k][plane + pix] = __float2half(p0[k]);
+                        sharp.p[k][q] = __float2half(p0[k]);
                     p1[k] *= w1 * scale * (k == 3 ? ssim_weight : 1.f);
                 }
                 if (sharp.wide) {
-                    sharp.wide[plane + pix] = make_float4(p0[0], p0[1], p0[2], p0[3]);
-                    sharp.wide_blur[plane + pix] = make_float4(p1[0], p1[1], p1[2], p1[3]);
+                    sharp.wide[q] = make_float4(p0[0], p0[1], p0[2], p0[3]);
+                    sharp.wide_blur[q] = make_float4(p1[0], p1[1], p1[2], p1[3]);
                 } else
-                    blurred[plane + pix] = {__floats2half2_rn(p1[0], p1[1]), __floats2half2_rn(p1[2], p1[3])};
+                    blurred[q] = {__floats2half2_rn(p1[0], p1[1]), __floats2half2_rn(p1[2], p1[3])};
             }
             if (in_image) {
                 const float inv_c = 1.f / static_cast<float>(CH);
                 const bool kept = !Masked || center > 0.f;
-                ssim_map[b * num_pix + pix] = kept ? ssim_sum * inv_c : 1.f;
-                cs_map[b * num_pix + pix] = kept ? cs_sum * inv_c : 1.f;
-                blend_map[b * num_pix + pix] = kept ? blend_sum * inv_c : 1.f;
+                const int out_idx = b * num_pix + pix;
+                if (ssim_map)
+                    ssim_map[out_idx] = kept ? ssim_sum * inv_c : 1.f;
+                if (cs_map)
+                    cs_map[out_idx] = kept ? cs_sum * inv_c : 1.f;
+                blend_map[out_idx] = kept ? blend_sum * inv_c : 1.f;
             }
         }
 
@@ -3573,16 +3631,18 @@ namespace lfs::training::kernels {
         __global__ void __launch_bounds__(BT_THREADS, 4) blurTolerantBackwardCUDA(
             const int H, const int W, const int CH, const float sw, const float chain, const float* __restrict__ xc,
             const float* __restrict__ xr, const TargetT* __restrict__ y, const MaskT* mask, const float* centers,
-            const BlurTaps taps, const Partials sharp, const Half4* __restrict__ blurred, __half2* __restrict__ vu,
+            const BlurBand band, const BlurTaps taps, const Partials sharp, const Half4* __restrict__ blurred, __half2* __restrict__ vu,
             float* __restrict__ out_c, float* __restrict__ out_r) {
             constexpr int F = BLOCK_X + 2 * R;
-            const BtBlock<Masked, MaskT> at(H, W, mask);
+            const BtBlock<Masked, MaskT> at(H, W, mask, band.output_row);
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
             const float center = at.weight(threadIdx.y, threadIdx.x);
-            if (Masked && !__syncthreads_or(center != 0.0f)) { // the masked rule: no gradient crosses into the block
+            // Independent centre weights can contribute L1 even without a valid SSIM window.
+            const bool needs_l1 = Gradient && centers && sw < 1.f && in_image && centers[pix] != 0.f;
+            if (Masked && !__syncthreads_or(center != 0.f || needs_l1)) {
                 for (int c = 0; in_image && c < CH; ++c) {
-                    const int q = (b * CH + c) * num_pix + pix;
+                    const int q = Gradient ? (b * CH + c) * num_pix + pix : band.index(b * CH + c, pix, W);
                     if (!Gradient && sharp.wide)
                         sharp.wide_vu[q] = make_float2(0, 0);
                     else if (!Gradient)
@@ -3602,9 +3662,10 @@ namespace lfs::training::kernels {
                 const int plane = (b * CH + c) * num_pix;
                 __syncthreads();
                 for_region<SHARED_Y, SHARED_X, -HALO, -HALO>([&](const int yy, const int xx) {
-                    const int g = plane + at.index(yy, xx);
+                    const int local = at.index(yy, xx) - band.first_row * W;
+                    const int g = (b * CH + c) * band.pixels + local;
                     float4 p{};
-                    if (at.valid(yy, xx)) {
+                    if (local >= 0 && local < band.pixels && at.valid(yy, xx)) {
                         if (sharp.wide)
                             p = Gradient ? sharp.wide[g] : sharp.wide_blur[g];
                         else if constexpr (Gradient)
@@ -3617,7 +3678,8 @@ namespace lfs::training::kernels {
                     data[yy + HALO][xx + HALO] = p;
                 });
                 for_region<F, F, -R, -R>([&](const int yy, const int xx) {
-                    const int g = plane + at.index(yy, xx);
+                    const int pixel = at.index(yy, xx);
+                    const int g = Gradient ? band.index(b * CH + c, pixel, W) : plane + pixel;
                     if constexpr (Gradient)
                         source[yy + R][xx + R] = at.inside(yy, xx) ? (sharp.wide ? sharp.wide_vu[g] : __half22float2(vu[g])) : make_float2(0.f, 0.f);
                     else
@@ -3650,10 +3712,11 @@ namespace lfs::training::kernels {
                 } else {
                     const float n = t[1] > 1.0e-30f ? 1.f / t[1] : 0.f, kn = center * n;
                     const float2 value = make_float2(-kn * m[3], kn * (s0 - 2.f * (t[0] * n - midpoint) * m[1] - (p2 - midpoint) * m[2]));
+                    const int dst = band.index(b * CH + c, pix, W);
                     if (sharp.wide)
-                        sharp.wide_vu[q] = value;
+                        sharp.wide_vu[dst] = value;
                     else
-                        vu[q] = __floats2half2_rn(value.x, value.y);
+                        vu[dst] = __floats2half2_rn(value.x, value.y);
                 }
             }
         }
@@ -3662,7 +3725,8 @@ namespace lfs::training::kernels {
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected_input, const lfs::core::Tensor& raw_input,
                                           const lfs::core::Tensor& target_input, const lfs::core::Tensor& weight,
                                           const float ssim_weight, const float blur_sigma, LossWorkspaceArena& arena,
-                                          const float denominator, const core::Tensor& validity) {
+                                          const float denominator, const core::Tensor& validity, const int bands,
+                                          const DensifyMap densify_map) {
         using lfs::core::DataType;
         using lfs::core::Tensor;
         validate_loss_weight(ssim_weight);
@@ -3696,65 +3760,98 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(y)>>;
             using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(m)>>;
             constexpr bool Masked = std::is_same_v<std::remove_reference_t<decltype(aws)>, MaskedDecoupledFusedL1SSIMWorkspace>;
-            // The sharp branch, the maps and the corrected-image gradient live in the decoupled workspace. The
-            // blurred branch's partials, the branch pass's images, the map the loss reduces and the raw-render
-            // gradient are read only until the gradients are formed: step scratch.
-            aws.ensure_size(dims);
-            const auto aligned = [](const size_t bytes) { return (bytes + 255) & ~size_t{255}; };
-            const size_t image = static_cast<size_t>(N) * C * H * W, quads = centers ? 0 : aligned(image * 8), pairs = centers ? 0 : aligned(image * 4);
-            const size_t blend = aligned(static_cast<size_t>(N) * H * W * 4);
-            char* const base = arena.take_step_scratch(quads + pairs + blend + (decoupled ? image * 4 : 0), "loss.blur_tolerant");
-            const auto blurred = reinterpret_cast<Half4*>(base);
-            const auto vu = reinterpret_cast<__half2*>(base + quads);
-            const auto blend_map = reinterpret_cast<float*>(base + quads + pairs);
-            auto wide = centers ? Tensor::empty({image, 10}, core::Device::CUDA) : Tensor{};
-            auto* partials = centers ? reinterpret_cast<float4*>(wide.ptr<float>()) : nullptr;
-            const Partials sharp{{aws.raw_dm_dmu1.template ptr<__half>(), aws.raw_dm_dsigma1_sq.template ptr<__half>(),
-                                  aws.raw_dm_dsigma12.template ptr<__half>(), aws.app_dm_dmu1.template ptr<__half>()},
-                                 partials,
-                                 centers ? partials + image : nullptr,
-                                 centers ? reinterpret_cast<float2*>(partials + 2 * image) : nullptr};
-            Tensor raw_grad = decoupled ? Tensor::from_blob(base + quads + pairs + blend, corrected.shape(), lfs::core::Device::CUDA,
-                                                            DataType::Float32, stream)
+            arena.ensure_blur_outputs(dims, Masked, densify_map);
+            const int count = blur_tolerant_band_count(H, W, bands);
+            const int blocks = static_cast<int>(grid.y);
+            const int stride = (blocks - 1) / count + 1;
+            const bool banded = stride < blocks;
+            // An output needs vu within R, hence partials within R + HALO. Round
+            // out to whole blocks to preserve mask anchors and all-kept tests.
+            static_assert(2 * HALO <= BLOCK_Y);
+            const int rows = std::min(H, (stride + 2) * BLOCK_Y);
+            const size_t pixels = static_cast<size_t>(N) * H * W;
+            const size_t samples = static_cast<size_t>(N) * C * rows * W;
+            const auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
+            const size_t quads = aligned(samples * (centers ? sizeof(float4) : sizeof(Half4)));
+            const size_t pairs = aligned(samples * (centers ? sizeof(float2) : sizeof(__half2)));
+            // In a single band reduction precedes vu, and raw_grad follows the last
+            // read of blurred. Across bands the map and output must survive reuse.
+            const size_t scratch = 2 * quads + pairs;
+            const size_t blend = banded ? aligned(pixels * sizeof(float)) : 0;
+            const size_t raw_bytes = banded && decoupled ? pixels * C * sizeof(float) : 0;
+            char* const base = arena.take_step_scratch(scratch + blend + raw_bytes, "loss.blur_tolerant");
+            Partials sharp{};
+            if (centers) {
+                sharp.wide = reinterpret_cast<float4*>(base);
+                sharp.wide_blur = reinterpret_cast<float4*>(base + quads);
+                sharp.wide_vu = reinterpret_cast<float2*>(base + 2 * quads);
+            } else {
+                for (int k = 0; k < 4; ++k)
+                    sharp.p[k] = reinterpret_cast<__half*>(base) + k * samples;
+            }
+            auto* blurred = centers ? nullptr : reinterpret_cast<Half4*>(base + quads);
+            auto* vu = centers ? nullptr : reinterpret_cast<__half2*>(base + 2 * quads);
+            auto* blend_map = reinterpret_cast<float*>(base + (banded ? scratch : 2 * quads));
+            Tensor raw_grad = decoupled ? Tensor::from_blob(base + (banded ? scratch + blend : quads), corrected.shape(),
+                                                            core::Device::CUDA, DataType::Float32, stream)
                                         : Tensor{};
+            const auto* loss_centers = m;
+            if constexpr (std::is_same_v<MaskT, float>) {
+                if (centers)
+                    loss_centers = centers;
+            }
+            float chain;
+            if constexpr (Masked) {
+                result.mask_sum_value = denominator;
+                if (denominator == 0.f) {
+                    launch_ssim_mask_sum(loss_centers, aws.reduction_temp.template ptr<float>(),
+                                         aws.mask_sum.template ptr<float>(), N, C, H, W, stream);
+                    result.mask_sum_value = aws.mask_sum.template item<float>();
+                }
+                LFS_ASSERT_MSG(std::isfinite(result.mask_sum_value) && result.mask_sum_value > 0.0f,
+                               "Masked loss normalization must be positive and finite");
+                chain = 1.f / result.mask_sum_value;
+                result.loss = aws.masked_loss;
+            } else {
+                chain = 1.f / static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
+                result.loss = aws.reduction_result;
+            }
             dispatch_blur_radius(taps.radius, [&](auto radius) {
                 constexpr int R = decltype(radius)::value;
-                blurTolerantForwardCUDA<Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred,
-                    aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), blend_map);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
-                float chain;
-                if constexpr (Masked) {
-                    const auto* loss_centers = m;
-                    if constexpr (std::is_same_v<MaskT, float>) {
-                        if (centers)
-                            loss_centers = centers;
+                for (int start = 0; start < blocks; start += stride) {
+                    const int end = std::min(start + stride, blocks);
+                    const int first = std::max(0, start - 1);
+                    const int last = std::min(blocks, end + 1);
+                    const dim3 extended(grid.x, last - first, N), interior(grid.x, end - start, N);
+                    const int band_rows = std::min(H, last * BLOCK_Y) - first * BLOCK_Y;
+                    BlurBand band{first * BLOCK_Y, band_rows * W, first * BLOCK_Y};
+                    blurTolerantForwardCUDA<Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
+                        H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, band, taps, sharp, blurred,
+                        aws.ssim_map.is_valid() ? aws.ssim_map.template ptr<float>() : nullptr,
+                        aws.cs_map.is_valid() ? aws.cs_map.template ptr<float>() : nullptr, blend_map);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
+                    if (end == blocks) {
+                        // One full-frame reduction in the original order, including valid padding.
+                        if constexpr (Masked) {
+                            launch_masked_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, loss_centers, ssim_weight,
+                                                                    aws.reduction_temp.template ptr<float>(), result.loss.ptr<float>(),
+                                                                    aws.mask_sum.template ptr<float>(), N, C, H, W, stream, result.mask_sum_value);
+                        } else {
+                            launch_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, ssim_weight,
+                                                             aws.reduction_temp.template ptr<float>(), result.loss.ptr<float>(),
+                                                             N, C, H, W, true, stream);
+                        }
                     }
-                    launch_masked_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, loss_centers, ssim_weight,
-                                                            aws.reduction_temp.template ptr<float>(),
-                                                            aws.masked_loss.template ptr<float>(),
-                                                            aws.mask_sum.template ptr<float>(), N, C, H, W, stream, denominator);
-                    result.loss = aws.masked_loss;
-                    result.mask_sum_value = denominator > 0.0f ? denominator : aws.mask_sum.template item<float>();
-                    LFS_ASSERT_MSG(std::isfinite(result.mask_sum_value) && result.mask_sum_value > 0.0f,
-                                   "Masked loss normalization must be positive and finite");
-                    chain = 1.0f / result.mask_sum_value;
-                } else {
-                    launch_fused_l1_ssim_mean_device(corrected.ptr<float>(), y, blend_map, ssim_weight,
-                                                     aws.reduction_temp.template ptr<float>(),
-                                                     aws.reduction_result.template ptr<float>(), N, C, H, W,
-                                                     /*apply_valid_padding=*/true, stream);
-                    result.loss = aws.reduction_result;
-                    chain = 1.0f / static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
+                    blurTolerantBackwardCUDA<false, Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
+                        H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, band, taps, sharp, blurred, vu,
+                        nullptr, nullptr);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_branch");
+                    band.output_row = start * BLOCK_Y;
+                    blurTolerantBackwardCUDA<true, Masked, R, TargetT, MaskT><<<interior, block, 0, stream>>>(
+                        H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, band, taps, sharp, nullptr, vu,
+                        aws.grad_corrected.template ptr<float>(), decoupled ? raw_grad.ptr<float>() : nullptr);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_gradient");
                 }
-                blurTolerantBackwardCUDA<false, Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred, vu,
-                    nullptr, nullptr);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_branch");
-                blurTolerantBackwardCUDA<true, Masked, R, TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, ssim_weight, chain, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, taps, sharp, blurred, vu,
-                    aws.grad_corrected.template ptr<float>(), decoupled ? raw_grad.ptr<float>() : nullptr);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_gradient");
             });
             result.grad_corrected = aws.grad_corrected;
             if (decoupled)
@@ -3799,24 +3896,47 @@ namespace lfs::training::kernels {
             return align_up_bytes(total);
         }
 
+        bool is_blur_kind(const LossWorkspaceArena::Kind kind) {
+            return kind == LossWorkspaceArena::Kind::Blur || kind == LossWorkspaceArena::Kind::MaskedBlur;
+        }
+
+        bool blur_has_ssim(const DensifyMap densify_map) {
+            return densify_map == DensifyMap::Ssim || densify_map == DensifyMap::Both;
+        }
+
+        bool blur_has_cs(const DensifyMap densify_map) {
+            return densify_map == DensifyMap::ContrastStructure || densify_map == DensifyMap::Both;
+        }
+
         void ensure_independent_cs_map(lfs::core::Tensor& cs_map, const lfs::core::Tensor& ssim_map) {
             if (!ssim_map.is_valid())
                 return;
             if (cs_map.is_valid() && cs_map.shape() == ssim_map.shape() &&
                 cs_map.dtype() == ssim_map.dtype() && cs_map.device() == ssim_map.device() &&
                 cs_map.is_contiguous()) {
+                if (cs_map.stream() != ssim_map.stream())
+                    cs_map.set_stream(ssim_map.stream());
                 return;
             }
             cs_map = ssim_map.device() == lfs::core::Device::CUDA
                          ? lfs::core::Tensor::empty_exact(ssim_map.shape(), ssim_map.dtype())
                          : lfs::core::Tensor::empty(ssim_map.shape(), ssim_map.device(), ssim_map.dtype());
         }
+
+        void sync_independent_cs_map(lfs::core::Tensor& cs_map, const lfs::core::Tensor& ssim_map,
+                                     const LossWorkspaceArena* arena) {
+            if (!arena || arena->want_cs_map()) {
+                ensure_independent_cs_map(cs_map, ssim_map);
+            } else {
+                cs_map = {};
+            }
+        }
     } // namespace
 
     void SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_pure_ssim(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3830,6 +3950,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &dL_dmap, &dL_dimg1, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3837,7 +3960,7 @@ namespace lfs::training::kernels {
     void FusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_fused(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3852,6 +3975,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &grad_img, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3859,7 +3985,7 @@ namespace lfs::training::kernels {
     void DecoupledFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_decoupled(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3875,6 +4001,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &app_dm_dmu1, &raw_dm_dmu1, &raw_dm_dsigma1_sq, &raw_dm_dsigma12, &grad_corrected, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3882,7 +4011,7 @@ namespace lfs::training::kernels {
     void MaskedFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_masked_fused(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3898,6 +4027,9 @@ namespace lfs::training::kernels {
             masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &grad_img, &reduction_temp, &masked_loss, &mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3905,7 +4037,7 @@ namespace lfs::training::kernels {
     void MaskedDecoupledFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_masked_decoupled(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3922,6 +4054,9 @@ namespace lfs::training::kernels {
             masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &app_dm_dmu1, &raw_dm_dmu1, &raw_dm_dsigma1_sq, &raw_dm_dsigma12, &grad_corrected, &reduction_temp, &masked_loss, &mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -4008,10 +4143,67 @@ namespace lfs::training::kernels {
         });
     }
 
+    size_t LossWorkspaceArena::blur_layout_bytes(const std::vector<size_t>& shape, const bool masked,
+                                                 const DensifyMap densify_map) {
+        std::vector<size_t> map_shape = shape;
+        map_shape[1] = 1;
+        const size_t map_bytes = field_bytes(map_shape, lfs::core::DataType::Float32);
+        return pack_fields({
+            blur_has_ssim(densify_map) ? map_bytes : 0,
+            blur_has_cs(densify_map) ? map_bytes : 0,
+            field_bytes(shape, lfs::core::DataType::Float32),
+            (masked ? 2048 : 1024) * sizeof(float),
+            sizeof(float),
+            masked ? sizeof(float) : 0,
+        });
+    }
+
     size_t LossWorkspaceArena::max_variant_bytes(const std::vector<size_t>& shape) {
         return std::max({fused_layout_bytes(shape), pure_ssim_layout_bytes(shape),
                          decoupled_layout_bytes(shape), masked_fused_layout_bytes(shape),
                          masked_decoupled_layout_bytes(shape)});
+    }
+
+    bool LossWorkspaceArena::has_arena_cs_map() const {
+        return is_blur_kind(active_kind_) && blur_has_cs(active_blur_densify_map_);
+    }
+
+    size_t LossWorkspaceArena::independent_cs_bytes() const {
+        if (is_blur_kind(active_kind_)) {
+            return 0;
+        }
+        auto cs_bytes = [](const lfs::core::Tensor& t) -> size_t {
+            return t.is_valid() && t.numel() > 0 ? t.bytes() : 0;
+        };
+        return cs_bytes(fused_.cs_map) + cs_bytes(pure_ssim_.cs_map) + cs_bytes(decoupled_.cs_map) +
+               cs_bytes(masked_fused_.cs_map) + cs_bytes(masked_decoupled_.cs_map);
+    }
+
+    lfs::core::Tensor LossWorkspaceArena::active_densify_map(const bool contrast_structure) const {
+        switch (active_kind_) {
+        case Kind::Fused:
+            return contrast_structure ? fused_.cs_map : fused_.ssim_map;
+        case Kind::PureSSIM:
+            return contrast_structure ? pure_ssim_.cs_map : pure_ssim_.ssim_map;
+        case Kind::Blur:
+        case Kind::Decoupled:
+            return contrast_structure ? decoupled_.cs_map : decoupled_.ssim_map;
+        case Kind::MaskedFused:
+            return contrast_structure ? masked_fused_.cs_map : masked_fused_.ssim_map;
+        case Kind::MaskedBlur:
+        case Kind::MaskedDecoupled:
+            return contrast_structure ? masked_decoupled_.cs_map : masked_decoupled_.ssim_map;
+        case Kind::None:
+            return {};
+        }
+        return {};
+    }
+
+    void LossWorkspaceArena::set_want_cs_map(const bool want) {
+        want_cs_map_ = want;
+        if (!want && !has_arena_cs_map()) {
+            release_independent_cs_maps();
+        }
     }
 
     size_t LossWorkspaceArena::required_bytes() const {
@@ -4023,6 +4215,10 @@ namespace lfs::training::kernels {
             return fused_layout_bytes(active_shape_, active_step_partials_);
         case Kind::PureSSIM:
             return pure_ssim_layout_bytes(active_shape_, active_step_partials_);
+        case Kind::Blur:
+            return blur_layout_bytes(active_shape_, false, active_blur_densify_map_);
+        case Kind::MaskedBlur:
+            return blur_layout_bytes(active_shape_, true, active_blur_densify_map_);
         case Kind::Decoupled:
             return decoupled_layout_bytes(active_shape_, active_step_partials_);
         case Kind::MaskedFused:
@@ -4035,7 +4231,7 @@ namespace lfs::training::kernels {
         return 0;
     }
 
-    void LossWorkspaceArena::replace_storage_exact(const size_t bytes) {
+    void LossWorkspaceArena::replace_storage_exact(const size_t bytes, const bool clear_independent_cs) {
         const size_t required_capacity = align_up_bytes(bytes);
         LFS_ASSERT_MSG(required_capacity > 0,
                        "LossWorkspaceArena cannot allocate an empty active layout");
@@ -4047,6 +4243,9 @@ namespace lfs::training::kernels {
         }
 
         clear_all_views();
+        if (clear_independent_cs) {
+            release_independent_cs_maps();
+        }
         storage_ = std::move(new_storage);
         capacity_bytes_ = required_capacity;
         active_kind_ = Kind::None;
@@ -4060,12 +4259,25 @@ namespace lfs::training::kernels {
         const bool must_allocate = !storage_.is_valid() || variant_changed ||
                                    required_capacity > capacity_bytes_;
         if (!must_allocate) {
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            if (storage_.stream() != stream) {
+                storage_.set_stream(stream);
+                clear_all_views(); // Rebind non-owning views with the new home.
+            }
             return;
         }
         // Variant switches, including moving the partials to or from the step
         // allocator, are exact in either direction. Within one variant, shape
         // changes only grow; smaller shapes rebind into the retained block.
-        replace_storage_exact(required_capacity);
+        replace_storage_exact(required_capacity, variant_changed && active_kind_ != kind);
+    }
+
+    void LossWorkspaceArena::release_independent_cs_maps() {
+        fused_.cs_map = {};
+        pure_ssim_.cs_map = {};
+        decoupled_.cs_map = {};
+        masked_fused_.cs_map = {};
+        masked_decoupled_.cs_map = {};
     }
 
     void LossWorkspaceArena::clear_all_views() {
@@ -4129,6 +4341,10 @@ namespace lfs::training::kernels {
         clear_decoupled(decoupled_);
         clear_masked(masked_fused_);
         clear_masked_dec(masked_decoupled_);
+        if (has_arena_cs_map()) {
+            decoupled_.cs_map = {};
+            masked_decoupled_.cs_map = {};
+        }
         fused_.arena = this;
         pure_ssim_.arena = this;
         decoupled_.arena = this;
@@ -4202,10 +4418,9 @@ namespace lfs::training::kernels {
         if (step_fallback_.numel() < bytes) {
             step_fallback_ = {};
             step_fallback_ = lfs::core::Tensor::empty_exact({align_up_bytes(bytes)}, lfs::core::DataType::UInt8);
-            if (step_fallback_.stream() != lfs::core::getCurrentCUDAStream()) {
-                step_fallback_.set_stream(lfs::core::getCurrentCUDAStream());
-            }
         }
+        if (step_fallback_.stream() != lfs::core::getCurrentCUDAStream())
+            step_fallback_.set_stream(lfs::core::getCurrentCUDAStream());
         return static_cast<char*>(step_fallback_.data_ptr());
     }
 
@@ -4285,6 +4500,71 @@ namespace lfs::training::kernels {
         masked_decoupled_.mask_sum = make_view(off, {1}, lfs::core::DataType::Float32);
         masked_decoupled_.allocated_shape = shape;
         masked_decoupled_.arena = this;
+    }
+
+    void LossWorkspaceArena::bind_blur(const std::vector<size_t>& shape, const bool masked,
+                                       const DensifyMap densify_map) {
+        std::vector<size_t> map_shape = shape;
+        map_shape[1] = 1;
+        const bool has_ssim = blur_has_ssim(densify_map);
+        const bool has_cs = blur_has_cs(densify_map);
+        size_t off = 0;
+        if (masked) {
+            if (has_ssim)
+                masked_decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            if (has_cs)
+                masked_decoupled_.cs_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            masked_decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
+            masked_decoupled_.reduction_temp = make_view(off, {2048}, lfs::core::DataType::Float32);
+            masked_decoupled_.masked_loss = make_view(off, {1}, lfs::core::DataType::Float32);
+            masked_decoupled_.mask_sum = make_view(off, {1}, lfs::core::DataType::Float32);
+            masked_decoupled_.allocated_shape = shape;
+            masked_decoupled_.arena = this;
+        } else {
+            if (has_ssim)
+                decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            if (has_cs)
+                decoupled_.cs_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
+            decoupled_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
+            decoupled_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
+            decoupled_.allocated_shape = shape;
+            decoupled_.arena = this;
+        }
+    }
+
+    void LossWorkspaceArena::ensure_blur_outputs(const std::vector<size_t>& shape, const bool masked,
+                                                 const DensifyMap densify_map) {
+        const Kind kind = masked ? Kind::MaskedBlur : Kind::Blur;
+        const size_t required_capacity = align_up_bytes(blur_layout_bytes(shape, masked, densify_map));
+        const bool densify_changed = active_kind_ == kind && active_blur_densify_map_ != densify_map;
+        if (densify_changed && storage_.is_valid() && capacity_bytes_ == required_capacity) {
+            // Identical physical capacity (e.g., Ssim <-> ContrastStructure): rebind in place.
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            if (storage_.stream() != stream) {
+                storage_.set_stream(stream);
+            }
+        } else if (densify_changed) {
+            replace_storage_exact(required_capacity, /*clear_independent_cs=*/true);
+        } else {
+            ensure_capacity_for(kind, required_capacity);
+        }
+        const auto& grad = masked ? masked_decoupled_.grad_corrected : decoupled_.grad_corrected;
+        const auto& ssim_map = masked ? masked_decoupled_.ssim_map : decoupled_.ssim_map;
+        const auto& cs_map = masked ? masked_decoupled_.cs_map : decoupled_.cs_map;
+        const bool outputs_ready = grad.is_valid() &&
+                                   (!blur_has_ssim(densify_map) || ssim_map.is_valid()) &&
+                                   (!blur_has_cs(densify_map) || cs_map.is_valid());
+        if (active_kind_ != kind || active_shape_ != shape ||
+            active_blur_densify_map_ != densify_map || !outputs_ready) {
+            clear_all_views();
+            release_independent_cs_maps();
+            bind_blur(shape, masked, densify_map);
+            active_kind_ = kind;
+            active_shape_ = shape;
+            active_blur_densify_map_ = densify_map;
+            active_step_partials_ = static_cast<bool>(step_scratch_);
+        }
     }
 
     FusedL1SSIMWorkspace& LossWorkspaceArena::ensure_fused(const std::vector<size_t>& shape) {
@@ -4370,12 +4650,14 @@ namespace lfs::training::kernels {
         }
 
         const bool step_partials = active_step_partials_;
+        const DensifyMap blur_map = active_blur_densify_map_;
         replace_storage_exact(required_capacity);
         if (step_partials) {
             // The views are carved again with the next step's partials.
             active_kind_ = kind;
             active_shape_ = shape;
             active_step_partials_ = true;
+            active_blur_densify_map_ = blur_map;
             return;
         }
         switch (kind) {
@@ -4384,6 +4666,12 @@ namespace lfs::training::kernels {
             break;
         case Kind::PureSSIM:
             bind_pure_ssim(shape);
+            break;
+        case Kind::Blur:
+            bind_blur(shape, false, blur_map);
+            break;
+        case Kind::MaskedBlur:
+            bind_blur(shape, true, blur_map);
             break;
         case Kind::Decoupled:
             bind_decoupled(shape);
@@ -4399,16 +4687,19 @@ namespace lfs::training::kernels {
         }
         active_kind_ = kind;
         active_shape_ = shape;
+        active_blur_densify_map_ = blur_map;
     }
 
     void LossWorkspaceArena::reset() {
         clear_all_views();
+        release_independent_cs_maps();
         storage_ = {};
         step_fallback_ = {};
         capacity_bytes_ = 0;
         active_kind_ = Kind::None;
         active_shape_.clear();
         active_step_partials_ = false;
+        active_blur_densify_map_ = DensifyMap::Both;
     }
 
 } // namespace lfs::training::kernels

@@ -3,8 +3,10 @@
 #include "core/camera_views.hpp"
 #include "core/cuda_error.hpp"
 #include "core/image_io.hpp"
+#include "core/image_loader.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "licht_test_support.hpp"
@@ -13,11 +15,13 @@
 #include "training/dataset.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
 #include "training/kernels/background_sh.hpp"
+#include "training/kernels/multiview.hpp"
 #include "training/kernels/parent_projection.cuh"
 #include "training/normal_auto_generate.hpp"
 #include "training/popspa_cameras.hpp"
 #include "training/strategies/strategy_factory.hpp"
 #include "training/trainer.hpp"
+#include <bit>
 #include <chrono>
 #include <format>
 #include <glm/geometric.hpp>
@@ -27,6 +31,7 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 
 namespace lfs::training {
     struct TrainerCameraLossTestAccess {
@@ -99,6 +104,35 @@ namespace lfs::training {
             std::erase_if(cameras, [&](const auto& camera) { return camera->photograph_uid() == photograph; });
             trainer.train_dataset_ = std::make_shared<CameraDataset>(cameras, DatasetConfig{});
         }
+        static std::vector<size_t> drawn_views(Trainer& t, const std::vector<std::shared_ptr<core::Camera>>& views, core::param::MaskMode mode) {
+            t.params_.dataset.resize_factor = 1, t.params_.dataset.max_width = 0;
+            t.params_.optimization.mask_mode = mode, t.params_.optimization.mask_threshold = .5f, t.params_.optimization.invert_masks = false;
+            t.train_dataset_ = std::make_shared<CameraDataset>(views, DatasetConfig{});
+            t.parent_charts_.clear(), t.parent_mask_area_cache_.clear();
+            for (const auto& v : views) {
+                auto& g = t.parent_charts_[v->photograph_uid()];
+                g.lenses.push_back(v->undistort_params()), g.views.push_back(v->uid()), g.cameras.push_back(v.get());
+            }
+            for (auto& [_, g] : t.parent_charts_)
+                g.domain_area = parent_domain_area(g.lenses), g.lens_group_id = 0;
+            return t.drawn_training_views();
+        }
+        static core::param::OptimizationParameters& optimization(Trainer& t) { return t.params_.optimization; }
+        static const Trainer::ParentCharts& charts(const Trainer& t, int p) { return t.parent_charts_.at(p); }
+        static std::uint8_t active_faces(Trainer& t, int p) { return t.update_mask_area(t.parent_charts_.at(p), t.params_.optimization), t.parent_charts_.at(p).active_faces; }
+    };
+
+    struct TrainerSkyVoteTestAccess {
+        static void give(Trainer& t, std::unique_ptr<IStrategy>& s, std::unique_ptr<BackgroundSH>& sky, const std::vector<int>& vis, const std::vector<int>& sh, const std::vector<int>& fg, int n) {
+            t.params_.optimization.bg_mode = core::param::BackgroundMode::Skysphere, t.strategy_ = std::move(s), t.skybox_ = std::move(sky), vote(t, vis, sh, fg, n);
+        }
+        static void vote(Trainer& t, const std::vector<int>& vis, const std::vector<int>& sh, const std::vector<int>& fg, int n) {
+            t.skybox_->sky_votes() = {core::Tensor::from_vector(vis, {vis.size()}, core::Device::CUDA), core::Tensor::from_vector(sh, {vis.size()}, core::Device::CUDA), core::Tensor::from_vector(fg, {vis.size()}, core::Device::CUDA), n};
+        }
+        static void take(Trainer& t, std::unique_ptr<IStrategy>& s, std::unique_ptr<BackgroundSH>& sky) { s = std::move(t.strategy_), sky = std::move(t.skybox_); }
+        static bool due(const Trainer& t, int it, bool ref) { return t.sky_floater_prune_due(it, ref, t.params_.optimization); }
+        static void spend(Trainer& t, int it, bool ref) { t.spend_sky_votes(it, ref, t.params_.optimization); }
+        static int views(const Trainer& t) { return t.skybox_->sky_votes().views; }
     };
 
     struct TrainerDepthAnchorTestAccess {
@@ -136,6 +170,26 @@ namespace {
 
     std::vector<PinholeView> panorama_plan(int width, int height) {
         return plan_camera_views(*prior_panorama({}, width, height), 0);
+    }
+
+    UndistortParams seam_test_lens(float cx, float dst_f = 4.0f) {
+        return {.src_fx = 120.f, .src_fy = 120.f, .src_cx = 64.f, .src_cy = 32.f, .dst_fx = dst_f, .dst_fy = dst_f, .dst_cx = cx, .dst_cy = 2.f, .src_width = 128, .src_height = 64, .dst_width = 8, .dst_height = 4, .model_type = CameraModelType::PINHOLE};
+    }
+    float center_chart_support(const UndistortParams& lens, float2* out_px = nullptr) {
+        float3 d{};
+        float2 px{};
+        EXPECT_TRUE(lfs::training::parent::unproject(lens, 64.5f, 32.5f, fisheye_radial_limit(lens.distortion), d));
+        const float z = lfs::training::parent::project(lens, d, px);
+        if (out_px)
+            *out_px = px;
+        return lfs::training::parent::chart_support(lens, px, z / std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z));
+    }
+    UndistortParams seam_lens_aligned_at(float target_x, float dst_f = 4.0f) {
+        auto l = seam_test_lens(4.0f, dst_f);
+        float2 px{};
+        (void)center_chart_support(l, &px);
+        l.dst_cx += target_x - px.x, l.dst_cy += 2.0f - px.y;
+        return l;
     }
 
     Tensor direction_panorama(const int width, const int height) {
@@ -953,6 +1007,114 @@ namespace {
         EXPECT_EQ(owned_error_mean(empty, empty).item<float>(), 0);
     }
 
+    TEST(PanoramaViews, IgnoreMaskNeverDrawsFacesWithoutKeptPixels) {
+        using namespace lfs::training;
+        using A = TrainerViewIdTestAccess;
+        using M = lfs::core::param::MaskMode;
+        lfs::io::CacheLoader::getInstance(false);
+        if (!has_image_loader())
+            set_image_loader([](const ImageLoadParams& p) { return lfs::io::CacheLoader::getInstance().load_cached_image(p.path, {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .skip_blob_cache = p.skip_blob_cache, .mask_grayscale = p.mask_grayscale}); });
+        const auto wide_views = [](int uid, int first_uid) {
+            const float f = 128 / (95 * pi / 180);
+            const auto name = std::format("photo{}.png", uid);
+            const Camera src(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), f, f, 128.f, 128.f, Tensor::zeros({4}, Device::CPU), Tensor{}, CameraModelType::FISHEYE, name, name, {}, 256, 256, uid);
+            return make_camera_views(src, plan_camera_views_default(src), first_uid);
+        };
+        const auto keep_circle = [](const auto& vs, float r, const std::filesystem::path& file = {}) {
+            std::vector<std::uint8_t> m(256 * 256);
+            for (int y = 0; y < 256; ++y)
+                for (int x = 0; x < 256; ++x)
+                    m[y * 256 + x] = std::hypot(x + .5f - 128, y + .5f - 128) <= r ? 255 : 0;
+            if (!file.empty())
+                ASSERT_TRUE(save_png(file, m.data(), 256, 256, 1, 8, 0));
+            for (const auto& v : vs)
+                file.empty() ? v->set_mask_tensor(Tensor::from_vector(std::vector<float>(m.begin(), m.end()), {256, 256}, Device::CPU) / 255.f) : v->set_mask_path(file);
+        };
+        lfs::test::licht::TemporaryDirectory temp;
+        Scene scene;
+        const auto ref = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        scene.addCamera(ref->image_name(), NULL_NODE, ref);
+        Trainer trainer(scene);
+        const auto masked = wide_views(1, 10);
+        ASSERT_EQ(masked.size(), 6u);
+        ASSERT_TRUE(masked.back()->image_name().ends_with("_nz.png"));
+        auto views = masked;
+        std::ranges::copy(wide_views(2, 20), std::back_inserter(views));
+
+        EXPECT_TRUE(A::drawn_views(trainer, views, M::Ignore).empty());
+        keep_circle(masked, 1.e6f, temp.path / "all.png");
+        EXPECT_TRUE(A::drawn_views(trainer, views, M::Ignore).empty());
+        EXPECT_EQ(A::charts(trainer, 1).active_faces, 0x3f);
+
+        keep_circle(masked, 128, temp.path / "circle.png");
+        const auto drawn = A::drawn_views(trainer, views, M::Ignore);
+        const std::vector<size_t> expected{0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11};
+        const auto& g1 = A::charts(trainer, 1);
+        EXPECT_EQ(drawn, expected);
+        EXPECT_TRUE(g1.active_faces == 0x1f && g1.drawn_faces == 0x1f);
+        EXPECT_FLOAT_EQ(g1.drawn_share(), 5.f / 6.f);
+        EXPECT_EQ(A::charts(trainer, 2).drawn_share(), 1.f);
+
+        CameraDataset data(views, DatasetConfig{}, CameraDataset::Split::ALL);
+        for (const uint64_t seed : {42ull, 7ull}) {
+            const auto epoch = photograph_sampler(data, seed, 0, drawn).next(60);
+            ASSERT_TRUE(epoch);
+            for (size_t i = 0; i < views.size(); ++i)
+                EXPECT_EQ(std::ranges::count(*epoch, i), i < 5 ? 6 : (i == 5 ? 0 : 5)) << i;
+        }
+        EXPECT_EQ(std::ranges::count(*InfiniteRandomSampler(drawn, 7, 3).next(drawn.size()), size_t{5}), 0);
+
+        for (const auto mode : {M::Segment, M::SegmentAndIgnore, M::AlphaConsistent})
+            EXPECT_TRUE(A::drawn_views(trainer, views, mode).empty() && A::active_faces(trainer, 1) == 0x3f && A::charts(trainer, 1).drawn_share() == 1.f);
+        A::optimization(trainer).use_alpha_as_mask = true;
+        EXPECT_EQ(A::drawn_views(trainer, views, M::Ignore), expected);
+        auto alpha_only = wide_views(3, 30);
+        for (const auto& v : alpha_only)
+            v->set_has_alpha(true);
+        EXPECT_TRUE(A::drawn_views(trainer, alpha_only, M::Ignore).empty());
+        A::optimization(trainer).use_alpha_as_mask = false;
+        keep_circle(masked, 128);
+        EXPECT_TRUE(A::drawn_views(trainer, views, M::Ignore).empty());
+        EXPECT_EQ(A::charts(trainer, 1).drawn_faces, 0x3f);
+        EXPECT_EQ(A::active_faces(trainer, 1), 0x1f);
+    }
+
+    TEST(PanoramaViews, SkyVotesRetireFloatersAndRestartOnRefinementOnEveryStepPath) {
+        using namespace lfs::training;
+        using S = TrainerSkyVoteTestAccess;
+        Scene scene;
+        const auto ref = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        scene.addCamera(ref->image_name(), NULL_NODE, ref);
+        Trainer trainer(scene);
+        SplatData model(0, Tensor::from_vector({0, 0, 5, 1, 0, 5, 0, 1, 5}, {3, 3}, Device::CUDA), Tensor::zeros({3, 1, 3}, Device::CUDA),
+                        Tensor::zeros({3, 0, 3}, Device::CUDA), Tensor::zeros({3, 3}, Device::CUDA), Tensor::zeros({3, 4}, Device::CUDA), Tensor::full({3}, 2.f, Device::CUDA), 1.0f);
+        auto created = StrategyFactory::instance().create("mcmc", model);
+        ASSERT_TRUE(created) << created.error();
+        auto strategy = std::move(*created);
+        auto sky = std::make_unique<BackgroundSH>(3);
+        S::give(trainer, strategy, sky, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 23);
+
+        EXPECT_FALSE(S::due(trainer, 4000, false));
+        S::spend(trainer, 4000, false);
+        EXPECT_EQ(S::views(trainer), 23);
+        S::vote(trainer, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 24);
+        EXPECT_TRUE(!S::due(trainer, 3000, false) && S::due(trainer, 3000, true) && S::due(trainer, 4000, false));
+        S::spend(trainer, 4000, false);
+        EXPECT_EQ(S::views(trainer), 0);
+        EXPECT_EQ(model.opacity_raw().cpu().to_vector(), (std::vector<float>{2.f, 2.f, 2.f}));
+        S::vote(trainer, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 24);
+        S::spend(trainer, 2000, true);
+        const auto op = model.opacity_raw().cpu().to_vector();
+        EXPECT_TRUE(op[0] < -9.f && op[1] == 2.f && op[2] == 2.f);
+        S::vote(trainer, {0, 5, 0}, {0, 5, 0}, {0, 0, 0}, 10);
+        EXPECT_FALSE(S::due(trainer, 2163, true));
+        S::spend(trainer, 2163, true);
+        EXPECT_TRUE(S::views(trainer) == 0 && model.opacity_raw().cpu().to_vector()[1] == 2.f);
+        S::vote(trainer, {5, 5}, {5, 5}, {0, 0}, 600);
+        EXPECT_FALSE(S::due(trainer, 4000, false));
+        S::take(trainer, strategy, sky);
+    }
+
     TEST(PanoramaViews, RayCreditRespectsOwnership) {
         using namespace lfs::training;
         auto labels = Tensor::full({3}, -1.f, Device::CUDA);
@@ -1055,6 +1217,48 @@ namespace {
         EXPECT_GE(loader.get_stats().hot_path_hits, 4u);
     }
 
+    TEST(PanoramaViews, StitchProjectionAndFaceWeightsRejectInvalidInputs) {
+        using namespace lfs::training;
+        const auto base = seam_test_lens(4.0f);
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        const auto expect_bad = [](const UndistortParams& l) {
+            EXPECT_THROW(stitch_faces(std::array{FaceImage{.lens = l}}), std::invalid_argument);
+            EXPECT_THROW(face_weights(std::array{l}, 0, 0.0f, 0, 0, 1, 1), std::invalid_argument);
+            EXPECT_THROW(parent_domain_area(std::array{l}), std::invalid_argument);
+        };
+        for (const float bad : {-1.0f, 0.0f, nan, inf}) {
+            auto a = base, b = base;
+            a.src_fx = b.dst_fy = bad;
+            expect_bad(a), expect_bad(b);
+        }
+        for (auto fn : {+[](UndistortParams& l) { l.src_width = 0; }, +[](UndistortParams& l) { l.dst_height = -1; }, +[](UndistortParams& l) { l.dst_cx = std::numeric_limits<float>::quiet_NaN(); }}) {
+            auto l = base;
+            fn(l), expect_bad(l);
+        }
+        auto big_dst = base, big_src = base, mismatch = base;
+        big_dst.dst_width = big_dst.dst_height = big_src.src_width = big_src.src_height = 1'000'000, ++mismatch.src_width;
+        EXPECT_THROW(face_weights(std::array{base}, 0, 0.0f, 0, 0, 0, 1), std::invalid_argument);
+        EXPECT_THROW(face_weights(std::array{base}, 0, 0.0f, 0, 0, 1'000'000, 1'000'000), std::invalid_argument);
+        EXPECT_THROW(parent_domain_area(std::array{big_dst}), std::invalid_argument);
+        EXPECT_THROW(stitch_faces(std::array{FaceImage{.lens = base}, FaceImage{.lens = mismatch}}), std::invalid_argument);
+        EXPECT_THROW(stitch_faces(std::array{FaceImage{.lens = big_src}}), std::invalid_argument);
+
+        EXPECT_TRUE(parent::projection_in_chart(base, 1.0f, {1.0f, 1.0f}));
+        for (const auto [z, p] : {std::pair{nan, float2{1, 1}}, {inf, float2{1, 1}}, {1.f, float2{nan, 1}}, {1.f, float2{1, inf}}})
+            EXPECT_FALSE(parent::projection_in_chart(base, z, p));
+        float2 px{};
+        EXPECT_FALSE(parent::project(base, {0, 0, nan}, px) > 0.0f);
+        EXPECT_EQ(px.x, (std::numeric_limits<float>::max)());
+        EXPECT_EQ(parent::project(base, {0, 0, inf}, px), inf);
+        EXPECT_EQ(px.y, (std::numeric_limits<float>::max)());
+        auto eq = base;
+        eq.model_type = CameraModelType::EQUIRECTANGULAR, eq.src_fx = 0.0f;
+        float3 dir{};
+        EXPECT_FALSE(parent::unproject(eq, 1, 1, 1, dir));
+        eq.src_fx = base.src_fx;
+        EXPECT_FALSE(parent::unproject(eq, inf, 1, 1, dir));
+    }
+
     TEST(PanoramaViews, DirectionOwnershipAndSolidAngle) {
         using namespace lfs::training;
         std::vector<UndistortParams> lenses;
@@ -1123,6 +1327,60 @@ namespace {
         EXPECT_LT(result.corrected_error / result.pairs, .003);
         EXPECT_GT(result.raw_error / result.pairs, .2);
         EXPECT_LT((signal - result.rgb).abs().max().item<float>(), .002f);
+    }
+
+    TEST(PanoramaViews, StitchSupportBlendingFallbackAuxiliaryAndMaskedSeamStats) {
+        using namespace lfs::training;
+        constexpr size_t kPixels = 128u * 64u, kSel = 32u * 128u + 64u;
+        const TensorShape rgb_s{3, 4, 8}, sc_s{4, 8};
+
+        // 1. Support-weighted blending + unmasked and user-masked seam statistics (UInt8/Bool/Float32 + empty).
+        const std::array lenses{seam_test_lens(4.0f), seam_test_lens(3.0f)};
+        const std::array images{FaceImage{lenses[0], Tensor::full(rgb_s, 0.2f, Device::CUDA), Tensor::full(rgb_s, 0.1f, Device::CUDA)},
+                                FaceImage{lenses[1], Tensor::full(rgb_s, 0.8f, Device::CUDA), Tensor::full(rgb_s, 0.4f, Device::CUDA)}};
+        const auto res = stitch_faces(images);
+        const float s0 = center_chart_support(lenses[0]), s1 = center_chart_support(lenses[1]);
+        ASSERT_TRUE(s0 > 0.0f && s1 > 0.0f);
+        EXPECT_NEAR(res.rgb.cpu().contiguous().to_vector()[kSel], (s0 * 0.2f + s1 * 0.8f) / (s0 + s1), 1.0e-5f);
+        EXPECT_EQ(res.pairs, 128.0 * 64.0);
+        EXPECT_NEAR(res.raw_error / res.pairs, 0.9, 1.0e-5);
+        EXPECT_NEAR(res.corrected_error / res.pairs, 1.8, 1.0e-5);
+        auto fmask = Tensor::zeros({64, 128}, Device::CUDA, DataType::Bool);
+        fmask.slice(0, 0, 32).fill_(true);
+        const auto bmask = fmask.to(DataType::UInt8);
+        for (const auto& mask : {bmask, bmask.to(DataType::Bool), bmask.to(DataType::Float32).unsqueeze(0)}) {
+            const auto m = stitch_faces(images, mask);
+            EXPECT_EQ(m.masked_pairs, m.pairs / 2.0);
+            for (int c = 0; c < 3; ++c)
+                EXPECT_TRUE(std::abs(m.masked_raw_error[c] / m.masked_pairs - 0.3) < 1.0e-6 && std::abs(m.masked_corrected_error[c] / m.masked_pairs - 0.6) < 1.0e-6);
+        }
+        const auto empty = stitch_faces(images, Tensor::zeros({64, 128}, Device::CUDA, DataType::UInt8));
+        EXPECT_TRUE(empty.masked_pairs == 0.0 && empty.masked_raw_error == (std::array<double, 3>{}) && empty.masked_corrected_error == (std::array<double, 3>{}));
+
+        // 2. Dominant chart fallback when support vanishes.
+        const auto dom_l = seam_lens_aligned_at(0.5f, 20.0f);
+        ASSERT_EQ(center_chart_support(dom_l), 0.0f);
+        const FaceImage dom0{dom_l, Tensor::full(rgb_s, 0.1234567f, Device::CUDA)}, dom1{dom_l, Tensor::full(rgb_s, 0.9f, Device::CUDA)};
+        const float blended = stitch_faces(std::array{dom0, dom1}).rgb.cpu().contiguous().to_vector()[kSel], single = stitch_faces(std::array{dom0}).rgb.cpu().contiguous().to_vector()[kSel];
+        EXPECT_NEAR(blended, 0.1234567f, 1.0e-6f);
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(blended), std::bit_cast<std::uint32_t>(single));
+
+        // 3. Zero-support invalid auxiliary planes ignored + tiny-support normal stays unit length.
+        const auto l0 = seam_lens_aligned_at(4.0f), l1 = seam_lens_aligned_at(0.1f), tiny_l = seam_lens_aligned_at(0.16009f);
+        ASSERT_TRUE(center_chart_support(l0) > 0.0f && center_chart_support(l1) == 0.0f && center_chart_support(tiny_l) > 0.0f && center_chart_support(tiny_l) < 1.0e-8f);
+        auto unit_x = Tensor::zeros(rgb_s, Device::CUDA);
+        unit_x.slice(0, 0, 1).fill_(1.0f);
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        const FaceImage f0{.lens = l0, .rgb = Tensor::full(rgb_s, 0.25f, Device::CUDA), .alpha = Tensor::full(sc_s, 0.6f, Device::CUDA), .depth = Tensor::full(sc_s, 4.0f, Device::CUDA), .normal = unit_x};
+        const FaceImage f1{.lens = l1, .rgb = Tensor::full(rgb_s, 0.75f, Device::CUDA), .alpha = Tensor::full(sc_s, nan, Device::CUDA), .depth = Tensor::full(sc_s, inf, Device::CUDA), .normal = Tensor::full(rgb_s, nan, Device::CUDA)};
+        const auto base = stitch_faces(std::array{f0}), comb = stitch_faces(std::array{f0, f1});
+        for (const auto& [et, at, ch] : std::array<std::tuple<const Tensor*, const Tensor*, size_t>, 4>{{{&base.rgb, &comb.rgb, 3}, {&base.alpha, &comb.alpha, 1}, {&base.depth, &comb.depth, 1}, {&base.normal, &comb.normal, 3}}}) {
+            const auto e = et->cpu().contiguous().to_vector(), a = at->cpu().contiguous().to_vector();
+            for (size_t c = 0; c < ch; ++c)
+                EXPECT_TRUE(std::isfinite(a[c * kPixels + kSel]) && std::bit_cast<std::uint32_t>(a[c * kPixels + kSel]) == std::bit_cast<std::uint32_t>(e[c * kPixels + kSel]));
+        }
+        const auto nrm = stitch_faces(std::array{FaceImage{.lens = tiny_l, .rgb = Tensor::full(rgb_s, 0.5f, Device::CUDA), .normal = unit_x}}).normal.cpu().contiguous().to_vector();
+        EXPECT_TRUE(std::abs(nrm[kSel] - 1.0f) < 1.0e-6f && std::abs(nrm[kPixels + kSel]) < 1.0e-6f && std::abs(nrm[2 * kPixels + kSel]) < 1.0e-6f);
     }
 
     TEST(PanoramaViews, PeriodicGridWrapsBothValuesAndGradients) {

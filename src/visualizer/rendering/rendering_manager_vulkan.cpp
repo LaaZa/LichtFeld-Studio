@@ -462,42 +462,6 @@ namespace lfs::vis {
             return std::make_shared<lfs::core::Tensor>(std::move(tensor));
         }
 
-        [[nodiscard]] glm::ivec2 gtComparisonPreviewSize(
-            const lfs::core::Camera& camera,
-            const glm::ivec2 viewport_size) {
-            int base_width = camera.camera_width();
-            int base_height = camera.camera_height();
-            if (base_width <= 0 || base_height <= 0) {
-                base_width = camera.image_width();
-                base_height = camera.image_height();
-            }
-            if (camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                camera.is_undistort_precomputed()) {
-                const auto& undistort = camera.undistort_params();
-                base_width = undistort.dst_width;
-                base_height = undistort.dst_height;
-            }
-
-            base_width = std::max(base_width, 1);
-            base_height = std::max(base_height, 1);
-            const int bound_width = std::max(viewport_size.x, 1);
-            const int bound_height = std::max(viewport_size.y, 1);
-            const bool width_limited = static_cast<std::int64_t>(base_width) * bound_height >=
-                                       static_cast<std::int64_t>(base_height) * bound_width;
-            const int max_dimension = std::max(width_limited ? bound_width : bound_height, 1);
-            if (base_width <= max_dimension && base_height <= max_dimension) {
-                return {base_width, base_height};
-            }
-            if (base_width >= base_height) {
-                return {max_dimension,
-                        std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_height /
-                                                  base_width),
-                                 1)};
-            }
-            return {std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_width / base_height), 1),
-                    max_dimension};
-        }
-
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> resizeChwDisplayTensor(
             const std::shared_ptr<lfs::core::Tensor>& image,
             const glm::ivec2 target_size) {
@@ -984,51 +948,6 @@ namespace lfs::vis {
             return std::make_shared<lfs::core::Tensor>(image.cpu().contiguous());
         }
 
-        struct SplitCompositeContentRect {
-            int x = 0;
-            int y = 0;
-            int width = 0;
-            int height = 0;
-        };
-
-        [[nodiscard]] SplitCompositeContentRect resolveSplitCompositeContentRect(
-            const glm::ivec2 output_size,
-            const bool letterbox,
-            const glm::ivec2 content_size) {
-            SplitCompositeContentRect rect{
-                .x = 0,
-                .y = 0,
-                .width = output_size.x,
-                .height = output_size.y};
-            if (!letterbox || content_size.x <= 0 || content_size.y <= 0 ||
-                output_size.x <= 0 || output_size.y <= 0) {
-                return rect;
-            }
-
-            const float content_aspect =
-                static_cast<float>(content_size.x) / static_cast<float>(content_size.y);
-            const float output_aspect =
-                static_cast<float>(output_size.x) / static_cast<float>(output_size.y);
-            if (content_aspect > output_aspect) {
-                rect.width = output_size.x;
-                rect.height = std::max(
-                    static_cast<int>(std::lround(static_cast<float>(output_size.x) / content_aspect)),
-                    1);
-                rect.x = 0;
-                rect.y = std::max((output_size.y - rect.height) / 2, 0);
-            } else {
-                rect.height = output_size.y;
-                rect.width = std::max(
-                    static_cast<int>(std::lround(static_cast<float>(output_size.y) * content_aspect)),
-                    1);
-                rect.x = std::max((output_size.x - rect.width) / 2, 0);
-                rect.y = 0;
-            }
-            rect.width = std::clamp(rect.width, 1, output_size.x);
-            rect.height = std::clamp(rect.height, 1, output_size.y);
-            return rect;
-        }
-
         [[nodiscard]] lfs::rendering::FrameMetadata makeSplitMetadata(
             const lfs::rendering::FrameMetadata& left,
             const lfs::rendering::FrameMetadata& right,
@@ -1304,10 +1223,50 @@ namespace lfs::vis {
                                                     : 0;
             gt_comparison_image_cache_.erase(lru);
         }
+        gt_comparison_image_cache_generation_.fetch_add(1, std::memory_order_release);
     }
 
-    RenderingManager::GTComparisonImageLookup RenderingManager::getOrQueueGTComparisonImage(
-        GTComparisonImageJobRequest request) {
+    namespace {
+        template <typename CacheList>
+        [[nodiscard]] std::shared_ptr<lfs::core::Tensor> findRetainedGTComparisonImage(
+            const CacheList& cache,
+            const int camera_uid,
+            const int camera_view_index,
+            const std::filesystem::path& image_path) {
+            const typename CacheList::value_type* stale = nullptr;
+            for (const auto& entry : cache) {
+                if (entry.image && entry.image->is_valid() &&
+                    entry.camera_uid == camera_uid &&
+                    entry.camera_view_index == camera_view_index &&
+                    entry.image_path == image_path &&
+                    (!stale || stale->last_used < entry.last_used)) {
+                    stale = &entry;
+                }
+            }
+            return stale ? stale->image : std::shared_ptr<lfs::core::Tensor>{};
+        }
+
+        [[nodiscard]] std::optional<glm::ivec2> tensorImageSize(
+            const std::shared_ptr<lfs::core::Tensor>& image) {
+            if (!image || !image->is_valid()) {
+                return std::nullopt;
+            }
+            const auto layout = lfs::rendering::detectImageLayout(*image);
+            if (layout == lfs::rendering::ImageLayout::Unknown) {
+                return std::nullopt;
+            }
+            return glm::ivec2{
+                lfs::rendering::imageWidth(*image, layout),
+                lfs::rendering::imageHeight(*image, layout)};
+        }
+    } // namespace
+
+    template <bool Mutate, typename Self>
+    RenderingManager::GTComparisonImageLookup RenderingManager::evaluateGTComparisonImageLookup(
+        Self& self,
+        GTComparisonImageJobRequest request,
+        const std::chrono::steady_clock::time_point now,
+        bool& queued) {
         const auto request_matches = [](const GTComparisonImageJobRequest& lhs,
                                         const GTComparisonImageJobRequest& rhs) {
             return gtRequestMatches(lhs, rhs);
@@ -1316,136 +1275,242 @@ namespace lfs::vis {
             return gtCacheEntryMatches(entry, request);
         };
 
-        bool queued = false;
+        queued = false;
         GTComparisonImageLookup result;
-        const auto now = std::chrono::steady_clock::now();
-        // Capture the camera identity before `request` can be moved into the
-        // pending/active slots; the stale-image fallback below needs it to
-        // avoid showing a different camera's reference while reloading.
         const int request_camera_uid = request.camera_uid;
         const int request_camera_view_index = request.camera_view_index;
         const std::filesystem::path request_image_path = request.image_path;
-        {
-            std::lock_guard lock(gt_comparison_image_mutex_);
-            auto cache_entry = std::find_if(gt_comparison_image_cache_.begin(),
-                                            gt_comparison_image_cache_.end(),
-                                            cache_matches);
-            const bool cache_hit = cache_entry != gt_comparison_image_cache_.end();
+
+        std::lock_guard lock(self.gt_comparison_image_mutex_);
+        auto cache_entry = std::find_if(self.gt_comparison_image_cache_.begin(),
+                                        self.gt_comparison_image_cache_.end(),
+                                        cache_matches);
+        const bool cache_hit = cache_entry != self.gt_comparison_image_cache_.end();
+        if constexpr (Mutate) {
             if (cache_hit) {
                 cache_entry->last_used = now;
             }
+        }
 
-            const bool same_as_pending =
-                pending_gt_comparison_image_request_ &&
-                request_matches(*pending_gt_comparison_image_request_, request);
-            const bool same_as_active =
-                active_gt_comparison_image_request_ &&
-                request_matches(*active_gt_comparison_image_request_, request);
-            if (same_as_active && active_gt_comparison_image_is_prefetch_) {
-                active_gt_comparison_image_is_prefetch_ = false;
-                active_gt_comparison_image_request_->generation =
-                    ++gt_comparison_image_request_generation_;
-                pending_gt_comparison_image_request_.reset();
-            } else if (same_as_active && active_gt_comparison_image_request_->generation !=
-                                             gt_comparison_image_request_generation_) {
-                active_gt_comparison_image_request_->generation =
-                    ++gt_comparison_image_request_generation_;
-                pending_gt_comparison_image_request_.reset();
-            }
-
-            const bool current_request_pending = pending_gt_comparison_image_request_.has_value();
-            const bool current_request_active =
-                active_gt_comparison_image_request_ && !active_gt_comparison_image_is_prefetch_ &&
-                active_gt_comparison_image_request_->generation ==
-                    gt_comparison_image_request_generation_;
-            const bool retry_failed =
-                cache_hit && (!cache_entry->image || !cache_entry->image->is_valid()) &&
-                cache_entry->failure_time.time_since_epoch().count() != 0 &&
-                now - cache_entry->failure_time >= GT_COMPARISON_IMAGE_RETRY_COOLDOWN;
-
-            if (cache_hit && !retry_failed) {
-                if (current_request_pending || current_request_active) {
-                    ++gt_comparison_image_request_generation_;
-                    pending_gt_comparison_image_request_.reset();
-                }
-                result.image = cache_entry->image;
-                result.error = cache_entry->error;
-                result.status = result.image && result.image->is_valid()
-                                    ? GTComparisonImageStatus::Ready
-                                    : GTComparisonImageStatus::Failed;
-                return result;
-            }
-
-            if (retry_failed && (same_as_pending || current_request_active)) {
-                result.error = cache_entry->error;
-                result.status = GTComparisonImageStatus::Failed;
-                return result;
-            }
-
-            if (retry_failed) {
-                request.generation = ++gt_comparison_image_request_generation_;
-                request.queued_at = now;
-                pending_gt_comparison_image_request_ = std::move(request);
-                result.error = cache_entry->error;
-                result.status = GTComparisonImageStatus::Failed;
-                queued = true;
-            } else if (!same_as_pending && !current_request_active) {
-                auto prefetch = std::find_if(prefetch_gt_comparison_image_requests_.begin(),
-                                             prefetch_gt_comparison_image_requests_.end(),
-                                             [&request_matches, &request](const auto& candidate) {
-                                                 return request_matches(candidate, request);
-                                             });
-                if (prefetch != prefetch_gt_comparison_image_requests_.end()) {
-                    request = std::move(*prefetch);
-                    prefetch_gt_comparison_image_requests_.erase(prefetch);
-                }
-                request.generation = ++gt_comparison_image_request_generation_;
-                if (request.queued_at.time_since_epoch().count() == 0) {
-                    request.queued_at = now;
-                }
-                pending_gt_comparison_image_request_ = std::move(request);
-                queued = true;
-            }
-
-            if (!retry_failed) {
-                const auto* in_flight =
-                    pending_gt_comparison_image_request_ &&
-                            (queued ||
-                             request_matches(*pending_gt_comparison_image_request_, request))
-                        ? &*pending_gt_comparison_image_request_
-                    : current_request_active &&
-                            request_matches(*active_gt_comparison_image_request_, request)
-                        ? &*active_gt_comparison_image_request_
-                        : nullptr;
-                result.status = GTComparisonImageStatus::Loading;
-                if (!cache_hit) {
-                    // Only an earlier image of the SAME camera, at any resolution,
-                    // may stand in while the request is in flight: another camera's
-                    // ground truth beside this camera's render reads as a misaligned frame.
-                    const GTComparisonImageCacheEntry* stale = nullptr;
-                    for (const auto& entry : gt_comparison_image_cache_) {
-                        if (entry.image && entry.image->is_valid() &&
-                            entry.camera_uid == request_camera_uid &&
-                            entry.camera_view_index == request_camera_view_index &&
-                            entry.image_path == request_image_path &&
-                            (!stale || stale->last_used < entry.last_used)) {
-                            stale = &entry;
-                        }
-                    }
-                    if (stale) {
-                        result.stale_image = stale->image;
-                    }
-                }
-                result.grace_elapsed = !in_flight ||
-                                       in_flight->queued_at.time_since_epoch().count() == 0 ||
-                                       now - in_flight->queued_at >= GT_COMPARISON_IMAGE_GRACE_PERIOD;
+        const bool same_as_pending =
+            self.pending_gt_comparison_image_request_ &&
+            request_matches(*self.pending_gt_comparison_image_request_, request);
+        const bool same_as_active =
+            self.active_gt_comparison_image_request_ &&
+            request_matches(*self.active_gt_comparison_image_request_, request);
+        const bool promotes_active =
+            same_as_active &&
+            (self.active_gt_comparison_image_is_prefetch_ ||
+             self.active_gt_comparison_image_request_->generation !=
+                 self.gt_comparison_image_request_generation_);
+        if constexpr (Mutate) {
+            if (promotes_active) {
+                self.active_gt_comparison_image_is_prefetch_ = false;
+                self.active_gt_comparison_image_request_->generation =
+                    ++self.gt_comparison_image_request_generation_;
+                self.pending_gt_comparison_image_request_.reset();
             }
         }
 
+        const bool effective_same_as_pending =
+            Mutate ? same_as_pending : (same_as_pending && !promotes_active);
+        const bool current_request_pending =
+            Mutate ? self.pending_gt_comparison_image_request_.has_value()
+                   : (self.pending_gt_comparison_image_request_.has_value() && !promotes_active);
+        const bool current_request_active =
+            (!Mutate && promotes_active) ||
+            (self.active_gt_comparison_image_request_ &&
+             !self.active_gt_comparison_image_is_prefetch_ &&
+             self.active_gt_comparison_image_request_->generation ==
+                 self.gt_comparison_image_request_generation_);
+        const bool retry_failed =
+            cache_hit && (!cache_entry->image || !cache_entry->image->is_valid()) &&
+            cache_entry->failure_time.time_since_epoch().count() != 0 &&
+            now - cache_entry->failure_time >= GT_COMPARISON_IMAGE_RETRY_COOLDOWN;
+
+        if (cache_hit && !retry_failed) {
+            if constexpr (Mutate) {
+                if (current_request_pending || current_request_active) {
+                    ++self.gt_comparison_image_request_generation_;
+                    self.pending_gt_comparison_image_request_.reset();
+                }
+            }
+            result.image = cache_entry->image;
+            result.error = cache_entry->error;
+            result.status = result.image && result.image->is_valid()
+                                ? GTComparisonImageStatus::Ready
+                                : GTComparisonImageStatus::Failed;
+            return result;
+        }
+
+        if (retry_failed && (effective_same_as_pending || current_request_active)) {
+            result.error = cache_entry->error;
+            result.status = GTComparisonImageStatus::Failed;
+            return result;
+        }
+
+        if (retry_failed) {
+            if constexpr (Mutate) {
+                request.generation = ++self.gt_comparison_image_request_generation_;
+                request.queued_at = now;
+                self.pending_gt_comparison_image_request_ = std::move(request);
+                queued = true;
+            }
+            result.error = cache_entry->error;
+            result.status = GTComparisonImageStatus::Failed;
+            return result;
+        }
+
+        bool has_in_flight = false;
+        std::chrono::steady_clock::time_point in_flight_queued_at{};
+        if (!effective_same_as_pending && !current_request_active) {
+            auto prefetch = std::find_if(self.prefetch_gt_comparison_image_requests_.begin(),
+                                         self.prefetch_gt_comparison_image_requests_.end(),
+                                         [&request_matches, &request](const auto& candidate) {
+                                             return request_matches(candidate, request);
+                                         });
+            if constexpr (Mutate) {
+                if (prefetch != self.prefetch_gt_comparison_image_requests_.end()) {
+                    request = std::move(*prefetch);
+                    self.prefetch_gt_comparison_image_requests_.erase(prefetch);
+                }
+                request.generation = ++self.gt_comparison_image_request_generation_;
+                if (request.queued_at.time_since_epoch().count() == 0) {
+                    request.queued_at = now;
+                }
+                in_flight_queued_at = request.queued_at;
+                self.pending_gt_comparison_image_request_ = std::move(request);
+                queued = true;
+            } else {
+                in_flight_queued_at =
+                    (prefetch != self.prefetch_gt_comparison_image_requests_.end() &&
+                     prefetch->queued_at.time_since_epoch().count() != 0)
+                        ? prefetch->queued_at
+                        : now;
+            }
+            has_in_flight = true;
+        } else if (effective_same_as_pending && self.pending_gt_comparison_image_request_) {
+            has_in_flight = true;
+            in_flight_queued_at = self.pending_gt_comparison_image_request_->queued_at;
+        } else if (current_request_active && same_as_active && self.active_gt_comparison_image_request_) {
+            has_in_flight = true;
+            in_flight_queued_at = self.active_gt_comparison_image_request_->queued_at;
+        }
+
+        result.status = GTComparisonImageStatus::Loading;
+        if (!cache_hit) {
+            // Only an earlier image of the SAME camera, at any resolution,
+            // may stand in while the request is in flight: another camera's
+            // ground truth beside this camera's render reads as a misaligned frame.
+            if (auto retained = findRetainedGTComparisonImage(
+                    self.gt_comparison_image_cache_,
+                    request_camera_uid,
+                    request_camera_view_index,
+                    request_image_path)) {
+                result.stale_image = std::move(retained);
+            }
+        }
+        result.grace_elapsed = !has_in_flight ||
+                               in_flight_queued_at.time_since_epoch().count() == 0 ||
+                               now - in_flight_queued_at >= GT_COMPARISON_IMAGE_GRACE_PERIOD;
+        return result;
+    }
+
+    std::optional<RenderingManager::GTComparisonImageJobRequest>
+    RenderingManager::buildGTComparisonImageRequest(
+        const int camera_uid,
+        const int active_view_index,
+        const lfs::core::Camera& active_camera,
+        const glm::ivec2 preview_gt_size,
+        const RenderSettings& settings,
+        std::shared_ptr<lfs::core::Camera> camera_ref,
+        std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader) {
+        const GTComparisonMode gt_mode = settings.gt_comparison_mode;
+        GTComparisonImageJobRequest request{};
+        request.camera_uid = camera_uid;
+        request.camera_view_index = active_view_index;
+        request.mode = gt_mode;
+        request.preview_max_dimension = std::max(preview_gt_size.x, preview_gt_size.y);
+        request.image_size = preview_gt_size;
+        request.camera = std::move(camera_ref);
+        request.image_loader = std::move(image_loader);
+        if (gtComparisonUsesRGBReference(gt_mode)) {
+            if (active_camera.image_path().empty() || !active_camera.has_image()) {
+                return std::nullopt;
+            }
+            request.image_path = active_camera.image_path();
+            request.undistort_requested =
+                active_camera.is_undistort_precomputed() &&
+                (lfs::core::is_view(active_camera.undistort_params()) ||
+                 active_camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR);
+            request.depth_visualization_mode = settings.depth_visualization_mode;
+            request.background_color = settings.background_color;
+        } else if (gt_mode == GTComparisonMode::Depth) {
+            if (!active_camera.has_depth()) {
+                return std::nullopt;
+            }
+            request.image_path = active_camera.depth_path();
+            request.undistort_requested =
+                active_camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                active_camera.is_undistort_precomputed() && !active_camera.is_undistort_prepared();
+            request.depth_visualization_mode = settings.depth_visualization_mode;
+            request.background_color = settings.background_color;
+        } else {
+            if (!active_camera.has_normal()) {
+                return std::nullopt;
+            }
+            request.image_path = active_camera.normal_path();
+            request.undistort_requested =
+                active_camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                active_camera.is_undistort_precomputed() && !active_camera.is_undistort_prepared();
+        }
+        if (request.undistort_requested) {
+            request.undistort_params = active_camera.undistort_params();
+        }
+        return request;
+    }
+
+    RenderingManager::GTComparisonImageLookup RenderingManager::getOrQueueGTComparisonImage(
+        GTComparisonImageJobRequest request) {
+        bool queued = false;
+        const auto result = evaluateGTComparisonImageLookup<true>(
+            *this, std::move(request), std::chrono::steady_clock::now(), queued);
         if (queued) {
             gt_comparison_image_cv_.notify_one();
         }
         return result;
+    }
+
+    RenderingManager::GTComparisonImageLookup RenderingManager::peekGTComparisonImage(
+        const GTComparisonImageJobRequest& request) const {
+        bool queued = false;
+        return evaluateGTComparisonImageLookup<false>(
+            *this, request, std::chrono::steady_clock::now(), queued);
+    }
+
+    std::pair<glm::ivec2, bool> RenderingManager::resolveGTComparisonDisplayContentSize(
+        const int camera_uid,
+        const int active_view_index,
+        const lfs::core::Camera& active_camera,
+        const glm::ivec2 gt_output_size) const {
+        const glm::ivec2 preview_gt_size = detail::gtComparisonPreviewSize(active_camera, gt_output_size);
+        const auto probe = buildGTComparisonImageRequest(
+            camera_uid, active_view_index, active_camera, preview_gt_size, settings_);
+        if (!probe) {
+            return {preview_gt_size, true};
+        }
+        const auto lookup = peekGTComparisonImage(*probe);
+        if (lookup.status == GTComparisonImageStatus::Ready) {
+            if (const auto size = tensorImageSize(lookup.image)) {
+                return {*size, false};
+            }
+        } else if (lookup.status == GTComparisonImageStatus::Loading &&
+                   lookup.stale_image && !lookup.grace_elapsed) {
+            if (const auto size = tensorImageSize(lookup.stale_image)) {
+                return {*size, true};
+            }
+        }
+        return {preview_gt_size, true};
     }
 
     void RenderingManager::queueGTComparisonImagePrefetch(GTComparisonImageJobRequest request) {
@@ -1514,6 +1579,7 @@ namespace lfs::vis {
         ++gt_comparison_image_request_generation_;
         gt_comparison_image_cache_.clear();
         gt_comparison_image_cache_bytes_ = 0;
+        gt_comparison_image_cache_generation_.fetch_add(1, std::memory_order_release);
         pending_gt_comparison_image_request_.reset();
         active_gt_comparison_image_request_.reset();
         active_gt_comparison_image_is_prefetch_ = false;
@@ -1652,7 +1718,7 @@ namespace lfs::vis {
                     }
                 } else if (request.camera) {
                     if (request.mode == GTComparisonMode::Depth) {
-                        auto depth = request.camera->load_and_get_depth(
+                        auto depth = request.camera->read_depth_prior(
                             -1, request.preview_max_dimension);
                         if (depth.is_valid() && depth.ndim() == 2) {
                             if (request.undistort_requested) {
@@ -1674,7 +1740,7 @@ namespace lfs::vis {
                             }
                         }
                     } else {
-                        auto normal = request.camera->load_and_get_normal(
+                        auto normal = request.camera->read_normal_prior(
                             -1, request.preview_max_dimension, lfs::core::Camera::NormalPriorDecode{});
                         if (normal.is_valid() && normal.ndim() == 3) {
                             const auto normal_layout = lfs::rendering::detectImageLayout(normal);
@@ -1876,23 +1942,25 @@ namespace lfs::vis {
         };
     }
 
-    // Camera and edit changes retry on the next frame. A passive training refresh
-    // parks instead, so the idle preview draws only once its render can proceed.
+    // Park busy shared-scratch retries (both passive SPLATS refreshes and
+    // explicit camera/edit requests) so the GUI thread stays non-blocking and
+    // resumes as soon as the 4 ms arena poll sees a ready window.
     void RenderingManager::queueSharedScratchRetry(const DirtyMask retry_dirty) {
-        if ((retry_dirty & ~DirtyFlag::SPLATS) == 0) {
-            // A parked preview is an active waiter polled every 4 ms. Preserve
-            // its reservation; only camera retries drop the standing lease.
-            if (retry_dirty != 0 && vksplat_viewport_renderer_)
-                vksplat_viewport_renderer_->requestArenaHandoff();
-            parked_arena_retry_ |= retry_dirty;
+        if (retry_dirty == 0) {
             return;
         }
-        dirty_mask_.fetch_or(retry_dirty, std::memory_order_relaxed);
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->requestArenaHandoff();
+        }
+        parked_arena_retry_ |= retry_dirty;
     }
 
     // The configured preview rate is an upper bound; the measured viewer turn
     // stretches the interval so training keeps kIdlePreviewTrainingShare.
     float RenderingManager::trainingRefreshIntervalSec() const {
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->harvestCompletedGpuTimings();
+        }
         const auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const auto stats = arena ? arena->turn_stats() : lfs::core::RasterizerMemoryArena::TurnStats{};
         const double viewer_turn_ms = stats.viewer_turn_ms + stats.viewer_record_ms;
@@ -1936,8 +2004,13 @@ namespace lfs::vis {
     }
 
     void RenderingManager::pollParkedArenaRetry() {
-        if (parked_arena_retry_ == 0 ||
-            (vksplat_viewport_renderer_ && !vksplat_viewport_renderer_->pollArenaHandoff())) {
+        if (parked_arena_retry_ == 0) {
+            return;
+        }
+        const bool is_explicit_edit = (parked_arena_retry_ & ~DirtyFlag::SPLATS) != 0;
+        if (vksplat_viewport_renderer_ &&
+            !vksplat_viewport_renderer_->pollOrReserveArenaForRender(
+                is_explicit_edit, last_trainer_actively_running_)) {
             return;
         }
         dirty_mask_.fetch_or(std::exchange(parked_arena_retry_, 0), std::memory_order_relaxed);
@@ -2407,9 +2480,8 @@ namespace lfs::vis {
         // cache entry (possibly from a different camera).
         const float gt_comparison_scale =
             effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false);
-        const glm::ivec2 gt_comparison_size(
-            std::max(static_cast<int>(std::lround(static_cast<float>(current_size.x) * gt_comparison_scale)), 1),
-            std::max(static_cast<int>(std::lround(static_cast<float>(current_size.y) * gt_comparison_scale)), 1));
+        const glm::ivec2 gt_comparison_size =
+            detail::gtComparisonOutputSize(current_size, frame_settings.render_scale);
         auto& resolution_profiler = lfs::diagnostics::VramProfiler::instance();
         resolution_profiler.setGauge("viewer.resolution.scene.base_scale",
                                      effectiveSceneRenderScale(frame_settings.render_scale, 1.0f, false));
@@ -2448,6 +2520,9 @@ namespace lfs::vis {
         last_navigation_rotation_ = context.viewport.camera.R;
         last_navigation_translation_ = context.viewport.camera.t;
         navigation_pose_valid_ = true;
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->harvestCompletedGpuTimings();
+        }
         auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const double viewer_turn_ms = arena ? arena->turn_stats().viewer_turn_ms : 0.0;
         const bool rest_only = is_training && navigationRendersOnlyAtRest(viewer_turn_ms);
@@ -2460,8 +2535,8 @@ namespace lfs::vis {
             static bool warned = false;
             if (!warned) {
                 warned = true;
-                LOG_WARN("Viewer frames take {:.0f} ms on the GPU (interactive budget {:.0f} ms): "
-                         "the viewport updates when the camera rests; GPU memory is probably oversubscribed",
+                LOG_WARN("Viewport GPU rendering takes {:.0f} ms median (interactive budget {:.0f} ms): "
+                         "deferring navigation previews until the camera rests",
                          viewer_turn_ms, kInteractiveViewerBudgetMs);
             }
             if (arena)
@@ -2488,13 +2563,6 @@ namespace lfs::vis {
         // This also applies without a cached frame: model growth can hold the
         // exclusive lock while waiting for chunk binding on this viewer thread.
         const bool training_try_lock = is_training;
-        if (is_training && vksplat_viewport_renderer_ &&
-            (dirty_mask_.load(std::memory_order_relaxed) & ~DirtyFlag::SPLATS) != 0) {
-            // Explicit edits (camera, selection, visibility, settings) actively wait
-            // for a fresh frame. Only passive SPLATS refreshes park. No model
-            // lock is held, so a refining trainer can take the exclusive one.
-            (void)vksplat_viewport_renderer_->waitForArenaHandoff(kNavigationArenaWait);
-        }
         auto render_lock = acquireLiveModelRenderLock(scene_manager, training_try_lock);
         const bool render_lock_contended = training_try_lock && !render_lock.has_value() &&
                                            scene_manager && scene_manager->getTrainerManager() &&
@@ -2848,6 +2916,24 @@ namespace lfs::vis {
             if (!vksplat_viewport_renderer_) {
                 vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
             }
+            // Non-blocking shared-scratch admission preflight BEFORE entering
+            // the model-read epoch or preparing inputs. Restricted to Gaussian
+            // VkSplat paths so point-cloud mode never reserves training scratch.
+            const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
+            last_trainer_actively_running_ = trainer_actively_running;
+            if (!context.offscreen_capture && !frame_settings.point_cloud_mode &&
+                has_visible_gaussian_model) {
+                const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
+                if (!vksplat_viewport_renderer_->pollOrReserveArenaForRender(
+                        is_explicit_edit, trainer_actively_running)) {
+                    const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
+                    queueSharedScratchRetry(retry_dirty);
+                    LOG_PERF("renderVulkanFrame: shared scratch busy (non-blocking park, retry_dirty=0x{:x})",
+                             retry_dirty);
+                    render_lock.reset();
+                    return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
+                }
+            }
             if (const auto ok = vksplat_viewport_renderer_->ensureHandshakeReady(*context.vulkan_context); !ok) {
                 LOG_WARN("VkSplat handshake pre-init skipped: {}", ok.error());
             }
@@ -2868,23 +2954,20 @@ namespace lfs::vis {
             live_trainer = trainer_manager->getTrainer();
         }
         // Held shared until all CPU/GPU frame preparation and readback paths exit.
-        // Passive preview: try_to_lock so a mid-step optimizer exclusive does not stall
-        // the UI; retain last splat image and retry on the next cadence tick.
+        // Always try_to_lock during live training so a mid-step optimizer
+        // exclusive never stalls the UI thread.
         std::optional<std::shared_lock<std::shared_mutex>> model_read_lock;
         if (live_trainer) {
             std::shared_lock<std::shared_mutex> candidate(
                 live_trainer->getModelAccessMutex(), std::try_to_lock);
             if (!candidate.owns_lock()) {
-                if (has_cached_viewport_output) {
-                    if (frame_dirty != 0) {
-                        dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
-                    }
-                    LOG_PERF("renderVulkanFrame: model-access lock contended (retaining cached splat)");
-                    render_lock.reset();
-                    return cached_frame_result();
+                if (frame_dirty != 0) {
+                    dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
                 }
-                // No cache yet — block once for the first published frame.
-                candidate = std::shared_lock<std::shared_mutex>(live_trainer->getModelAccessMutex());
+                LOG_PERF("renderVulkanFrame: model-access lock contended (non-blocking defer, has_cache={})",
+                         has_cached_viewport_output);
+                render_lock.reset();
+                return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
             }
             model_read_lock.emplace(std::move(candidate));
         }
@@ -3692,75 +3775,54 @@ namespace lfs::vis {
 
             if (camera) {
                 try {
-                    int active_view_index = frame_ctx.current_camera_view_index;
-                    std::shared_ptr<lfs::core::Camera> active_camera = camera;
-                    if (active_view_index >= 0) {
-                        if (auto resolved = lfs::core::resolve_camera_view(*camera, active_view_index)) {
-                            active_camera = std::move(resolved);
-                        }
-                    } else if (active_view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
-                        const auto* params_mgr = services().paramsOrNull();
-                        const bool undistort_enabled =
-                            params_mgr && params_mgr->getActiveParams().undistort;
-                        if (undistort_enabled && lfs::core::count_camera_views(*camera) > 1) {
-                            if (auto resolved = lfs::core::resolve_camera_view(*camera, 0)) {
-                                active_camera = std::move(resolved);
-                                active_view_index = 0;
-                            }
-                        }
-                    }
+                    const auto* params_mgr = services().paramsOrNull();
+                    const bool undistort_enabled =
+                        params_mgr && params_mgr->getActiveParams().undistort;
+                    const auto resolved_view = detail::resolveGTComparisonCameraView(
+                        camera, frame_ctx.current_camera_view_index, undistort_enabled);
+                    const int active_view_index = resolved_view.active_view_index;
+                    const std::shared_ptr<lfs::core::Camera>& active_camera = resolved_view.active_camera;
                     const GTComparisonMode gt_mode = frame_settings.gt_comparison_mode;
-                    const glm::ivec2 preview_gt_size = gtComparisonPreviewSize(*active_camera, gt_comparison_size);
-                    const int preview_max_dimension = std::max(preview_gt_size.x, preview_gt_size.y);
+                    const glm::ivec2 preview_gt_size =
+                        detail::gtComparisonPreviewSize(*active_camera, gt_comparison_size);
                     std::shared_ptr<lfs::core::Tensor> gt_image;
                     std::string gt_error;
                     bool gt_loading = false;
+                    bool gt_content_size_provisional = true;
+                    std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
+                    if (gtComparisonUsesRGBReference(gt_mode) && trainer_manager) {
+                        if (const auto* trainer = trainer_manager->getTrainer()) {
+                            image_loader = trainer->getActiveImageLoader();
+                        }
+                    }
 
-                    if (gtComparisonUsesRGBReference(gt_mode)) {
-                        if (active_camera->image_path().empty() || !active_camera->has_image()) {
-                            gt_error = "RGB GT comparison requires a source image";
-                        } else {
-                            const bool undistort_requested =
-                                active_camera->is_undistort_precomputed() &&
-                                (lfs::core::is_view(active_camera->undistort_params()) ||
-                                 active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR);
-                            std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
-                            if (trainer_manager) {
-                                if (const auto* trainer = trainer_manager->getTrainer()) {
-                                    image_loader = trainer->getActiveImageLoader();
-                                }
+                    if (auto gt_request = buildGTComparisonImageRequest(
+                            camera->uid(), active_view_index, *active_camera, preview_gt_size,
+                            frame_settings, active_camera, image_loader)) {
+                        // GT comparison loads a viewport-scaled preview. Do not publish that
+                        // transient size on the shared camera; training uses image dimensions
+                        // as its raster target and may be running concurrently.
+                        const auto lookup = getOrQueueGTComparisonImage(std::move(*gt_request));
+                        gt_image = lookup.image;
+                        gt_content_size_provisional = lookup.status != GTComparisonImageStatus::Ready;
+                        if (lookup.status == GTComparisonImageStatus::Loading) {
+                            markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
+                            if (lookup.stale_image && !lookup.grace_elapsed) {
+                                gt_image = lookup.stale_image;
+                            } else {
+                                gt_loading = true;
                             }
-                            // GT comparison loads a viewport-scaled preview. Do not publish that
-                            // transient size on the shared camera; training uses image dimensions
-                            // as its raster target and may be running concurrently.
-                            const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
-                                                                             .camera_view_index = active_view_index,
-                                                                             .mode = gt_mode,
-                                                                             .image_path = active_camera->image_path(),
-                                                                             .preview_max_dimension = preview_max_dimension,
-                                                                             .image_size = preview_gt_size,
-                                                                             .undistort_requested = undistort_requested,
-                                                                             .undistort_params = undistort_requested
-                                                                                                     ? active_camera->undistort_params()
-                                                                                                     : lfs::core::UndistortParams{},
-                                                                             .depth_visualization_mode = frame_settings.depth_visualization_mode,
-                                                                             .background_color = frame_settings.background_color,
-                                                                             .camera = active_camera,
-                                                                             .image_loader = image_loader});
-                            gt_image = lookup.image;
-                            if (lookup.status == GTComparisonImageStatus::Loading) {
-                                markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
-                                if (lookup.stale_image && !lookup.grace_elapsed) {
-                                    gt_image = lookup.stale_image;
-                                } else {
-                                    gt_loading = true;
-                                }
-                            } else if (lookup.status == GTComparisonImageStatus::Failed) {
-                                gt_error = lookup.error.empty()
-                                               ? "RGB GT comparison could not load the source image"
-                                               : lookup.error;
-                            }
+                        } else if (lookup.status == GTComparisonImageStatus::Failed) {
+                            gt_error = lookup.error.empty()
+                                           ? (gtComparisonUsesRGBReference(gt_mode)
+                                                  ? "RGB GT comparison could not load the source image"
+                                                  : (gt_mode == GTComparisonMode::Depth
+                                                         ? "Depth GT comparison could not load the camera depth map"
+                                                         : "Normal GT comparison could not load the camera normal map"))
+                                           : lookup.error;
+                        }
 
+                        if (gtComparisonUsesRGBReference(gt_mode)) {
                             const auto current_camera_it = gt_camera_index_by_uid_.find(camera->uid());
                             if (current_camera_it != gt_camera_index_by_uid_.end() &&
                                 !gt_camera_index_cameras_.empty()) {
@@ -3780,7 +3842,7 @@ namespace lfs::vis {
                                             continue;
                                         }
                                         const glm::ivec2 neighbor_size =
-                                            gtComparisonPreviewSize(*neighbor, gt_comparison_size);
+                                            detail::gtComparisonPreviewSize(*neighbor, gt_comparison_size);
                                         const bool neighbor_undistort =
                                             neighbor->camera_model_type() !=
                                                 lfs::core::CameraModelType::EQUIRECTANGULAR &&
@@ -3806,74 +3868,12 @@ namespace lfs::vis {
                                 queue_neighbor(1);
                             }
                         }
+                    } else if (gtComparisonUsesRGBReference(gt_mode)) {
+                        gt_error = "RGB GT comparison requires a source image";
                     } else if (gt_mode == GTComparisonMode::Depth) {
-                        if (!active_camera->has_depth()) {
-                            gt_error = "Depth GT comparison requires a depth map for the selected camera";
-                        } else {
-                            const bool undistort_requested =
-                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
-                            const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
-                                                                             .camera_view_index = active_view_index,
-                                                                             .mode = gt_mode,
-                                                                             .image_path = active_camera->depth_path(),
-                                                                             .preview_max_dimension = preview_max_dimension,
-                                                                             .image_size = preview_gt_size,
-                                                                             .undistort_requested = undistort_requested,
-                                                                             .undistort_params = undistort_requested
-                                                                                                     ? active_camera->undistort_params()
-                                                                                                     : lfs::core::UndistortParams{},
-                                                                             .depth_visualization_mode = frame_settings.depth_visualization_mode,
-                                                                             .background_color = frame_settings.background_color,
-                                                                             .camera = active_camera,
-                                                                             .image_loader = {}});
-                            gt_image = lookup.image;
-                            if (lookup.status == GTComparisonImageStatus::Loading) {
-                                markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
-                                gt_loading = true;
-                                if (lookup.stale_image && !lookup.grace_elapsed) {
-                                    gt_image = lookup.stale_image;
-                                    gt_loading = false;
-                                }
-                            } else if (lookup.status == GTComparisonImageStatus::Failed) {
-                                gt_error = lookup.error.empty()
-                                               ? "Depth GT comparison could not load the camera depth map"
-                                               : lookup.error;
-                            }
-                        }
+                        gt_error = "Depth GT comparison requires a depth map for the selected camera";
                     } else {
-                        if (!active_camera->has_normal()) {
-                            gt_error = "Normal GT comparison requires a normal map for the selected camera";
-                        } else {
-                            const bool undistort_requested =
-                                active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                active_camera->is_undistort_precomputed() && !active_camera->is_undistort_prepared();
-                            const auto lookup = getOrQueueGTComparisonImage({.camera_uid = camera->uid(),
-                                                                             .camera_view_index = active_view_index,
-                                                                             .mode = gt_mode,
-                                                                             .image_path = active_camera->normal_path(),
-                                                                             .preview_max_dimension = preview_max_dimension,
-                                                                             .image_size = preview_gt_size,
-                                                                             .undistort_requested = undistort_requested,
-                                                                             .undistort_params = undistort_requested
-                                                                                                     ? active_camera->undistort_params()
-                                                                                                     : lfs::core::UndistortParams{},
-                                                                             .camera = active_camera,
-                                                                             .image_loader = {}});
-                            gt_image = lookup.image;
-                            if (lookup.status == GTComparisonImageStatus::Loading) {
-                                markDirty(DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
-                                gt_loading = true;
-                                if (lookup.stale_image && !lookup.grace_elapsed) {
-                                    gt_image = lookup.stale_image;
-                                    gt_loading = false;
-                                }
-                            } else if (lookup.status == GTComparisonImageStatus::Failed) {
-                                gt_error = lookup.error.empty()
-                                               ? "Normal GT comparison could not load the camera normal map"
-                                               : lookup.error;
-                            }
-                        }
+                        gt_error = "Normal GT comparison requires a normal map for the selected camera";
                     }
 
                     const bool gt_placeholder = !gt_image || !gt_image->is_valid();
@@ -4369,8 +4369,8 @@ namespace lfs::vis {
                                     }
                                 }
 
-                                const SplitCompositeContentRect rect =
-                                    resolveSplitCompositeContentRect(gt_comparison_size, true, gt_size);
+                                const detail::SplitCompositeContentRect rect =
+                                    detail::resolveSplitCompositeContentRect(gt_comparison_size, true, gt_size);
                                 pending_split_view.enabled = true;
                                 pending_split_view.loss_visualization =
                                     gtComparisonShowsLoss(gt_mode) && !gt_placeholder && !compare_placeholder;
@@ -4386,7 +4386,23 @@ namespace lfs::vis {
                                     lfs::rendering::FrameMetadata{}, compare_panel.metadata, frame_settings.split_position);
                                 rendered_image_contains_ground_truth = true;
                                 if (render_camera) {
-                                    rendered_gt_camera = GTComparisonGuideCamera{*render_camera, render_gt_size};
+                                    rendered_gt_camera = GTComparisonGuideCamera{
+                                        .camera = *render_camera,
+                                        .render_size = render_gt_size,
+                                        .content_size = gt_size,
+                                        .coordinate_extent = gt_comparison_size,
+                                        .camera_uid = camera->uid(),
+                                        .requested_view_index = frame_ctx.current_camera_view_index,
+                                        .active_view_index = active_view_index,
+                                        .gt_mode = gt_mode,
+                                        .undistort_enabled = undistort_enabled,
+                                        .content_size_provisional = gt_content_size_provisional,
+                                        .scene = &scene,
+                                        .camera_list_generation = scene.cameraListGeneration(),
+                                        .render_generation = scene.renderGeneration(),
+                                        .gt_image_cache_generation =
+                                            gt_comparison_image_cache_generation_.load(std::memory_order_acquire),
+                                        .active_camera = active_camera};
                                 }
                                 std::string mode_label = "GT Compare";
                                 const char* left_name = "Ground Truth";
@@ -4458,10 +4474,17 @@ namespace lfs::vis {
                     }
                     return render_panel_image(viewport, size, panel, visible, nullptr, &transforms, output, &request);
                 };
+                const auto shared_scratch_group =
+                    (synchronize_vksplat_input_upload && vksplat_viewport_renderer_)
+                        ? vksplat_viewport_renderer_->scopedSharedScratchGroup()
+                        : VksplatViewportRenderer::ScopedSharedScratchGroup{};
                 auto left = render_panel(SplitViewPanelId::Left, context.viewport,
                                          VksplatViewportRenderer::OutputSlot::SplitLeft);
-                auto right = render_panel(SplitViewPanelId::Right, wipe ? context.viewport : split_view_service_.secondaryViewport(),
-                                          VksplatViewportRenderer::OutputSlot::SplitRight);
+                decltype(left) right =
+                    left ? render_panel(SplitViewPanelId::Right,
+                                        wipe ? context.viewport : split_view_service_.secondaryViewport(),
+                                        VksplatViewportRenderer::OutputSlot::SplitRight)
+                         : std::unexpected(left.error());
                 if (left && right) {
                     pending_split_view.enabled = true;
                     pending_split_view.split_position = frame_settings.split_position;
@@ -4604,13 +4627,20 @@ namespace lfs::vis {
                                                              error_context);
                         return mesh_background_panel();
                     };
+                    const auto shared_scratch_group =
+                        (synchronize_vksplat_input_upload && vksplat_viewport_renderer_)
+                            ? vksplat_viewport_renderer_->scopedSharedScratchGroup()
+                            : VksplatViewportRenderer::ScopedSharedScratchGroup{};
                     auto left = render_comparison_node(left_node, left_layout, SplitViewPanelId::Left,
                                                        left_visibility, left_model, left_transform_override,
                                                        VksplatViewportRenderer::OutputSlot::SplitLeft);
-                    auto right = render_comparison_node(right_node, right_layout, SplitViewPanelId::Right,
-                                                        right_visibility, right_model, right_transform_override,
-                                                        VksplatViewportRenderer::OutputSlot::SplitRight);
-                    if (left && right) {
+                    std::optional<lfs::Result<RenderedPanel>> right;
+                    if (left) {
+                        right.emplace(render_comparison_node(right_node, right_layout, SplitViewPanelId::Right,
+                                                             right_visibility, right_model, right_transform_override,
+                                                             VksplatViewportRenderer::OutputSlot::SplitRight));
+                    }
+                    if (left && right && *right) {
                         pending_split_view.enabled = true;
                         pending_split_view.split_position = frame_settings.split_position;
                         pending_split_view.background = frame_settings.background_color;
@@ -4618,12 +4648,12 @@ namespace lfs::vis {
                         pending_split_view.left = make_split_panel(
                             *left, left_layout.panel.start_position, left_layout.panel.end_position, false);
                         pending_split_view.right = make_split_panel(
-                            *right, right_layout.panel.start_position, right_layout.panel.end_position, false);
+                            **right, right_layout.panel.start_position, right_layout.panel.end_position, false);
                         pending_split_view.left.texcoord_scale = left_layout.texcoord_scale;
                         pending_split_view.left.texcoord_offset = left_layout.texcoord_offset;
                         pending_split_view.right.texcoord_scale = right_layout.texcoord_scale;
                         pending_split_view.right.texcoord_offset = right_layout.texcoord_offset;
-                        rendered_metadata = makeSplitMetadata(left->metadata, right->metadata, frame_settings.split_position);
+                        rendered_metadata = makeSplitMetadata(left->metadata, (*right)->metadata, frame_settings.split_position);
                         rendered_split_info = SplitViewInfo{
                             .enabled = true,
                             .mode_label = "Split View",
@@ -4636,7 +4666,8 @@ namespace lfs::vis {
                         render_error = std::format(
                             "Node comparison panel rendering failed (left: {}; right: {})",
                             left ? "ok" : lfs::format_for_developer(left.error()),
-                            right ? "ok" : lfs::format_for_developer(right.error()));
+                            !right ? "skipped after left panel failure"
+                                   : (*right ? "ok" : lfs::format_for_developer(right->error())));
                     }
                 }
             }

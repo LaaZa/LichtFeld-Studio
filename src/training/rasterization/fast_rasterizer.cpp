@@ -3,27 +3,36 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "fast_rasterizer.hpp"
+#include "core/camera_distortion_layout.hpp"
 #include "core/crash_handler.hpp"
+#include "core/distortion_model.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/native_lens.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "training/kernels/background_sh.hpp"
 #include "training/kernels/grad_alpha.hpp"
+#include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -272,7 +281,188 @@ namespace lfs::training {
             }
             return bind;
         }
+
+        using fast_lfs::rasterization::NativeLens;
+        using fast_lfs::rasterization::ProjectionKind;
+
+        lfs::Error lens_error(const core::Camera& camera, const std::string_view reason) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = std::format("FastGS cannot project camera '{}' through its lens: {}",
+                                            camera.image_name(), reason),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        float fastgs_dilation_ablation() {
+            static const float scale = [] {
+                const char* value = std::getenv("LFS_FASTGS_DILATION_SCALE");
+                if (value == nullptr || *value == '\0')
+                    return 1.0f;
+                char* end = nullptr;
+                const float parsed = std::strtof(value, &end);
+                if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0f) {
+                    LOG_WARN("Ignoring LFS_FASTGS_DILATION_SCALE={}: expected a finite value >= 0", value);
+                    return 1.0f;
+                }
+                LOG_INFO("FastGS screen-space dilation scaled by {} (LFS_FASTGS_DILATION_SCALE)", parsed);
+                return parsed;
+            }();
+            return scale;
+        }
     } // namespace
+
+    bool renders_through_calibrated_lens(const core::Camera& camera) {
+        if (camera.is_undistort_prepared())
+            return false;
+        const auto model = camera.camera_model_type();
+        if (model == core::CameraModelType::FISHEYE || model == core::CameraModelType::THIN_PRISM_FISHEYE)
+            return true;
+        const auto lens = core::resolve_native_lens(camera);
+        return lens && lens->kind == ProjectionKind::DistortedPerspective;
+    }
+
+    std::expected<NativeLens, lfs::Error> resolve_fastgs_lens(const core::Camera& camera) {
+        auto lens = core::resolve_native_lens(camera);
+        if (!lens)
+            return std::unexpected(lens_error(camera, lens.error()));
+        return *lens;
+    }
+
+    namespace {
+        // Bound non-folding DistortedPerspective lenses (whose physical domain_limit can reach 100,
+        // i.e. 89.4 deg off-axis) to a generous margin around the camera's unprojected sensor perimeter
+        // so grazing splats straddling z = 0 far outside the frustum cannot stretch across the image
+        // with O(1/z^3) gradients. Always uses full camera dimensions so tiled renders stay invariant.
+        NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
+            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
+                return lens;
+            const auto [fx_f, fy_f, cx_f, cy_f] = camera.get_intrinsics();
+            const double fx = fx_f, fy = fy_f, cx = cx_f, cy = cy_f;
+            const double w = static_cast<double>(camera.image_width());
+            const double h = static_cast<double>(camera.image_height());
+            const double limit = static_cast<double>(lens.domain_limit);
+            const double limit2 = limit * limit;
+            double k[8]{};
+            for (int i = 0; i < 8; ++i)
+                k[i] = static_cast<double>(lens.distortion[i]);
+
+            constexpr int kEdgeSteps = 16;
+            double max_r = 0.0;
+            auto sample = [&](const double px, const double py) -> bool {
+                const double a = (px - cx) / fx;
+                const double b = (py - cy) / fy;
+                const double scale = std::min(1.0, 0.9 * limit / std::max(std::hypot(a, b), 1e-8));
+                double u = a * scale, v = b * scale;
+                double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
+                for (int i = 0; i < 12 && !core::detail::opencv_lens(k, u, v, f, g, xx, xy, yy); ++i) {
+                    u *= 0.5;
+                    v *= 0.5;
+                }
+                for (int it = 0; it < 32; ++it) {
+                    if (!core::detail::opencv_lens(k, u, v, f, g, xx, xy, yy))
+                        return false;
+                    const double df = f - a, dg = g - b;
+                    const double err = df * df + dg * dg;
+                    if (err < 1e-18) {
+                        const double r2 = u * u + v * v;
+                        if (!(r2 < limit2))
+                            return false;
+                        max_r = std::max(max_r, std::sqrt(r2));
+                        return true;
+                    }
+                    const double det = xx * yy - xy * xy;
+                    const double du = (yy * df - xy * dg) / det;
+                    const double dv = (xx * dg - xy * df) / det;
+                    double step = std::min(1.0, 0.5 / std::max(std::hypot(du, dv), 1e-12));
+                    bool accepted = false;
+                    for (int ls = 0; ls < 16; ++ls, step *= 0.5) {
+                        const double m = u - step * du, n = v - step * dv;
+                        double fm = 0.0, gm = 0.0, mxx = 0.0, mxy = 0.0, myy = 0.0;
+                        if (m * m + n * n >= limit2 || !core::detail::opencv_lens(k, m, n, fm, gm, mxx, mxy, myy))
+                            continue;
+                        if ((fm - a) * (fm - a) + (gm - b) * (gm - b) < err) {
+                            u = m;
+                            v = n;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if (!accepted)
+                        return false;
+                }
+                return false;
+            };
+            for (int i = 0; i <= kEdgeSteps; ++i) {
+                const double t = static_cast<double>(i) / static_cast<double>(kEdgeSteps);
+                if (!sample(t * w, 0.0) || !sample(t * w, h) || !sample(0.0, t * h) || !sample(w, t * h))
+                    return lens;
+            }
+            if (std::isfinite(max_r) && max_r > 0.0) {
+                const float render_limit = static_cast<float>(std::max(1.5, 1.5 * max_r + 0.5));
+                if (render_limit < lens.domain_limit)
+                    lens.domain_limit = render_limit;
+            }
+            return lens;
+        }
+    } // namespace
+
+    core::UndistortParams native_lens_params(const core::Camera& camera, const NativeLens& lens) {
+        assert(lens.kind != ProjectionKind::Pinhole);
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        core::UndistortParams params{};
+        params.src_fx = fx;
+        params.src_fy = fy;
+        params.src_cx = cx;
+        params.src_cy = cy;
+        params.src_width = camera.image_width();
+        params.src_height = camera.image_height();
+        params.model_type = camera.camera_model_type();
+        params.num_distortion = lens.num_distortion;
+        std::copy(std::begin(lens.distortion), std::end(lens.distortion), params.distortion);
+        return params;
+    }
+
+    static kernels::CameraSupport native_support(const core::Camera& camera, const NativeLens& lens, cudaStream_t stream) {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        kernels::BackgroundShCamera view{.fx = fx,
+                                         .fy = fy,
+                                         .cx = cx,
+                                         .cy = cy,
+                                         .width = camera.image_width(),
+                                         .height = camera.image_height(),
+                                         .model = static_cast<int>(camera.camera_model_type()),
+                                         .num_distortion = lens.num_distortion,
+                                         .radial_limit = lens.domain_limit,
+                                         .calibrated = true,
+                                         .native_lens_domain = true};
+        std::copy_n(lens.distortion, 12, view.distortion);
+        return kernels::cache_camera_support(view, stream);
+    }
+
+    core::Tensor native_lens_validity(const core::Camera& camera, const NativeLens& lens, const cudaStream_t stream) {
+        const auto support = native_support(camera, lens, stream);
+        if (!support.pixel_validity)
+            return {};
+        return core::Tensor::from_external_owner(
+            support.pixel_validity.get(), {static_cast<size_t>(camera.image_height()), static_cast<size_t>(camera.image_width())},
+            core::Device::CUDA, core::DataType::UInt8, support.pixel_validity, 0, stream, "camera.support");
+    }
+
+    core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
+                                        const cudaStream_t stream, const core::DataType dtype) {
+        if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
+            return {};
+        assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
+        assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
+               ctx.tile_y_offset + ctx.height <= camera.image_height());
+        return native_lens_validity(camera, ctx.forward_ctx.lens, stream)
+            .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
+            .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width)
+            .to(dtype)
+            .contiguous();
+    }
 
     /**
      * @brief Dumps all rasterizer input data when a crash occurs for debugging.
@@ -504,6 +694,13 @@ namespace lfs::training {
         // Get direct GPU pointers (tensors are already contiguous on CUDA)
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
+        const auto lens = resolve_fastgs_lens(viewpoint_camera);
+        if (!lens)
+            return std::unexpected(lens.error());
+        const NativeLens render_lens = tighten_distorted_perspective_render_domain(viewpoint_camera, *lens);
+        const bool radial_sort =
+            render_lens.kind == ProjectionKind::Fisheye ||
+            (viewpoint_camera.is_undistort_prepared() && lfs::core::is_view(viewpoint_camera.undistort_params()));
 
         const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
@@ -615,6 +812,16 @@ namespace lfs::training {
                 shN_ptr = gaussian_model.shN().ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
+            kernels::CameraSupport support;
+            fast_lfs::rasterization::NativeLensTiles tiles;
+            // A misaligned crop can straddle four support tiles. Keep all its instances conservatively.
+            if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
+                tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
+                tile_y_offset <= full_height - height) {
+                support = native_support(viewpoint_camera, render_lens, raster_stream);
+                tiles = {support.active_tiles, static_cast<unsigned>((full_width + 15) / 16),
+                         static_cast<unsigned>(tile_x_offset / 16), static_cast<unsigned>(tile_y_offset / 16)};
+            }
             forward_ctx = fast_lfs::rasterization::forward_raw(
                 means.ptr<float>(),
                 raw_scales.ptr<float>(),
@@ -651,8 +858,10 @@ namespace lfs::training {
                  gaussian_model._max_screen_share.numel() >= static_cast<size_t>(n_primitives))
                     ? gaussian_model._max_screen_share.ptr<float>()
                     : nullptr,
-                dilation_scale,
-                surface_depth);
+                dilation_scale * fastgs_dilation_ablation(),
+                surface_depth,
+                radial_sort,
+                render_lens, tiles);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(
@@ -1128,6 +1337,11 @@ namespace lfs::training {
             fused_extra_gradients.post_backward_hook,
             depth_coherence);
 
+        if (backward_result.success) {
+            auto sample = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
+            sample.rows = static_cast<size_t>(n_primitives);
+            optimizer.phase_memory.record(sample);
+        }
         ctx.mark_forward_context_released();
         for (size_t i = 0; i < captured_count; ++i)
             captured_gradients[i]->set_stream(backward_stream);

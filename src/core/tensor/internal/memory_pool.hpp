@@ -220,6 +220,11 @@ namespace lfs::core {
                                     ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
+                if (err != cudaErrorMemoryAllocation) {
+                    if (failure_status)
+                        *failure_status = err;
+                    return nullptr;
+                }
 #endif
             }
 
@@ -241,7 +246,7 @@ namespace lfs::core {
             {
                 const auto pre_call_state = sample_cuda_pre_call_state(stream);
                 cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
-                if (err != cudaSuccess && exact_cacheable) {
+                if (err == cudaErrorMemoryAllocation && exact_cacheable) {
                     SizeBucketedPool::instance().trim_cache();
                     err = cudaMallocAsync(&ptr, bytes, stream);
                 }
@@ -260,6 +265,11 @@ namespace lfs::core {
                                     ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
+                if (err != cudaErrorMemoryAllocation) {
+                    if (failure_status)
+                        *failure_status = err;
+                    return nullptr;
+                }
             }
 #endif
 
@@ -372,12 +382,37 @@ namespace lfs::core {
             // respect to stream retirement; otherwise a late free can repopulate
             // a cache with the stream after the cache has already been retagged.
             std::unique_lock stream_routing_lock(stream_routing_mutex_);
+            const auto status = cudaStreamSynchronize(stream);
             ensure_cuda_success(
-                cudaStreamSynchronize(stream), "cudaStreamSynchronize(stream)",
+                status, "cudaStreamSynchronize(stream)",
                 ::lfs::core::detail::format_cuda_safe("releasing CUDA memory-pool stream={}",
                                                       static_cast<void*>(stream)),
                 LFS_SOURCE_SITE_CURRENT(),
                 CudaFailureDisposition::LogOnly);
+            if (status != cudaSuccess) {
+                // The caller is about to destroy `stream`; sever every handle reference
+                // while quarantining affected allocations so unsynchronized work is
+                // neither reused nor freed against a dead stream handle.
+                {
+                    std::lock_guard<std::mutex> lock(map_mutex_);
+                    for (auto& entry : allocation_map_) {
+                        auto& info = entry.second;
+                        const bool had_extra = std::erase(info.extra_streams, stream) > 0;
+                        if (info.home_stream == stream) {
+                            info.home_stream = nullptr;
+                            info.quarantined = true;
+                        } else if (had_extra) {
+                            info.quarantined = true;
+                        }
+                    }
+                }
+                GPUSlabAllocator::instance().quarantine_stream(stream);
+                SizeBucketedPool::instance().quarantine_stream(stream);
+                PinnedMemoryAllocator::instance().release_stream(stream);
+                (void)cudaGetLastError();
+                retire_stream(stream);
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(map_mutex_);
                 for (auto& entry : allocation_map_) {
@@ -584,6 +619,8 @@ namespace lfs::core {
         }
 
         void trim() {
+            if (cuda_device_lost())
+                return;
             SizeBucketedPool::instance().trim_cache();
 #if CUDART_VERSION >= 12080
             trim_default_pool("memory-pool trim");
@@ -591,6 +628,8 @@ namespace lfs::core {
         }
 
         void trim_cached_memory() {
+            if (cuda_device_lost())
+                return;
             if (suspend_deallocations_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -622,6 +661,8 @@ namespace lfs::core {
         // the CUDA pool has meaningful reclaimable slack, but avoid a device
         // sync for small transient fluctuations.
         void trim_cached_memory_if_reserved_unused_exceeds(const size_t threshold_bytes) {
+            if (cuda_device_lost())
+                return;
 #if CUDART_VERSION >= 12080
             int device = -1;
             cudaMemPool_t pool = nullptr;
@@ -666,6 +707,7 @@ namespace lfs::core {
             AllocMethod method = AllocMethod::Direct;
             cudaStream_t home_stream = nullptr;
             std::vector<cudaStream_t> extra_streams;
+            bool quarantined = false;
         };
 
         CudaMemoryPool() {
@@ -736,6 +778,9 @@ namespace lfs::core {
         // stream-ordered on home. The block is reusable the moment the GPU passes
         // the edges — no host sync, no deferred retention.
         void free_routed(void* ptr, const AllocationInfo& info) {
+            if (info.quarantined) {
+                return;
+            }
             for (cudaStream_t extra : info.extra_streams) {
                 // The legacy stream is bridged too: a non-blocking home stream has
                 // no implicit ordering against it. Bridging a destroyed capture
@@ -743,7 +788,8 @@ namespace lfs::core {
                 // first, but free must stay best-effort.
                 if (extra == info.home_stream || is_stream_retired(extra))
                     continue;
-                bridgeStreams(extra, info.home_stream);
+                if (!bridgeStreams(extra, info.home_stream))
+                    return; // Quarantine storage with an undrained reader.
             }
 
             switch (info.method) {

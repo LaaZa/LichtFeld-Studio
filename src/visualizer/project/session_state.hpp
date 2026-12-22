@@ -80,6 +80,7 @@ namespace lfs::vis {
             float depth_near = 0.0f;
             float depth_far = kDefaultDepthFilterFar;
             float depth_box_half_width = 0.0f;
+            bool depth_box_auto = false;
             SplitViewPanelId filter_panel = SplitViewPanelId::Left;
             bool restrict_to_selected_nodes = true;
 
@@ -144,6 +145,7 @@ namespace lfs::vis {
             std::optional<std::filesystem::path> environment_map_path = std::nullopt;
             std::vector<std::optional<std::filesystem::path>> ply_sequence_directories;
             std::uint64_t ticket = 0;
+            bool restore_metrics = true;
         };
 
         using GuiSessionRestoreTicket = std::uint64_t;
@@ -189,6 +191,13 @@ namespace lfs::vis {
             [[nodiscard]] bool isCurrent(
                 GuiSessionRestoreTicket ticket) const noexcept {
                 return pending_ticket_ == ticket && ticket != 0;
+            }
+
+            void discardPendingMetrics() {
+                if (pending_) {
+                    pending_->restore_metrics = false;
+                    pending_->chapters.metrics = {};
+                }
             }
 
         private:

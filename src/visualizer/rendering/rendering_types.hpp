@@ -46,6 +46,7 @@ namespace lfs::vis {
     inline constexpr float kDepthFilterMinRange = 0.01f;
     inline constexpr float kDepthFilterMaxDistance = 1000.0f;
     inline constexpr float kDepthFilterMinBoxHalfExtent = 0.05f;
+    inline constexpr float kDefaultDepthFilterGuideHalfWidth = 1.35f;
 
     struct DepthFilterRange {
         float depth_near = 0.0f;
@@ -163,6 +164,83 @@ namespace lfs::vis {
         constexpr float kThreshold = 0.5f * kDepthFilterUnboundedExtent;
         return box_min.x <= -kThreshold && box_min.y <= -kThreshold &&
                box_max.x >= kThreshold && box_max.y >= kThreshold;
+    }
+
+    // Camera-space lateral half-extents for the automatic finite perspective/equirectangular
+    // depth-filter box. Uses the classic 1.35 m reference half-width over normal perspective
+    // distances so adjusting near/far visibly shifts the planes in 3D, clamping smoothly only
+    // when the far face would escape the screen at macro range or collapse to a speck at
+    // extreme distance.
+    [[nodiscard]] inline glm::vec2 depthFilterAutoHalfExtents(const float depth_far,
+                                                              const float panel_aspect,
+                                                              const float full_aspect,
+                                                              const float tan_half_fov) {
+        const float safe_panel_aspect =
+            (std::isfinite(panel_aspect) && panel_aspect > 0.0f) ? std::max(panel_aspect, 0.1f) : 1.0f;
+        const float safe_full_aspect =
+            (std::isfinite(full_aspect) && full_aspect > 0.0f) ? std::max(full_aspect, 0.1f) : safe_panel_aspect;
+        float half_height = std::max(kDefaultDepthFilterGuideHalfWidth / safe_full_aspect,
+                                     kDepthFilterMinBoxHalfExtent);
+        if (std::isfinite(depth_far) && depth_far > 0.0f && std::isfinite(tan_half_fov) && tan_half_fov > 0.0f) {
+            const float far_viewport_half_height = depth_far * tan_half_fov;
+            half_height = std::clamp(half_height,
+                                     0.20f * far_viewport_half_height,
+                                     0.85f * far_viewport_half_height);
+        }
+        constexpr float kPositiveGuideFloor = 1.0e-4f;
+        half_height = std::max(half_height, kPositiveGuideFloor);
+        return {std::max(half_height * safe_panel_aspect, kPositiveGuideFloor), half_height};
+    }
+
+    [[nodiscard]] inline glm::vec2 depthFilterOwnerGuideHalfExtents(const float depth_far,
+                                                                    const float panel_aspect,
+                                                                    const float full_aspect,
+                                                                    const float tan_half_fov) {
+        return depthFilterAutoHalfExtents(depth_far, panel_aspect, full_aspect, tan_half_fov);
+    }
+
+    // Camera-space lateral half-extents for an automatic finite orthographic depth box,
+    // fitting the owner panel's visible world-space frame with a small border inset.
+    [[nodiscard]] inline glm::vec2 depthFilterOrthoAutoHalfExtents(const glm::vec2 panel_size,
+                                                                   const float effective_ortho_scale,
+                                                                   const float inset_px = 3.0f) {
+        constexpr float kPositiveFloor = 1.0e-4f;
+        if (!std::isfinite(effective_ortho_scale) || effective_ortho_scale <= 0.0f ||
+            !std::isfinite(panel_size.x) || !std::isfinite(panel_size.y) ||
+            panel_size.x <= 0.0f || panel_size.y <= 0.0f) {
+            return {kDefaultDepthFilterGuideHalfWidth, kDefaultDepthFilterGuideHalfWidth};
+        }
+        const float usable_w = std::max(panel_size.x - 2.0f * inset_px, 1.0f);
+        const float usable_h = std::max(panel_size.y - 2.0f * inset_px, 1.0f);
+        return {std::max(0.5f * usable_w / effective_ortho_scale, kPositiveFloor),
+                std::max(0.5f * usable_h / effective_ortho_scale, kPositiveFloor)};
+    }
+
+    // Authoritative automatic finite depth-filter volume in the owner camera frame (-Z forward).
+    // The outline wireframe, viewport dimming, and selection filter all consume these exact bounds.
+    [[nodiscard]] inline DepthFilterVolume makeAutoDepthFilterVolume(const float depth_near,
+                                                                     const float depth_far,
+                                                                     const bool orthographic,
+                                                                     const bool equirectangular,
+                                                                     const float focal_length_mm,
+                                                                     const glm::vec2 panel_size,
+                                                                     const float full_aspect,
+                                                                     const float effective_ortho_scale) {
+        const auto range = clampDepthFilterRange(depth_near, depth_far, orthographic && !equirectangular);
+        glm::vec2 half_extents{};
+        if (orthographic && !equirectangular) {
+            half_extents = depthFilterOrthoAutoHalfExtents(panel_size, effective_ortho_scale);
+        } else {
+            const float panel_aspect =
+                (std::isfinite(panel_size.x) && std::isfinite(panel_size.y) && panel_size.y > 0.0f)
+                    ? std::max(panel_size.x / panel_size.y, 0.1f)
+                    : ((std::isfinite(full_aspect) && full_aspect > 0.0f) ? std::max(full_aspect, 0.1f) : 1.0f);
+            const float tan_half_fov =
+                equirectangular ? 0.0f : std::tan(lfs::rendering::focalLengthToVFovRad(focal_length_mm) * 0.5f);
+            half_extents = depthFilterAutoHalfExtents(range.depth_far, panel_aspect, full_aspect, tan_half_fov);
+        }
+        return {.box_min = glm::vec3(-half_extents, -range.depth_far),
+                .box_max = glm::vec3(half_extents, -range.depth_near)};
     }
 
     enum class SplitViewMode {

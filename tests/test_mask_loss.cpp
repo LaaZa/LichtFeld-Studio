@@ -21,13 +21,25 @@
 #include "lfs/kernels/ssim.cuh"
 #include "mask_loss_reference.hpp"
 #include "training/losses/mask_loss.hpp"
+#include "training/mask_policy.hpp"
 #include "training/trainer.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <mutex>
 
 using namespace lfs::core;
+
+namespace lfs::training {
+    struct TrainerMaskPolicyTestAccess {
+        static void set_loader_state(Trainer& t, bool active, bool running) {
+            std::lock_guard lock(t.params_mutex_);
+            t.mask_preprocessing_active_ = active, t.is_running_.store(running, std::memory_order_release);
+        }
+        static void apply_pending(Trainer& t) { t.apply_pending_params_at_safe_point(); }
+    };
+} // namespace lfs::training
 
 class MaskLossTest : public ::testing::Test {
 protected:
@@ -350,6 +362,62 @@ TEST_F(MaskLossTest, MaskOptimizationParameters) {
     EXPECT_FLOAT_EQ(params.mask_threshold, 0.5f);
     EXPECT_FLOAT_EQ(params.mask_opacity_penalty_weight, 1.0f);
     EXPECT_FLOAT_EQ(params.mask_opacity_penalty_power, 2.0f);
+}
+
+TEST(MaskPolicyTest, PolicyFunctionsAndLoaderFreezeContract) {
+    namespace tr = lfs::training;
+    using M = lfs::core::param::MaskMode;
+    using Access = tr::TrainerMaskPolicyTestAccess;
+    EXPECT_FALSE(tr::training_inverts_masks(M::SegmentAndIgnore, true) || tr::training_inverts_masks(M::SegmentAndIgnore, false));
+    EXPECT_TRUE(tr::training_inverts_masks(M::Ignore, true) && tr::training_inverts_masks(M::AlphaConsistent, true));
+    EXPECT_TRUE(!tr::fills_masked_rgb(M::AlphaConsistent) && !tr::fills_masked_rgb(M::None) && tr::fills_masked_rgb(M::Ignore) && tr::fills_masked_rgb(M::Segment) && tr::fills_masked_rgb(M::SegmentAndIgnore));
+    EXPECT_TRUE(!tr::binarizes_mask(M::Ignore, 0.0f) && !tr::binarizes_mask(M::Segment, 0.0f) && tr::binarizes_mask(M::Ignore, 0.5f) && tr::binarizes_mask(M::Segment, 0.25f) && !tr::binarizes_mask(M::SegmentAndIgnore, 0.5f) && !tr::binarizes_mask(M::AlphaConsistent, 0.5f));
+    EXPECT_FLOAT_EQ(tr::ignored_below(M::Ignore, 0.3f), 0.3f);
+    EXPECT_FLOAT_EQ(tr::ignored_below(M::Ignore, 0.0f), 0.5f);
+    EXPECT_FLOAT_EQ(tr::ignored_below(M::SegmentAndIgnore, 0.3f), lfs::core::kMaskIgnoreSegmentThreshold);
+    EXPECT_TRUE(tr::ignored_below(M::Segment, 0.5f) == 0.0f && tr::ignored_below(M::AlphaConsistent, 0.5f) == 0.0f && tr::ignored_below(M::None, 0.5f) == 0.0f);
+
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
+        GTEST_SKIP() << "Requires CUDA";
+    Scene scene;
+    scene.addCamera("camera.png", scene.addCameraGroup("Training", scene.addGroup("Cameras"), 1),
+                    std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 32, 32, 16, 16, Tensor{}, Tensor{}, CameraModelType::PINHOLE, "camera.png", "", "", 32, 32, 0));
+    tr::Trainer trainer(scene);
+    const auto mask_of = [](const auto& o) { return std::tuple{o.mask_mode, o.invert_masks, o.mask_threshold, o.use_alpha_as_mask}; };
+    const auto set_mask = [](auto& o, M m, bool inv, float thr, bool alpha) { std::tie(o.mask_mode, o.invert_masks, o.mask_threshold, o.use_alpha_as_mask) = std::tuple{m, inv, thr, alpha}; };
+    param::TrainingParameters p{.optimization = param::OptimizationParameters::mrnf_defaults()};
+    set_mask(p.optimization, M::Ignore, false, 0.35f, true);
+    trainer.setParams(p);
+    const auto frozen = mask_of(p.optimization);
+
+    Access::set_loader_state(trainer, true, false);
+    set_mask(p.optimization, M::AlphaConsistent, true, 0.75f, false);
+    p.optimization.iterations += 17;
+    trainer.setParams(p);
+    EXPECT_TRUE(mask_of(trainer.getParams().optimization) == frozen && trainer.getParams().optimization.iterations == p.optimization.iterations);
+
+    Access::set_loader_state(trainer, true, true);
+    p = trainer.getParams();
+    set_mask(p.optimization, M::SegmentAndIgnore, true, 0.2f, false);
+    p.optimization.lambda_dssim = 0.31f;
+    trainer.setParams(p);
+    Access::apply_pending(trainer);
+    EXPECT_TRUE(mask_of(trainer.getParams().optimization) == frozen && trainer.getParams().optimization.lambda_dssim == 0.31f);
+
+    p = trainer.getParams();
+    p.optimization.mask_mode = M::None, p.optimization.color_variance_weight = 1.0f, p.optimization.color_variance_warmup_iters = 0;
+    p.optimization.gut = p.optimization.mip_filter = p.optimization.enable_sparsity = false, p.optimization.lambda_dssim = 0.11f;
+    ASSERT_TRUE(p.validate().empty()) << p.validate();
+    trainer.setParams(p);
+    Access::apply_pending(trainer);
+    EXPECT_TRUE(trainer.getParams().optimization.color_variance_weight == 0.0f && trainer.getParams().optimization.lambda_dssim == 0.31f);
+
+    Access::set_loader_state(trainer, false, false);
+    p = trainer.getParams();
+    set_mask(p.optimization, M::SegmentAndIgnore, true, 0.2f, false);
+    trainer.setParams(p);
+    EXPECT_EQ(mask_of(trainer.getParams().optimization), std::tuple(M::SegmentAndIgnore, true, 0.2f, false));
 }
 
 // Integration test: Full segment mode loss

@@ -810,7 +810,7 @@ namespace lfs::io {
             config_.decode_frame_ring_capacity = DECODE_FRAME_RING_CAPACITY;
         }
         config_.decode_frame_ring_capacity = std::clamp<size_t>(
-            config_.decode_frame_ring_capacity, 4, DECODE_FRAME_RING_CAPACITY);
+            config_.decode_frame_ring_capacity, 3, DECODE_FRAME_RING_CAPACITY);
         {
             const auto base = run_spill_base();
             std::error_code ec;
@@ -857,7 +857,7 @@ namespace lfs::io {
             std::lock_guard<std::mutex> lock(adaptive_mutex_);
             adaptive_max_target_ = config_.decode_frame_ring_capacity - 2;
             adaptive_target_ = std::clamp<size_t>(
-                config_.prefetch_count, 2, adaptive_max_target_);
+                config_.prefetch_count, 1, adaptive_max_target_);
         }
 
         ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
@@ -869,7 +869,7 @@ namespace lfs::io {
         decoded_frame_ring_ = std::make_shared<DecodedFrameRing>(
             config_.decode_frame_ring_capacity, &running_);
         current_ring_capacity_ = std::clamp<size_t>(
-            adaptive_target_ + 2, 4, config_.decode_frame_ring_capacity);
+            adaptive_target_ + 2, 3, config_.decode_frame_ring_capacity);
         decoded_frame_ring_->set_capacity(current_ring_capacity_);
         if (nvcodec_available) {
             decode_hwc_workspace_.resize(config_.jpeg_batch_size);
@@ -990,6 +990,20 @@ namespace lfs::io {
     }
 
     void PipelinedImageLoader::prefetch(const std::vector<ImageRequest>& requests) {
+        for (const auto& request : requests) {
+            if ((request.mask_path || request.rgb_mask) &&
+                request.mask_params.sampling == lfs::core::MaskSampling::ThreeClass &&
+                request.mask_params.invert) {
+                throw std::invalid_argument(
+                    "PipelinedImageLoader rejects ThreeClass inversion for sidecar and in-memory masks");
+            }
+            if (request.extract_alpha_as_mask &&
+                request.alpha_mask_params.sampling == lfs::core::MaskSampling::ThreeClass &&
+                request.alpha_mask_params.invert) {
+                throw std::invalid_argument(
+                    "PipelinedImageLoader rejects ThreeClass inversion for alpha masks");
+            }
+        }
         for (const auto& req : requests) {
             if (!running_.load(std::memory_order_acquire)) {
                 return;
@@ -1231,7 +1245,7 @@ namespace lfs::io {
                 return;
             const size_t safe_cap = std::clamp<size_t>(
                 std::max(target, active_outstanding) + 2,
-                4,
+                3,
                 config_.decode_frame_ring_capacity);
             if (safe_cap != current_ring_capacity_) {
                 current_ring_capacity_ = safe_cap;
@@ -1262,7 +1276,7 @@ namespace lfs::io {
             static_cast<size_t>(std::ceil(decode_latency_ema_ms_ /
                                           std::max(0.01, train_latency_ema_ms_))) +
                 2,
-            2,
+            1,
             adaptive_max_target_);
         size_t next = adaptive_target_;
         if (window_dl_wait_ms > 0.05) {
@@ -1582,16 +1596,21 @@ namespace lfs::io {
 
     std::string PipelinedImageLoader::make_mask_cache_key(
         const std::filesystem::path& path,
-        const LoadParams& params) const {
+        const LoadParams& params,
+        const lfs::core::MaskSampling sampling) const {
         if (params.undistort) {
             std::ostringstream key;
             key << lfs::core::path_to_utf8(path) << ":udm4_" << std::hex
                 << undistort_cache_hash(params, config_.use_16bit_color, 0x6d61736bULL);
+            if (sampling == lfs::core::MaskSampling::ThreeClass)
+                key << "_s" << static_cast<int>(sampling);
             return key.str();
         }
         auto key = lfs::core::path_to_utf8(path) +
                    ":mask_rf" + std::to_string(params.resize_factor) +
                    "_mw" + std::to_string(params.max_width);
+        if (sampling == lfs::core::MaskSampling::ThreeClass)
+            key += "_s" + std::to_string(static_cast<int>(sampling));
         return key;
     }
 
@@ -1962,23 +1981,9 @@ namespace lfs::io {
             return {src_w, src_h};
         if (!item.is_mask && item.aux_target_width > 0 && item.aux_target_height > 0)
             return {item.aux_target_width, item.aux_target_height};
-        int target_w = src_w;
-        int target_h = src_h;
-        if (item.params.resize_factor > 1) {
-            target_w = std::max(1, target_w / item.params.resize_factor);
-            target_h = std::max(1, target_h / item.params.resize_factor);
-        }
-        const int max_w = item.params.max_width;
-        if (max_w > 0 && (target_w > max_w || target_h > max_w)) {
-            if (target_w > target_h) {
-                target_h = std::max(1, max_w * target_h / target_w);
-                target_w = max_w;
-            } else {
-                target_w = std::max(1, max_w * target_w / target_h);
-                target_h = max_w;
-            }
-        }
-        return {target_w, target_h};
+        // The RGB decoders size the image with the same rule.
+        return lfs::core::resized_image_dimensions(
+            src_w, src_h, item.params.resize_factor, item.params.max_width);
     }
 
     HostMemorySnapshot PipelinedImageLoader::sample_host_memory_cached() const {
@@ -3029,6 +3034,8 @@ namespace lfs::io {
                 const auto& policy = request.extract_alpha_as_mask ? request.alpha_mask_params : request.mask_params;
                 rgb_key += "_maskfill_" + std::to_string(std::bit_cast<uint32_t>(policy.threshold)) +
                            (policy.invert ? "_inv" : "_normal") + (request.mask_keep_high_band ? "_high" : "_weighted");
+                if (policy.sampling == lfs::core::MaskSampling::ThreeClass)
+                    rgb_key += "_s" + std::to_string(static_cast<int>(policy.sampling));
                 if (request.extract_alpha_as_mask)
                     rgb_key += "_alpha";
                 else if (request.rgb_mask)
@@ -3038,7 +3045,9 @@ namespace lfs::io {
                     rgb_key += "_sidecar_" + lfs::core::path_to_utf8(*request.mask_path);
             }
             if (request.extract_alpha_as_mask) {
-                const auto alpha_key = make_mask_cache_key(request.path, request.params) + (request.alpha_is_transparency ? "_transparency" : "");
+                const auto alpha_key = make_mask_cache_key(
+                                           request.path, request.params, request.alpha_mask_params.sampling) +
+                                       (request.alpha_is_transparency ? "_transparency" : "");
                 const bool gpu_decode = use_nvcodec();
                 auto cached_rgb = gpu_decode ? load_cached_jpeg_blob(rgb_key, request.params) : nullptr;
                 auto cached_alpha = gpu_decode ? load_cached_jpeg_blob(alpha_key, request.params) : nullptr;
@@ -3190,7 +3199,8 @@ namespace lfs::io {
                 mask_result.loader_generation = request.loader_generation;
                 mask_result.path = *request.mask_path;
                 mask_result.params = request.params;
-                mask_result.cache_key = make_mask_cache_key(*request.mask_path, request.params);
+                mask_result.cache_key = make_mask_cache_key(
+                    *request.mask_path, request.params, request.mask_params.sampling);
                 mask_result.is_mask = true;
                 mask_result.mask_params = request.mask_params;
                 mask_result.undistort = request.undistort;
@@ -3271,7 +3281,7 @@ namespace lfs::io {
                 break;
             }
 
-            const size_t batch_limit = std::clamp<size_t>(adaptive_prefetch_target(), 2, 12);
+            const size_t batch_limit = std::clamp<size_t>(adaptive_prefetch_target(), 1, 12);
             while (batch.size() < std::min(config_.jpeg_batch_size, batch_limit)) {
                 if (auto item = hot_queue_.try_pop()) {
                     batch.push_back(std::move(*item));
@@ -3667,13 +3677,20 @@ namespace lfs::io {
                     const cudaStream_t alpha_stream = sidecar_stream;
                     const lfs::core::CUDAStreamGuard stream_guard(alpha_stream);
                     item.params.cuda_stream = alpha_stream;
-                    const MaskedImageFill fill{.alpha = true, .invert = item.alpha_mask_params.invert, .threshold = item.alpha_mask_params.threshold, .keep_high_band = item.mask_keep_high_band};
+                    const MaskedImageFill fill{
+                        .mask = {},
+                        .alpha = true,
+                        .invert = item.alpha_mask_params.invert,
+                        .threshold = item.alpha_mask_params.threshold,
+                        .keep_high_band = item.mask_keep_high_band};
                     const auto rgba = load_rgba_image_cpu_decoded(
                         item.path,
                         item.undistort ? 1 : item.params.resize_factor,
                         item.undistort ? 0 : item.params.max_width,
                         alpha_stream,
-                        config_.use_16bit_color, !item.alpha_is_transparency, item.fill_masked_rgb ? &fill : nullptr);
+                        config_.use_16bit_color, !item.alpha_is_transparency,
+                        item.fill_masked_rgb ? &fill : nullptr,
+                        item.undistort ? lfs::core::MaskSampling::Continuous : item.alpha_mask_params.sampling);
                     const size_t H = rgba.shape()[1];
                     const size_t W = rgba.shape()[2];
                     auto rgb = rgba.slice(0, 0, 3).contiguous();
@@ -3695,7 +3712,8 @@ namespace lfs::io {
                             item.params.max_width);
                         apply_requested_undistort(rgb, item.params);
                         const UndistortSlotGuard slot;
-                        alpha = lfs::core::undistort_mask_area(alpha, scaled, alpha_stream);
+                        alpha = lfs::core::undistort_mask_area(
+                            alpha, scaled, alpha_stream, item.alpha_mask_params.sampling);
                     }
                     apply_requested_sharpen(rgb, item.params);
 
@@ -3723,7 +3741,9 @@ namespace lfs::io {
                         try {
                             write_derived_cache(*nvcodec, rgb, item.cache_key, alpha_stream, item.params);
 
-                            const auto alpha_key = make_mask_cache_key(item.path, item.params) + (item.alpha_is_transparency ? "_transparency" : "");
+                            const auto alpha_key = make_mask_cache_key(
+                                                       item.path, item.params, item.alpha_mask_params.sampling) +
+                                                   (item.alpha_is_transparency ? "_transparency" : "");
                             auto alpha_jpeg = nvcodec->encode_grayscale_to_jpeg2k(alpha, alpha_stream, true, false);
                             put_in_jpeg_cache(alpha_key,
                                               std::make_shared<std::vector<uint8_t>>(std::move(alpha_jpeg)));
@@ -3756,6 +3776,8 @@ namespace lfs::io {
                     bool used_gpu = false;
                     bool float_depth = false;
                     bool share_processed_mask_source = false;
+                    const bool semantic_mask =
+                        item.is_mask && item.mask_params.sampling == lfs::core::MaskSampling::ThreeClass;
                     auto extension = lfs::core::path_to_utf8(item.path.extension());
                     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch) {
                         return static_cast<char>(std::tolower(ch));
@@ -3780,8 +3802,12 @@ namespace lfs::io {
                         if (!is_png && !is_webp) {
                             try {
                                 const NvcodecSlotGuard slot;
-                                const int rf = item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor;
-                                const int mw = item.undistort || item.mask_source_promise ? 0 : item.params.max_width;
+                                const int rf = item.undistort || item.mask_source_promise || semantic_mask
+                                                   ? 1
+                                                   : item.params.resize_factor;
+                                const int mw = item.undistort || item.mask_source_promise || semantic_mask
+                                                   ? 0
+                                                   : item.params.max_width;
                                 const auto fmt = item.is_mask ? DecodeFormat::Mask : DecodeFormat::Grayscale;
                                 if (!item.raw_bytes.empty()) {
                                     aux_tensor = nvcodec->load_image_from_memory_gpu(
@@ -3799,23 +3825,32 @@ namespace lfs::io {
                     if (!used_gpu && item.is_mask) {
                         auto mask_params = item.params;
                         mask_params.cuda_stream = aux_stream;
-                        mask_params.resize_factor = item.undistort || item.mask_source_promise ? 1 : item.params.resize_factor;
-                        mask_params.max_width = item.undistort || item.mask_source_promise ? 0 : item.params.max_width;
+                        mask_params.resize_factor = item.undistort || item.mask_source_promise || semantic_mask
+                                                        ? 1
+                                                        : item.params.resize_factor;
+                        mask_params.max_width = item.undistort || item.mask_source_promise || semantic_mask
+                                                    ? 0
+                                                    : item.params.max_width;
                         aux_tensor = load_mask_image_cpu_decoded(item.path, mask_params).squeeze(0);
                         used_gpu = true;
                     }
-                    if (item.mask_source_promise && used_gpu) {
+                    if ((item.mask_source_promise || semantic_mask) && used_gpu) {
                         if (!aux_tensor.is_valid() || aux_tensor.ndim() != 2)
                             throw std::runtime_error("Mask preprocessing produced an invalid tensor");
                         const int src_h = static_cast<int>(aux_tensor.shape()[0]);
                         const int src_w = static_cast<int>(aux_tensor.shape()[1]);
                         const auto [target_w, target_h] = sidecar_target_size(item, src_w, src_h);
-                        if (target_w != src_w || target_h != src_h) {
-                            item.mask_source_promise->set_value(aux_tensor);
-                            aux_tensor = lfs::core::lanczos_resize_grayscale(aux_tensor, target_h, target_w, 2, aux_stream, true);
+                        // The undistortion warp classifies semantic source samples itself.
+                        if (target_w != src_w || target_h != src_h || (semantic_mask && !item.undistort)) {
+                            if (item.mask_source_promise)
+                                item.mask_source_promise->set_value(aux_tensor);
+                            aux_tensor = lfs::core::lanczos_resize_grayscale(
+                                aux_tensor, target_h, target_w, 2, aux_stream, true,
+                                item.mask_params.sampling);
                         } else if (item.undistort) {
-                            item.mask_source_promise->set_value(aux_tensor);
-                        } else {
+                            if (item.mask_source_promise)
+                                item.mask_source_promise->set_value(aux_tensor);
+                        } else if (item.mask_source_promise) {
                             // The source and processed grids coincide. Share the
                             // final grid after quantization instead of copying it.
                             share_processed_mask_source = true;
@@ -3923,7 +3958,8 @@ namespace lfs::io {
                         const UndistortSlotGuard slot;
                         aux_tensor = item.is_depth
                                          ? lfs::core::undistort_depth_area(aux_tensor, scaled, aux_stream)
-                                         : lfs::core::undistort_mask_area(aux_tensor, scaled, aux_stream);
+                                         : lfs::core::undistort_mask_area(
+                                               aux_tensor, scaled, aux_stream, item.mask_params.sampling);
                     }
 
                     // The first visit must use the same bytes as every cache visit.

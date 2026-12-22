@@ -11,6 +11,7 @@
 #include "instance_sort.cuh"
 #include "kernel_utils.cuh"
 #include "lfs/training/screen_share.cuh"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include "utils.h"
 #include <cooperative_groups.h>
@@ -86,7 +87,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // Single-pass forward preprocess + conservative frustum cull + compact 64-bit
     // decoupled-lookback visibility compaction. Assigns deterministic ascending work_idx
     // with 8-byte lookback tiles (no per-instance prefix scan or dead offset store).
-    template <int ACTIVE_SH_BASES, bool SH_Q16>
+    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
     __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
@@ -131,7 +132,11 @@ namespace fast_lfs::rasterization::kernels::forward {
         const bool mip_filter,
         const float dilation_scale,
         const bool surface_depth,
-        float* __restrict__ max_screen_share) {
+        const bool radial_sort,
+        float* __restrict__ max_screen_share,
+        const NativeLensArg... lens) {
+        static_assert(native_lens_pack_v<NativeLensArg...>);
+        constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         static_assert(config::block_size_preprocess == 256, "single-pass preprocess assumes 256-thread blocks");
         const uint tid = threadIdx.x;
         const uint lane = tid & 31u;
@@ -152,7 +157,16 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float4 w2c_r3 = w2c[2];
 
         const float3 mean3d = active ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
-        const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+        float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+        [[maybe_unused]] float3 cam_point;
+        if constexpr (NATIVE) {
+            cam_point = make_float3(w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
+                                    w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
+                                    depth);
+            // A fisheye culls and orders by ray distance, a distorted perspective by camera z.
+            if (((lens.kind == ProjectionKind::Fisheye) && ...))
+                depth = length(cam_point);
+        }
         if (!isfinite(mean3d.x) || !isfinite(mean3d.y) || !isfinite(mean3d.z) ||
             depth < near_ || depth > far_) {
             active = false;
@@ -193,14 +207,24 @@ namespace fast_lfs::rasterization::kernels::forward {
                 const float j13 = -j11 * tx;
                 const float j22 = fy * inv_depth;
                 const float j23 = -j22 * ty;
-                const float3 jw_r1 = make_float3(
+                float3 jw_r1 = make_float3(
                     j11 * w2c_r1.x + j13 * w2c_r3.x,
                     j11 * w2c_r1.y + j13 * w2c_r3.y,
                     j11 * w2c_r1.z + j13 * w2c_r3.z);
-                const float3 jw_r2 = make_float3(
+                float3 jw_r2 = make_float3(
                     j22 * w2c_r2.x + j23 * w2c_r3.x,
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
+                [[maybe_unused]] native::Projection<float> projection;
+                if constexpr (NATIVE) {
+                    projection = native::project<float>(
+                        lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
+                    if (!projection.valid)
+                        active = false;
+                    mean2d = make_float2(projection.mean_x, projection.mean_y);
+                    jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
+                    jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
+                }
 
                 const float3 clamped_scale = make_float3(
                     fminf(raw_scale.x, config::max_raw_scale),
@@ -282,6 +306,10 @@ namespace fast_lfs::rasterization::kernels::forward {
                         if (det < config::min_cov2d_determinant) {
                             active = false;
                         }
+                        if constexpr (NATIVE) {
+                            if (!isfinite(det))
+                                active = false;
+                        }
                         const float det_rcp = 1.0f / det;
                         output_opacity = mip_filter ? opacity * sqrtf(det_raw * det_rcp) : opacity;
                         if (output_opacity < config::min_alpha_threshold) {
@@ -293,8 +321,17 @@ namespace fast_lfs::rasterization::kernels::forward {
                         const float power_threshold_factor = sqrtf(2.0f * power_threshold);
                         const float extent_x = fmaxf(power_threshold_factor * sqrtf(cov2d.x) - 0.5f, 0.0f);
                         const float extent_y = fmaxf(power_threshold_factor * sqrtf(cov2d.z) - 0.5f, 0.0f);
-                        screen_bounds = compute_screen_tile_bounds(
-                            mean2d, extent_x, extent_y, grid_width, grid_height);
+                        if constexpr (NATIVE) {
+                            if (!native::valid_ellipse_diagonals(cov2d.x, cov2d.z, conic.x, conic.z))
+                                active = false;
+                            screen_bounds = active
+                                                ? compute_screen_tile_bounds<true>(mean2d, extent_x, extent_y,
+                                                                                   min(grid_width, 65535u), min(grid_height, 65535u))
+                                                : make_uint4(0u, 0u, 0u, 0u);
+                        } else {
+                            screen_bounds = compute_screen_tile_bounds(
+                                mean2d, extent_x, extent_y, grid_width, grid_height);
+                        }
                         const uint n_touched_tiles_max =
                             (screen_bounds.y - screen_bounds.x) * (screen_bounds.w - screen_bounds.z);
                         if (n_touched_tiles_max == 0u) {
@@ -302,8 +339,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                         }
 
                         if (__ballot_sync(0xffffffffu, active) != 0u) {
-                            n_touched_tiles = compute_exact_n_touched_tiles(
-                                mean2d, conic, screen_bounds, power_threshold, active);
+                            n_touched_tiles = compute_exact_n_touched_tiles<NATIVE>(
+                                mean2d, conic, screen_bounds, power_threshold, active, lens.tiles...);
                             if (n_touched_tiles == 0u) {
                                 active = false;
                             }
@@ -312,7 +349,12 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
-                                    if (surface_depth) {
+                                    if constexpr (NATIVE) {
+                                        native::SurfacePlane plane;
+                                        if ((!std::is_base_of_v<CenterRadialNativeLens, NativeLensArg> && ...) &&
+                                            surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
+                                            depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
+                                    } else if (surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
                                         const float3 d_local = make_float3(
                                             rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
@@ -485,10 +527,11 @@ namespace fast_lfs::rasterization::kernels::forward {
             static_cast<ushort>(screen_bounds.z),
             static_cast<ushort>(screen_bounds.w));
 
-        const int px_min = max(0, __float2int_rd(mean2d.x - extent_x_full - 0.5f));
-        const int py_min = max(0, __float2int_rd(mean2d.y - extent_y_full - 0.5f));
-        const int px_max = max(px_min, __float2int_ru(mean2d.x + extent_x_full - 0.5f) + 1);
-        const int py_max = max(py_min, __float2int_ru(mean2d.y + extent_y_full - 0.5f) + 1);
+        const auto edge = [](float value) { return NATIVE ? native::clamp_box_edge(value) : value; };
+        const int px_min = max(0, __float2int_rd(edge(mean2d.x - extent_x_full - 0.5f)));
+        const int py_min = max(0, __float2int_rd(edge(mean2d.y - extent_y_full - 0.5f)));
+        const int px_max = max(px_min, __float2int_ru(edge(mean2d.x + extent_x_full - 0.5f)) + 1);
+        const int py_max = max(py_min, __float2int_ru(edge(mean2d.y + extent_y_full - 0.5f)) + 1);
         PackedMeanBBox packed{};
         packed.mean2d = mean2d;
         packed.pixel_bbox = make_ushort4(
@@ -504,7 +547,11 @@ namespace fast_lfs::rasterization::kernels::forward {
             primitive_idx, sh_layout_slots,
             sh_value_bounds, sh_value_n_cells, sh_value_bits);
         projected[work_idx].color = make_float4(sh_color, 0.0f);
-        primitive_depth_keys[work_idx] = depth_sort_key(depth);
+        // Split views of one photograph share its centre, so squared distance to it orders their common
+        // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
+        // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
+        const float3 sort_delta = mean3d - cam_position[0];
+        primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
         primitive_depths[work_idx] = depth;
         if (primitive_depth_planes != nullptr) {
             primitive_depth_planes[work_idx] = depth_plane;
@@ -514,7 +561,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         }
     }
 
-    template <typename Key>
+    template <bool NATIVE, typename Key>
     __device__ __forceinline__ void emit_ellipse_tile_span(
         const uint2 span,
         const uint scan_index,
@@ -525,8 +572,12 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint& write_at,
         const uint write_end,
         Key* __restrict__ instance_keys,
-        uint* __restrict__ instance_primitive_indices) {
+        uint* __restrict__ instance_primitive_indices, NativeLensTiles tiles) {
         for (uint t = span.x; t < span.y && write_at < write_end; t++) {
+            if constexpr (NATIVE) {
+                if (!tiles.active(along_x, scan_index, t))
+                    continue;
+            }
             const uint tile_key = along_x ? (scan_index * grid_width + t) : (t * grid_width + scan_index);
             instance_keys[write_at] = make_instance_key<Key>(tile_key, depth_key);
             instance_primitive_indices[write_at] = primitive_idx;
@@ -537,7 +588,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // Long-tail primitives: 32 lanes cooperate over rows of one source lane
     // at a time. Isolated so the serial emit path does not inherit its
     // register footprint.
-    template <typename Key>
+    template <bool NATIVE, typename Key>
     __device__ __noinline__ void create_instances_coop_warp(
         const bool active,
         const uint n_scan,
@@ -556,7 +607,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint4 diagnostic_bounds,
         Key* __restrict__ instance_keys,
         uint* __restrict__ instance_primitive_indices,
-        FastGSForwardStatus* __restrict__ status) {
+        FastGSForwardStatus* __restrict__ status, NativeLensTiles tiles) {
         const uint lane = threadIdx.x & 31u;
         for (int src = 0; src < 32; ++src) {
             const bool src_active = __shfl_sync(0xffffffffu, static_cast<unsigned>(active), src) != 0u;
@@ -589,14 +640,14 @@ namespace fast_lfs::rasterization::kernels::forward {
                 if (row < src_n_scan) {
                     span = ellipse_touched_tile_span(
                         src_conic, src_radius_sq, src_mean, src_along_x, scan_index, src_cross0, src_cross1);
-                    cnt = tile_span_count(span);
+                    cnt = supported_span_count<NATIVE>(span, src_along_x, scan_index, tiles);
                 }
                 const uint excl = warp_exclusive_scan_uint(cnt);
                 uint write_at = src_write + emitted_unclamped + excl;
                 if (row < src_n_scan) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         span, scan_index, src_along_x, grid_width, src_dkey, src_prim,
-                        write_at, src_write_end, instance_keys, instance_primitive_indices);
+                        write_at, src_write_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 emitted_unclamped += lfs::core::warp_ops::warp_reduce_sum(cnt);
             }
@@ -606,6 +657,12 @@ namespace fast_lfs::rasterization::kernels::forward {
                                         ? src_write_end
                                         : src_write + emitted_unclamped;
                 if (actual != src_write_end) {
+                    if constexpr (NATIVE) {
+                        for (uint slot = actual; slot < src_write_end; ++slot) {
+                            instance_keys[slot] = make_instance_key<Key>(~0u, src_dkey);
+                            instance_primitive_indices[slot] = src_prim;
+                        }
+                    }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,
@@ -621,8 +678,8 @@ namespace fast_lfs::rasterization::kernels::forward {
     }
 
     // based on https://github.com/r4dl/StopThePop-Rasterization/blob/d8cad09919ff49b11be3d693d1e71fa792f559bb/cuda_rasterizer/stopthepop/stopthepop_common.cuh#L325
-    template <typename Key, bool DepthOrdered>
-    __global__ void create_instances_cu(
+    template <typename Key, bool DepthOrdered, bool NATIVE>
+    __device__ __forceinline__ void create_instances(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
@@ -635,7 +692,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         FastGSForwardStatus* __restrict__ status,
         const uint grid_width,
         const uint n_visible,
-        const uint max_instances) {
+        const uint max_instances, NativeLensTiles tiles) {
         uint idx = cg::this_grid().thread_rank();
 
         bool active = idx < n_visible;
@@ -694,11 +751,17 @@ namespace fast_lfs::rasterization::kernels::forward {
         if (__ballot_sync(0xffffffffu, active && !full_box) == 0u) {
             if (active) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 if (current_write_offset != write_offset_end) {
+                    if constexpr (NATIVE) {
+                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
+                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
+                            instance_primitive_indices[slot] = primitive_idx;
+                        }
+                    }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,
@@ -726,20 +789,26 @@ namespace fast_lfs::rasterization::kernels::forward {
             if (active) {
                 if (full_box) {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                        emit_ellipse_tile_span(
+                        emit_ellipse_tile_span<NATIVE>(
                             make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                     }
                 } else {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
                         const uint2 span = ellipse_touched_tile_span(
                             conic, radius_sq, mean2d_shifted, scan_along_x, scan_index, cross0, cross1);
-                        emit_ellipse_tile_span(
+                        emit_ellipse_tile_span<NATIVE>(
                             span, scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                     }
                 }
                 if (current_write_offset != write_offset_end) {
+                    if constexpr (NATIVE) {
+                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
+                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
+                            instance_primitive_indices[slot] = primitive_idx;
+                        }
+                    }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,
@@ -754,11 +823,17 @@ namespace fast_lfs::rasterization::kernels::forward {
         } else {
             if (full_box) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 if (current_write_offset != write_offset_end) {
+                    if constexpr (NATIVE) {
+                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
+                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
+                            instance_primitive_indices[slot] = primitive_idx;
+                        }
+                    }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,
@@ -770,11 +845,53 @@ namespace fast_lfs::rasterization::kernels::forward {
                         current_write_offset);
                 }
             }
-            create_instances_coop_warp(
+            create_instances_coop_warp<NATIVE>(
                 load_ellipse, load_ellipse ? n_scan : 0u, scan0, cross0, cross1, write_offset_end, current_write_offset,
                 primitive_idx, depth_key, scan_along_x, mean2d_shifted, conic, radius_sq,
-                grid_width, diagnostic_bounds, instance_keys, instance_primitive_indices, status);
+                grid_width, diagnostic_bounds, instance_keys, instance_primitive_indices, status, tiles);
         }
+    }
+
+    template <typename Key, bool DepthOrdered>
+    __global__ void create_instances_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const ProjectedRecord* __restrict__ projected,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances) {
+        create_instances<Key, DepthOrdered, false>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, {});
+    }
+
+    template <typename Key, bool DepthOrdered>
+    __global__ void create_instances_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const ProjectedRecord* __restrict__ projected,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances, NativeLensTiles tiles) {
+        create_instances<Key, DepthOrdered, true>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, tiles);
     }
 
     // Per-pixel background: CHW image if given, else solid color, else black.

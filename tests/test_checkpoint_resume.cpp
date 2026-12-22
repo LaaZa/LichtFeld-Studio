@@ -81,6 +81,63 @@ namespace lfs::training {
     };
 
     struct TrainerRetryTestAccess {
+        struct CaptureCase {
+            bool running = true, saving = false, stopping = false, standalone = false, non_layout = false, succeed_replan = false;
+            int requests = 1;
+        };
+        static void exercise_captures(Trainer& trainer, const std::filesystem::path& dir, std::initializer_list<CaptureCase> cases) {
+            std::vector<std::pair<ControlHook, HookContext>> hooks;
+            lfs::event::ScopedHandler listener;
+            for (auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd})
+                listener.subscribe_hook(hook, [&, hook](const HookContext& ctx) { hooks.emplace_back(hook, ctx); });
+            int idx = 0;
+            for (const auto& c : cases) {
+                const auto path = dir / std::format("c{}.licht", idx++);
+                trainer.is_running_ = c.running, trainer.saving_model_ = c.saving, trainer.stop_requested_ = c.stopping;
+                const bool retry = c.running && !c.saving && !c.stopping && !c.standalone && !c.non_layout;
+                for (int i = 0; i < c.requests; ++i) {
+                    const auto id = trainer.request_project_save(path);
+                    ASSERT_TRUE(trainer.prestaged_project_chapters_);
+                    const auto uuid = trainer.prestaged_project_chapters_->snapshot_uuid;
+                    trainer.prestaged_project_chapters_->standalone = c.standalone;
+                    const auto refuse = [&] {
+                        ASSERT_EQ(trainer.requested_project_request_id_, id);
+                        trainer.requested_project_path_.reset(), trainer.requested_project_request_id_.reset();
+                        trainer.prepare_project_snapshot_at_safe_point(0, path, {}, id);
+                        ASSERT_TRUE(trainer.prepared_project_snapshot_);
+                        auto& means = trainer.strategy_->get_model().means();
+                        auto orig = std::exchange(means, c.non_layout ? core::Tensor::zeros({0, 3}, core::Device::CUDA) : means.clone());
+                        trainer.capture_project_snapshot_at_safe_point(0);
+                        means = std::move(orig), trainer.run_save_hooks();
+                    };
+                    refuse();
+                    if (retry) {
+                        const auto p = trainer.get_project_snapshot_metrics();
+                        ASSERT_TRUE(p.request_pending && !p.writer_in_flight && p.last_failed_request_id < id && !p.last_writer_typed_error && hooks.empty() &&
+                                    trainer.prestaged_project_chapters_ && trainer.prestaged_project_chapters_->snapshot_uuid == uuid && trainer.prestaged_project_chapters_->layout_replan_used);
+                        if (c.succeed_replan)
+                            trainer.consume_requested_project_snapshot(0), trainer.wait_for_project_writer();
+                        else
+                            refuse();
+                    }
+                    for (int step = 1; step <= 3; ++step)
+                        trainer.consume_requested_project_snapshot(step);
+                    trainer.run_save_hooks();
+                    const auto m = trainer.get_project_snapshot_metrics();
+                    EXPECT_FALSE(m.writer_in_flight || m.request_pending);
+                    if (c.succeed_replan)
+                        EXPECT_TRUE(m.last_completed_request_id == id && !m.last_writer_typed_error) << m.last_writer_error;
+                    else
+                        ASSERT_TRUE(m.last_failed_request_id == id && m.last_completed_request_id < id && m.last_writer_typed_error &&
+                                    m.last_writer_typed_error->retryability() == (c.non_layout ? Retryability::NotRetryable : Retryability::Retryable) && !std::filesystem::exists(path));
+                    ASSERT_TRUE(hooks.size() == 2u && hooks[0].first == ControlHook::SaveStart && hooks[1].first == ControlHook::SaveEnd &&
+                                hooks[0].second.save->snapshot_id == uuid.to_string() && hooks[1].second.save->snapshot_id == uuid.to_string() && hooks[1].second.save->ok == c.succeed_replan);
+                    hooks.clear();
+                }
+            }
+            trainer.is_running_ = trainer.saving_model_ = trainer.stop_requested_ = false;
+        }
+
         static lfs::core::param::OptimizationParameters runtime_optimization_params(const Trainer& trainer) {
             return trainer.get_runtime_optimization_params();
         }
@@ -2957,6 +3014,8 @@ namespace {
         }
     }
 
+    lfs::core::param::TrainingParameters make_tiny_headless_params(const std::filesystem::path& output_path, int iterations);
+
     class ProjectCheckpointTrainerInstall
         : public ::testing::Test {
     protected:
@@ -2981,6 +3040,24 @@ namespace {
             return condition();
         }
     };
+
+    TEST_F(ProjectCheckpointTrainerInstall, CaptureLayoutReplanBudgetAndTerminalStates) {
+        using namespace lfs::training;
+        const auto run = [](std::initializer_list<TrainerRetryTestAccess::CaptureCase> cases) {
+            lfs::test::licht::TemporaryDirectory temp;
+            auto params = make_tiny_headless_params(temp.path, 1);
+            params.optimization.enable_eval = false;
+            lfs::core::Scene scene;
+            ASSERT_TRUE(loadTrainingDataIntoScene(params, scene) && initializeTrainingModel(params, scene));
+            Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            grant_headless_project_saves(trainer, params);
+            TrainerRetryTestAccess::exercise_captures(trainer, temp.path, cases);
+            trainer.shutdown();
+        };
+        run({{.succeed_replan = true}, {}, {.requests = 2}});
+        run({{.non_layout = true}, {.running = false}, {.saving = true}, {.standalone = true}, {.stopping = true}});
+    }
 
     TEST_F(ProjectCheckpointTrainerInstall, POPSpaMidPhaseSnapshotSurvivesRegularPhaseSave) {
         const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
@@ -3133,6 +3210,39 @@ namespace {
 
         std::error_code ignored;
         std::filesystem::remove_all(output, ignored);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall, SkysphereResumeMatchesFreshSupportAndKeepsResidual) {
+        if (!std::filesystem::is_directory(std::filesystem::path(TEST_DATA_DIR) / "bicycle" / TEST_IMAGES))
+            GTEST_SKIP();
+        for (const bool with_rec : {true, false}) {
+            lfs::test::licht::TemporaryDirectory temp;
+            const auto empty_dir = temp.path / "no_rec", ckpt = temp.path / "sky.resume";
+            std::filesystem::create_directories(empty_dir);
+            auto params = make_tiny_headless_params(temp.path, 2);
+            params.dataset.max_width = 64, params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere, params.optimization.iterations = 2, params.optimization.headless = true;
+            params.optimization.sh_degree = params.optimization.start_refine = params.optimization.stop_refine = 0, params.optimization.max_cap = with_rec ? 1000 : 4096;
+            const auto run_sky = [&](const bool resume) {
+                lfs::core::Scene scene;
+                EXPECT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene) && lfs::training::initializeTrainingModel(params, scene));
+                auto p = params;
+                if (!with_rec)
+                    scene.setInitialPointCloud(nullptr), p.dataset.data_path = empty_dir;
+                if (resume)
+                    p.resume_checkpoint = ckpt, p.cli_iterations_set = true;
+                lfs::training::Trainer trainer(scene);
+                EXPECT_TRUE(trainer.initialize(p) && trainer.train());
+                if (!resume)
+                    EXPECT_TRUE((trainer.get_strategy().get_model().size() < 2048) == with_rec && (!with_rec || trainer.getSkybox()->has_residual_map()) && lfs::training::TrainerBackgroundTestAccess::write_checkpoint(trainer, ckpt, 2));
+                EXPECT_EQ(trainer.getSkybox()->has_sfm_support(), with_rec);
+                std::ostringstream out(std::ios::binary);
+                trainer.getSkybox()->serialize(out), trainer.shutdown();
+                return out.str();
+            };
+            const auto fresh = run_sky(false);
+            EXPECT_EQ(run_sky(true), fresh);
+        }
     }
 
     TEST_F(ProjectCheckpointTrainerInstall,
@@ -6098,6 +6208,34 @@ namespace {
             std::istringstream snap_in(damaged, std::ios::binary);
             EXPECT_FALSE(lfs::training::load_checkpoint_skybox(snap_in, damaged.size(), hdr).has_value());
         }
+    }
+
+    TEST(CheckpointSkyboxTest, OpenSkyVoteWindowRoundTripsAndOlderFilesStartItOver) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints f;
+        const std::vector<int> vis{5, 6, 7, 8}, sky_hits{4, 0, 6, 1}, fg{0, 4, 1, 2};
+        const auto cu = [](const auto& v) { return lfs::core::Tensor::from_vector(v, {4}, lfs::core::Device::CUDA); };
+        auto& votes = f.sky.sky_votes();
+        votes = {.vis = cu(vis), .sky = cu(sky_hits), .fg = cu(fg), .views = 23};
+        const auto bytes = f.write_with(false, BackgroundMode::Skysphere);
+        lfs::training::BackgroundSH restored(0);
+        ASSERT_TRUE(f.load_with(bytes, nullptr, &restored).iteration.has_value() && restored.sky_votes().views == 23 && restored.sky_votes().vis.device() == lfs::core::Device::CUDA &&
+                    restored.sky_votes().vis.cpu().to_vector_int() == vis && restored.sky_votes().sky.cpu().to_vector_int() == sky_hits && restored.sky_votes().fg.cpu().to_vector_int() == fg);
+        auto damaged = bytes;
+        const auto at = damaged.rfind(std::string("VSFL", 4));
+        ASSERT_NE(at, std::string::npos);
+        std::memset(damaged.data() + at + sizeof(uint32_t) + sizeof(uint64_t), 0, sizeof(int32_t));
+        votes = {};
+        const auto without = f.write_with(false, BackgroundMode::Skysphere);
+        EXPECT_LT(without.size(), bytes.size());
+        for (const auto& blob : {damaged, without}) {
+            lfs::training::BackgroundSH sky(0);
+            sky.sky_votes().views = 9;
+            ASSERT_TRUE(f.load_with(blob, nullptr, &sky).iteration.has_value() && sky.step_count() == 7 && sky.sky_votes().views == 0 && !sky.sky_votes().vis.is_valid());
+        }
+        votes = {.vis = lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA, lfs::core::DataType::Int32), .views = 5};
+        votes.sky = votes.fg = votes.vis;
+        EXPECT_EQ(f.write_with(false, BackgroundMode::Skysphere).size(), without.size());
     }
 
     TEST(CheckpointSkyboxTest, RoundTripsFullResolutionResidualMapAndSkyPriorMidAndPreWarmup) {

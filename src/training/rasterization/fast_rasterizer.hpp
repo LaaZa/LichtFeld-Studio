@@ -11,11 +11,14 @@
 #include "core/splat_data.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <rasterization_api.h>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace lfs::training {
     // Forward pass context - holds intermediate buffers needed for backward
@@ -256,6 +259,29 @@ namespace lfs::training {
     [[nodiscard]] fast_lfs::rasterization::FusedAdamSettings make_fastgs_fused_adam_settings(
         const FastGSFusedAdamState& optimizer_fused,
         const FastGSFusedExtraGradients& fused_extra_gradients = {});
+
+    // An unrectified fisheye or thin-prism fisheye camera, or an unrectified pinhole whose OpenCV lens FastGS
+    // projects, renders through its calibrated lens in both rasterizers; undistorted views and plain pinholes
+    // through their pinhole intrinsics.
+    [[nodiscard]] bool renders_through_calibrated_lens(const lfs::core::Camera& camera);
+
+    // The lens FastGS projects the camera through, and the lens domain its rays, sky, supervision and evaluation
+    // share: core::resolve_native_lens, its reason an error naming the camera.
+    [[nodiscard]] std::expected<fast_lfs::rasterization::NativeLens, lfs::Error> resolve_fastgs_lens(
+        const lfs::core::Camera& camera);
+
+    // Source-lens parameters of a resolved native lens at the camera's current intrinsics, for parent::unproject.
+    [[nodiscard]] lfs::core::UndistortParams native_lens_params(const lfs::core::Camera& camera,
+                                                                const fast_lfs::rasterization::NativeLens& lens);
+
+    // Calibrated pixel validity [H, W] UInt8 of a resolved native lens at the camera's current size: 1 where the
+    // pixel centre has a ray below the lens limit.
+    [[nodiscard]] lfs::core::Tensor native_lens_validity(const lfs::core::Camera& camera,
+                                                         const fast_lfs::rasterization::NativeLens& lens,
+                                                         cudaStream_t stream);
+
+    [[nodiscard]] core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
+                                                      cudaStream_t stream, core::DataType dtype = core::DataType::Float32);
 
     // Explicit forward pass - returns render output and context for backward
     // Optional tile parameters for memory-efficient training (tile_width/height=0 means full image)
