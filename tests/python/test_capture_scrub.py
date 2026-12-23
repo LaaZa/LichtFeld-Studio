@@ -402,6 +402,8 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
+    studio.clip_input_colors = {}
     studio.frame_count, studio.duration = 6, 6.0
     studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     studio.clips = [{"start_frame": 0, "frame_count": 3}, {"start_frame": 3, "frame_count": 3}]
@@ -624,6 +626,8 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.input_color, studio.metadata = "auto", {}
+    studio.clip_input_colors = {}
     studio.source_kind = "video"
     studio.frame_count, studio.duration = 9, 9.0
     studio.frame_times = [float(i) for i in range(9)]
@@ -677,7 +681,7 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     panel._poll_transport(studio)
     assert panel._playing
     assert studio.playhead == pytest.approx(6.0)
-    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True)
+    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True, color_transform="original")
 
     # exclude_around_playhead near clip 2 start must stay inside clip 2.
     studio.playhead = 6.2
@@ -1767,8 +1771,10 @@ def test_capture_static_and_frame_erase_clears_rim_and_sam_with_undo(capture_tim
         def set_static_lens_unmask(self, lens, mask):
             spec_calls["static_unmask"].append((lens, mask.arr.copy()))
 
-        def set_frame_mask(self, lens, frame, mask, replaces_static=False):
-            spec_calls["frame_mask"].append((lens, frame, mask.arr.copy()))
+        def set_frame_mask(self, lens, frame, mask, replaces_static=False, unmask=None):
+            spec_calls["frame_mask"].append(
+                (lens, frame, mask.arr.copy(), unmask.arr.copy() if unmask is not None else None)
+            )
 
         def set_frame_mask_path(self, *_a):
             pass
@@ -1845,10 +1851,12 @@ def test_capture_static_and_frame_erase_clears_rim_and_sam_with_undo(capture_tim
     assert ctrl.effective_occluder(0, 2).arr[5, 5] == 255
     spec_calls["frame_mask"].clear()
     ctrl.build_mask_spec()
-    frame1_masks = [m for lens, frame, m in spec_calls["frame_mask"] if lens == 0 and frame == 1]
+    frame1_masks = [(m, u) for lens, frame, m, u in spec_calls["frame_mask"] if lens == 0 and frame == 1]
     assert len(frame1_masks) == 1
-    assert frame1_masks[0][5, 5] == 255  # valid (erased)
-    assert frame1_masks[0][2, 2] == 0    # masked (untouched rim)
+    assert frame1_masks[0][0][5, 5] == 255  # valid (erased)
+    assert frame1_masks[0][0][2, 2] == 0    # masked (untouched rim)
+    assert frame1_masks[0][1] is not None
+    assert frame1_masks[0][1][5, 5] == 255  # per-frame unmask carries the erased pixels
 
 
 def test_capture_timeline_close_tab_syncs_and_recovers(capture_timeline):

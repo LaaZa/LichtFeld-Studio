@@ -81,7 +81,7 @@ def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: fl
 
 def set_depth_filter_panel_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 6.0) -> None:
     """
-    Update selection depth filter enabled/near/far from the GUI while preserving its sizing mode.
+    Update selection depth filter enabled/near/far from the GUI, keeping explicit positive box widths and recovering automatic finite sizing from a 0.0f slab.
     """
 
 def get_depth_filter() -> tuple[bool, float, float]:
@@ -92,6 +92,21 @@ def get_depth_filter() -> tuple[bool, float, float]:
 def get_depth_filter_range() -> tuple[bool, float, float, float]:
     """
     Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). frustum_half_width is 0 for a range across the whole viewport.
+    """
+
+def set_depth_filter_enabled(enabled: bool) -> None:
+    """
+    Enable or disable the selection depth filter, initializing a sane scene-aware range on first enable.
+    """
+
+def get_depth_filter_reference_distance() -> float:
+    """
+    Return the owner viewport's stable scene-scale reference distance for depth filter sliders.
+    """
+
+def is_depth_filter_orthographic() -> bool:
+    """
+    Return whether the selection depth filter's owner panel uses orthographic projection.
     """
 
 def set_crop_filter(enabled: bool) -> None:

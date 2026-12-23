@@ -36,6 +36,8 @@ namespace lfs::slam {
         // Optional immutable CPU payload loader. Fusion retains both returned
         // tensors until their asynchronous uploads complete, including eviction.
         std::function<std::pair<core::Tensor, core::Tensor>()> materialize_depth_normal;
+        // Optional depth-only CPU loader (avoids normal recomputation when only depth is needed).
+        std::function<core::Tensor()> materialize_depth;
         // Optional [H, W] confirmed-sky mask: UInt8 (0 = non-sky / invalid / excluded;
         // binary 0/1 maps 1 -> confirmed sky, [0..255] probability maps >= 242 -> confirmed sky)
         // or Float32 ([0, 1] sky probability, >= 0.95 -> confirmed sky). Must never mark
@@ -91,7 +93,6 @@ namespace lfs::slam {
         int carve_photo_min_contra = 4;
         float carve_photo_contra_ratio = 1.15f;
         glm::vec3 up_hint{0, 0, 0};
-        bool projective_surfels = false;
     };
 
     struct SurfaceConsolidationDiagnostics {
@@ -120,6 +121,7 @@ namespace lfs::slam {
         double cell_side = 0;
         double seconds = 0;
         size_t peak_extra_bytes = 0;
+        std::array<size_t, 4> tsdf_level_points{};
     };
 
     struct DepthFusionResult {
@@ -151,6 +153,12 @@ namespace lfs::slam {
                                  float scene_span, std::stop_token stop,
                                  const SurfaceConsolidationParameters& parameters = {},
                                  std::span<const DepthFusionInput> views = {});
+
+    // Directly reconstruct an adaptive sparse-brick TSDF surface from views without running
+    // downstream point-cloud outlier removal or carving. Used by consolidateDepthSurface when
+    // remove_outliers is enabled and by isolated TSDF unit tests.
+    bool reconstructTsdfSurface(DepthFusionResult& result, std::span<const DepthFusionInput> views,
+                                float scene_span, std::stop_token stop);
 
     struct DepthFusionContributionCache;
     class DepthFusionAccumulator {

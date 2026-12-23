@@ -16,6 +16,7 @@
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "noise_infill.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
@@ -197,6 +198,8 @@ namespace lfs::training {
         // Sparse per-frame PPISP Adam step counts follow in the same length-prefixed framing so
         // older builds (PPISP checkpoint version 2..4) skip them cleanly.
         constexpr uint32_t PPISP_SPARSE_STEPS_TAG = 0x4C465053; // "LFPS"
+        // Actual PPISP vignetting optimizer update count (may lag global step when disabled/re-enabled).
+        constexpr uint32_t PPISP_VIGNETTING_STEPS_TAG = 0x4C465056; // "LFPV"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -290,6 +293,21 @@ namespace lfs::training {
             lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP sparse steps");
             std::istringstream block(std::move(payload), std::ios::binary);
             ppisp.deserialize_sparse_steps(block);
+        }
+
+        void read_ppisp_vignetting_steps_block(std::istream& file, const uint64_t file_size, PPISP& ppisp) {
+            constexpr uint64_t kExpectedBytes = sizeof(uint32_t) * 2 + sizeof(int64_t);
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "PPISP vignetting steps length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            if (bytes != kExpectedBytes)
+                throw std::runtime_error("block length does not match its state");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP vignetting steps");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            ppisp.deserialize_vignetting_steps(block);
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
@@ -727,6 +745,7 @@ namespace lfs::training {
             params_json["optimization"] =
                 params.optimization.to_json();
             params_json["dataset"] = params.dataset.to_json();
+            params_json["antialiased"] = model.is_antialiased();
             if (params.depth_anchor_seed_v1)
                 params_json["depth_anchor_seed_v1"] = *params.depth_anchor_seed_v1;
             if (params.init_path) {
@@ -796,6 +815,10 @@ namespace lfs::training {
             if (ppisp && ppisp->has_sparse_step_state()) {
                 write_trailing_block(destination, PPISP_SPARSE_STEPS_TAG,
                                      [&](std::ostream& os) { ppisp->serialize_sparse_steps(os); });
+            }
+            if (ppisp && ppisp->has_vignetting_step_state()) {
+                write_trailing_block(destination, PPISP_VIGNETTING_STEPS_TAG,
+                                     [&](std::ostream& os) { ppisp->serialize_vignetting_steps(os); });
             }
             const auto end_pos = destination.tellp();
             if (!destination ||
@@ -950,6 +973,7 @@ namespace lfs::training {
             // before POPSpa saved neither that key nor popspa_* settings; current
             // builds save only the popspa_* settings.
             bool saved_admm_sparsity = false;
+            bool saved_antialiased = false;
             if (header.params_json_size > 0) {
                 file.seekg(static_cast<std::streamoff>(header.params_json_offset));
                 std::string params_str(header.params_json_size, '\0');
@@ -963,6 +987,7 @@ namespace lfs::training {
                     saved_admm_sparsity = method != optimization.end() ? *method != "popspa"
                                                                        : !optimization.contains("popspa_target_count");
                 }
+                saved_antialiased = lfs::core::parse_checkpoint_antialiased_json(params_str);
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
@@ -994,6 +1019,8 @@ namespace lfs::training {
 
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
+                const auto saved_dataset_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                const auto saved_images_folder = loaded_params.dataset.images;
 
                 if (!cli_data_path.empty()) {
                     loaded_params.dataset.data_path = cli_data_path;
@@ -1027,6 +1054,22 @@ namespace lfs::training {
                     cli_bg_color_set;
                 lfs::core::param::apply_explicit_training_overrides(
                     loaded_params, loaded_params.overrides);
+                if (!loaded_params.overrides.has_dataset_key("camera_masks")) {
+                    const auto effective_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                    lfs::io::rebase_camera_mask_specs(
+                        loaded_params.dataset.camera_masks, saved_dataset_root, effective_root);
+                    if (!effective_root.empty() && loaded_params.dataset.images != saved_images_folder) {
+                        lfs::io::rebase_camera_mask_specs(
+                            loaded_params.dataset.camera_masks,
+                            effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                            effective_root / lfs::core::utf8_to_path(loaded_params.dataset.images));
+                    }
+                }
+                if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                        loaded_params, loaded_params.overrides.has_optimization_key("mask_mode"));
+                    !cm_error.empty()) {
+                    return std::unexpected(cm_error);
+                }
             } else {
                 loaded_params.depth_anchor_seed_v1.reset();
             }
@@ -1082,6 +1125,7 @@ namespace lfs::training {
                 throw std::runtime_error("Invalid checkpoint: model count does not match header");
             if (loaded_model.get_max_sh_degree() != header.sh_degree)
                 throw std::runtime_error("Invalid checkpoint: model SH degree does not match header");
+            loaded_model.set_antialiased(saved_antialiased);
             const auto splat_finished = std::chrono::steady_clock::now();
 
             auto loaded_strategy_result = StrategyFactory::instance().create(saved_type, loaded_model);
@@ -1289,6 +1333,16 @@ namespace lfs::training {
                     read_ppisp_sparse_steps_block(file, file_size, *loaded_ppisp);
                 } catch (const std::exception& error) {
                     LOG_WARN("PPISP sparse steps checkpoint block is damaged ({}); using fallback step counts",
+                             error.what());
+                }
+            }
+
+            // Optional PPISP vignetting update counter (stored out-of-band so older builds read PPISP v4).
+            if (loaded_ppisp && seek_trailing_block(file, header, file_size, PPISP_VIGNETTING_STEPS_TAG)) {
+                try {
+                    read_ppisp_vignetting_steps_block(file, file_size, *loaded_ppisp);
+                } catch (const std::exception& error) {
+                    LOG_WARN("PPISP vignetting steps checkpoint block is damaged ({}); using fallback step count",
                              error.what());
                 }
             }

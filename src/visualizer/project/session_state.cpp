@@ -706,8 +706,45 @@ namespace lfs::vis::project {
                             ppisp_override_fields());
                     }),
                 vec3_field("background_color", &RenderSettings::background_color),
-                enum_field("environment_mode", &RenderSettings::environment_mode,
-                           0, 2),
+                // Keep legacy environment_mode in [0, 1] so v0.5.4 readers accept projects with
+                // an active skysphere; legacy nightlies that wrote 2 remain readable.
+                custom_field<RenderSettings>(
+                    "environment_mode",
+                    [](const RenderSettings& settings) {
+                        return Json(static_cast<int>(
+                            settings.environment_mode == EnvironmentBackgroundMode::Equirectangular
+                                ? EnvironmentBackgroundMode::Equirectangular
+                                : EnvironmentBackgroundMode::SolidColor));
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view prefix, std::string_view field) {
+                        int value = 0;
+                        if (auto status = assign_required(json, field, value, prefix); !status)
+                            return status;
+                        if (value >= 0 && value <= 2) {
+                            settings.environment_mode = static_cast<EnvironmentBackgroundMode>(value);
+                        } else {
+                            settings.environment_mode = RenderSettings{}.environment_mode;
+                        }
+                        return lfs::Result<void>{};
+                    }),
+                custom_field<RenderSettings>(
+                    "environment_mode_skysphere",
+                    [](const RenderSettings& settings) {
+                        return Json(settings.environment_mode == EnvironmentBackgroundMode::Skysphere);
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view, std::string_view field) {
+                        // Only upgrade when legacy environment_mode is explicitly 0 (SolidColor) so
+                        // an older build switching to Equirectangular (1) or a future out-of-range
+                        // mode while retaining this flag is never overridden on reopen.
+                        if (scalar<bool>(json, field).value_or(false) &&
+                            scalar<int>(json, "environment_mode").value_or(-1) == 0 &&
+                            settings.environment_mode == EnvironmentBackgroundMode::SolidColor) {
+                            settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+                        }
+                        return lfs::Result<void>{};
+                    }),
                 custom_field<RenderSettings>(
                     "environment_reference_uuid",
                     [](const RenderSettings&) { return Json(nullptr); },
@@ -2379,7 +2416,11 @@ namespace lfs::vis::project {
                 const auto current = destination_dom
                                          ? unsupported_value(*destination_dom, *destination_roots[index], setting)
                                          : std::nullopt;
-                if (original && current && setting_text(*original) == setting.value &&
+                const bool changed_to_skysphere =
+                    setting.chapter == "VIEW" && setting.path == "render_settings.environment_mode" &&
+                    destination_dom &&
+                    destination_dom->get<bool>("render_settings.environment_mode_skysphere").value_or(false);
+                if (!changed_to_skysphere && original && current && setting_text(*original) == setting.value &&
                     setting_text(*current) == setting.fallback)
                     (void)restore_unsupported_value(*destination_dom, setting, *original);
             }
@@ -2444,16 +2485,23 @@ namespace lfs::vis::project {
     } // namespace
 
     SessionJson selectionToolProjectStateToJson(const SelectionToolProjectState& state) {
+        const char* depth_box_mode =
+            state.depth_box_auto
+                ? "auto"
+                : (state.depth_box_half_width > 0.0f ? "fixed" : "unbounded");
         return Json{
             {"brush_radius", state.brush_radius},
             {"crop_filter", state.crop_filter},
             {"depth_filter", state.depth_filter},
             // The configured range, kept while the filter is off. A half width
-            // of 0 is a range across the whole viewport.
+            // of 0 is a range across the whole viewport when depth_box_mode is
+            // "unbounded", or automatic finite box sizing when "auto".
             {"depth_near", state.depth_near},
             {"depth_far", state.depth_far},
             {"depth_box_half_width", state.depth_box_half_width},
             {"depth_box_auto", state.depth_box_auto},
+            {"depth_box_mode", depth_box_mode},
+            {"depth_range_configured", state.depth_range_configured},
             {"filter_panel", state.filter_panel == SplitViewPanelId::Right ? "right" : "left"},
             {"restrict_to_selected_nodes", state.restrict_to_selected_nodes},
         };
@@ -2471,10 +2519,22 @@ namespace lfs::vis::project {
             state.depth_near = clamped.depth_near;
             state.depth_far = clamped.depth_far;
         }
+        const auto configured = scalar<bool>(selection_json, "depth_range_configured");
+        state.depth_range_configured =
+            configured.has_value() ? *configured : (depth_near.has_value() && depth_far.has_value());
         state.depth_box_half_width = sanitizeDepthFilterHalfWidth(
             scalar<float>(selection_json, "depth_box_half_width").value_or(0.0f));
-        state.depth_box_auto =
-            scalar<bool>(selection_json, "depth_box_auto").value_or(false);
+        const auto depth_box_mode = scalar<std::string>(selection_json, "depth_box_mode");
+        // Projects without an explicit positive box width restore automatic finite box mode
+        // unless they explicitly recorded depth_box_mode="unbounded" (healing both legacy
+        // pre-depth_box_auto checkpoints and projects re-saved with depth_box_auto=false).
+        if (state.depth_box_half_width > 0.0f) {
+            state.depth_box_auto = false;
+        } else if (depth_box_mode && *depth_box_mode == "unbounded") {
+            state.depth_box_auto = false;
+        } else {
+            state.depth_box_auto = true;
+        }
         const auto filter_panel = scalar<std::string>(selection_json, "filter_panel");
         state.filter_panel =
             (filter_panel && *filter_panel == "right") ? SplitViewPanelId::Right : SplitViewPanelId::Left;
@@ -2494,10 +2554,11 @@ namespace lfs::vis::project {
         // The tool's range is the state and the box is derived from it across the whole
         // viewport. A box is restored as saved only where the tool does not produce it:
         // a finite box an API caller set up, or a volume enabled without the tool.
+        const bool tool_owns_range = tool_state.depth_filter || !saved_settings.depth_filter_enabled;
         const bool box_from_range =
             !tool_state.depth_box_auto &&
             tool_state.depth_box_half_width <= 0.0f &&
-            (tool_state.depth_filter || !saved_settings.depth_filter_enabled);
+            tool_owns_range;
         if (box_from_range) {
             const auto volume = makeDepthFilterVolume(
                 tool_state.depth_near, tool_state.depth_far, saved_settings.orthographic);
@@ -2506,6 +2567,12 @@ namespace lfs::vis::project {
         } else {
             restored.depth_filter_min = saved_settings.depth_filter_min;
             restored.depth_filter_max = saved_settings.depth_filter_max;
+            if (tool_state.depth_box_auto && tool_owns_range) {
+                const auto range = clampDepthFilterRange(
+                    tool_state.depth_near, tool_state.depth_far, saved_settings.orthographic);
+                restored.depth_filter_min.z = -range.depth_far;
+                restored.depth_filter_max.z = -range.depth_near;
+            }
         }
         restored.depth_filter_transform = saved_settings.depth_filter_transform;
         return restored;
@@ -3028,7 +3095,8 @@ namespace lfs::vis::project {
                       .depth_near = selection_tool ? selection_tool->getDepthNear() : 0.0f,
                       .depth_far = selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar,
                       .depth_box_half_width = selection_tool ? selection_tool->getDepthFrustumHalfWidth() : 0.0f,
-                      .depth_box_auto = selection_tool && selection_tool->usesAutoDepthBox(),
+                      .depth_box_auto = !selection_tool || selection_tool->usesAutoDepthBox(),
+                      .depth_range_configured = selection_tool && selection_tool->isDepthRangeConfigured(),
                       .filter_panel = selection_tool ? selection_tool->getFilterPanel() : SplitViewPanelId::Left,
                       .restrict_to_selected_nodes = !selection_tool || selection_tool->restrictToSelectedNodes(),
                   })},
@@ -4310,14 +4378,15 @@ namespace lfs::vis::project {
                         find_required_object(
                             root, "render_settings");
                     // The range is saved on its own and outlives a disabled filter.
+                    // Always apply the parsed range/auto-box mode so projects without
+                    // saved range keys cannot inherit a stale explicit slab from a prior session.
                     const bool has_depth_range =
                         scalar<float>(*selection, "depth_near").has_value() &&
                         scalar<float>(*selection, "depth_far").has_value();
-                    if (has_depth_range) {
-                        selection_tool->restoreDepthFilterRange(
-                            tool_state.depth_near, tool_state.depth_far,
-                            tool_state.depth_box_half_width, tool_state.depth_box_auto);
-                    }
+                    selection_tool->restoreDepthFilterRange(
+                        tool_state.depth_near, tool_state.depth_far,
+                        tool_state.depth_box_half_width, tool_state.depth_box_auto,
+                        tool_state.depth_range_configured);
                     if (render_json != root.end()) {
                         if (auto settings =
                                 renderSettingsFromProjectJson(

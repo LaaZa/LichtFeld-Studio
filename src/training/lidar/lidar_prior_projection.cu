@@ -136,10 +136,12 @@ namespace lfs::training {
             zbuf_u32[idx] = kFltMaxBits;
             accum_w[idx] = 0.0f;
             accum_depth[idx] = 0.0f;
-            accum_nrm_w[idx] = 0.0f;
-            accum_nrm[idx] = 0.0f;
-            accum_nrm[num_pixels + idx] = 0.0f;
-            accum_nrm[2 * num_pixels + idx] = 0.0f;
+            if (accum_nrm_w != nullptr && accum_nrm != nullptr) {
+                accum_nrm_w[idx] = 0.0f;
+                accum_nrm[idx] = 0.0f;
+                accum_nrm[num_pixels + idx] = 0.0f;
+                accum_nrm[2 * num_pixels + idx] = 0.0f;
+            }
         }
 
         template <bool AccumPass, bool Direct>
@@ -300,7 +302,7 @@ namespace lfs::training {
                         const float w = expf(-2.0f * d2_plane * inv_r2) * fmaxf(-denom, 0.1f);
                         atomicAdd(&accum_w[idx], w);
                         atomicAdd(&accum_depth[idx], w * d_val);
-                        if (nrm_conf > 1e-4f) {
+                        if (accum_nrm_w != nullptr && accum_nrm != nullptr && nrm_conf > 1e-4f) {
                             const float wn = w * nrm_conf;
                             atomicAdd(&accum_nrm_w[idx], wn);
                             atomicAdd(&accum_nrm[idx], wn * n_c.x);
@@ -401,9 +403,11 @@ namespace lfs::training {
                     }
                     if (near_jump) {
                         depth_out[idx] = 0.0f;
-                        normal_out[idx] = 0.0f;
-                        normal_out[num_pixels + idx] = 0.0f;
-                        normal_out[2 * num_pixels + idx] = 0.0f;
+                        if (normal_out != nullptr) {
+                            normal_out[idx] = 0.0f;
+                            normal_out[num_pixels + idx] = 0.0f;
+                            normal_out[2 * num_pixels + idx] = 0.0f;
+                        }
                         if (normal_conf_out != nullptr)
                             normal_conf_out[idx] = 0.0f;
                         return;
@@ -411,8 +415,11 @@ namespace lfs::training {
                 }
 
                 depth_out[idx] = accum_depth[idx] / w;
-                const float wn = accum_nrm_w[idx];
-                if (wn > 1e-6f) {
+                if (normal_out == nullptr && normal_conf_out == nullptr) {
+                    return;
+                }
+                const float wn = (accum_nrm_w != nullptr) ? accum_nrm_w[idx] : 0.0f;
+                if (wn > 1e-6f && accum_nrm != nullptr) {
                     const float nx = accum_nrm[idx];
                     const float ny = accum_nrm[num_pixels + idx];
                     const float nz = accum_nrm[2 * num_pixels + idx];
@@ -420,24 +427,30 @@ namespace lfs::training {
                     if (n2 > 1e-12f) {
                         const float norm_n = sqrtf(n2);
                         const float inv = 1.0f / norm_n;
-                        normal_out[idx] = nx * inv;
-                        normal_out[num_pixels + idx] = ny * inv;
-                        normal_out[2 * num_pixels + idx] = nz * inv;
+                        if (normal_out != nullptr) {
+                            normal_out[idx] = nx * inv;
+                            normal_out[num_pixels + idx] = ny * inv;
+                            normal_out[2 * num_pixels + idx] = nz * inv;
+                        }
                         if (normal_conf_out != nullptr)
                             normal_conf_out[idx] = fminf(norm_n / w, 1.0f);
                         return;
                     }
                 }
-                normal_out[idx] = 0.0f;
-                normal_out[num_pixels + idx] = 0.0f;
-                normal_out[2 * num_pixels + idx] = 0.0f;
+                if (normal_out != nullptr) {
+                    normal_out[idx] = 0.0f;
+                    normal_out[num_pixels + idx] = 0.0f;
+                    normal_out[2 * num_pixels + idx] = 0.0f;
+                }
                 if (normal_conf_out != nullptr)
                     normal_conf_out[idx] = 0.0f;
             } else {
                 depth_out[idx] = 0.0f;
-                normal_out[idx] = 0.0f;
-                normal_out[num_pixels + idx] = 0.0f;
-                normal_out[2 * num_pixels + idx] = 0.0f;
+                if (normal_out != nullptr) {
+                    normal_out[idx] = 0.0f;
+                    normal_out[num_pixels + idx] = 0.0f;
+                    normal_out[2 * num_pixels + idx] = 0.0f;
+                }
                 if (normal_conf_out != nullptr)
                     normal_conf_out[idx] = 0.0f;
             }
@@ -905,17 +918,39 @@ namespace lfs::training {
     }
 
     void LidarPriorProjector::ensure_sweep_buffers(const int width, const int height, const cudaStream_t stream) {
-        if (sweep_w_ != width || sweep_h_ != height || !sweep_zbuf_u32_.is_valid()) {
-            const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-            sweep_zbuf_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_zbuf_max_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_zbuf_solid_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
-            sweep_max_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
-            sweep_solid_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
+        const size_t w = static_cast<size_t>(width);
+        const size_t h = static_cast<size_t>(height);
+        const size_t num_pixels = w * h;
+        const auto valid_2d = [&](const core::Tensor& t) {
+            return t.is_valid() && t.ndim() == 2 && t.shape()[0] == h && t.shape()[1] == w;
+        };
+        const bool ready =
+            sweep_w_ == width && sweep_h_ == height &&
+            sweep_zbuf_u32_.is_valid() && sweep_zbuf_u32_.numel() == num_pixels &&
+            sweep_zbuf_max_u32_.is_valid() && sweep_zbuf_max_u32_.numel() == num_pixels &&
+            sweep_zbuf_solid_u32_.is_valid() && sweep_zbuf_solid_u32_.numel() == num_pixels &&
+            valid_2d(sweep_depth_) && valid_2d(sweep_max_depth_) && valid_2d(sweep_solid_depth_);
+        if (!ready) {
+            // Release prior storage first so dimensions and buffers stay coherent on partial OOM.
+            release_sweep_buffers();
+            auto zbuf = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto zbuf_max = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto zbuf_solid = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            auto max_depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            auto solid_depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            if (!zbuf.is_valid() || !zbuf_max.is_valid() || !zbuf_solid.is_valid() ||
+                !depth.is_valid() || !max_depth.is_valid() || !solid_depth.is_valid()) {
+                throw std::bad_alloc();
+            }
+            sweep_zbuf_u32_ = std::move(zbuf);
+            sweep_zbuf_max_u32_ = std::move(zbuf_max);
+            sweep_zbuf_solid_u32_ = std::move(zbuf_solid);
+            sweep_depth_ = std::move(depth);
+            sweep_max_depth_ = std::move(max_depth);
+            sweep_solid_depth_ = std::move(solid_depth);
+            sweep_w_ = width;
+            sweep_h_ = height;
         }
         sweep_zbuf_u32_.set_stream(stream);
         sweep_zbuf_max_u32_.set_stream(stream);
@@ -923,8 +958,43 @@ namespace lfs::training {
         sweep_depth_.set_stream(stream);
         sweep_max_depth_.set_stream(stream);
         sweep_solid_depth_.set_stream(stream);
-        sweep_w_ = width;
-        sweep_h_ = height;
+    }
+
+    void LidarPriorProjector::release_sweep_buffers() {
+        sweep_zbuf_u32_ = {};
+        sweep_zbuf_max_u32_ = {};
+        sweep_zbuf_solid_u32_ = {};
+        sweep_depth_ = {};
+        sweep_max_depth_ = {};
+        sweep_solid_depth_ = {};
+        sweep_w_ = 0;
+        sweep_h_ = 0;
+    }
+
+    void LidarPriorProjector::release_freespace_buffers() {
+        fs_violations_ = {};
+        fs_surface_hit_ = {};
+        fs_occluded_ = {};
+        fs_open_ = {};
+        fs_virt_violations_ = {};
+        fs_lobe_violations_ = {};
+    }
+
+    core::Tensor LidarPriorProjector::borrow_projection_scratch(const size_t offset_floats,
+                                                                const core::TensorShape& shape,
+                                                                cudaStream_t stream) {
+        const size_t needed = shape.elements();
+        if (needed == 0 || !projection_scratch_.is_valid() ||
+            projection_scratch_.dtype() != core::DataType::Float32 ||
+            offset_floats > projection_scratch_.numel() ||
+            needed > projection_scratch_.numel() - offset_floats) {
+            return {};
+        }
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        projection_scratch_.set_stream(stream);
+        auto view = projection_scratch_.slice(0, offset_floats, offset_floats + needed).reshape(shape);
+        view.set_stream(stream);
+        return view;
     }
 
     float* LidarPriorProjector::ensure_work_buffers(const int width, const int height, const cudaStream_t stream) {
@@ -941,36 +1011,53 @@ namespace lfs::training {
     }
 
     void LidarPriorProjector::ensure_freespace_buffers(const size_t num_splats, const cudaStream_t stream) {
-        if (fs_violations_.is_valid() && fs_violations_.numel() == num_splats &&
+        const bool ready =
+            fs_violations_.is_valid() && fs_violations_.numel() == num_splats &&
+            fs_surface_hit_.is_valid() && fs_surface_hit_.numel() == num_splats &&
             fs_occluded_.is_valid() && fs_occluded_.numel() == num_splats &&
             fs_open_.is_valid() && fs_open_.numel() == num_splats &&
             fs_virt_violations_.is_valid() && fs_virt_violations_.numel() == num_splats &&
-            fs_lobe_violations_.is_valid() && fs_lobe_violations_.numel() == num_splats) {
-            return;
+            fs_lobe_violations_.is_valid() && fs_lobe_violations_.numel() == num_splats &&
+            fs_count_dev_.is_valid() && fs_count_dev_.numel() >= 8;
+        if (!ready) {
+            release_freespace_buffers();
+            auto violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto surface_hit = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto occluded = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto open = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto virt_violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto lobe_violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            core::Tensor count_dev =
+                (fs_count_dev_.is_valid() && fs_count_dev_.numel() >= 8)
+                    ? fs_count_dev_
+                    : core::Tensor::zeros({8}, core::Device::CUDA, core::DataType::Int32);
+            if (!violations.is_valid() || !surface_hit.is_valid() || !occluded.is_valid() ||
+                !open.is_valid() || !virt_violations.is_valid() || !lobe_violations.is_valid() ||
+                !count_dev.is_valid()) {
+                throw std::bad_alloc();
+            }
+            fs_violations_ = std::move(violations);
+            fs_surface_hit_ = std::move(surface_hit);
+            fs_occluded_ = std::move(occluded);
+            fs_open_ = std::move(open);
+            fs_virt_violations_ = std::move(virt_violations);
+            fs_lobe_violations_ = std::move(lobe_violations);
+            fs_count_dev_ = std::move(count_dev);
         }
-        fs_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_surface_hit_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_occluded_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_open_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_virt_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_lobe_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
         fs_violations_.set_stream(stream);
         fs_surface_hit_.set_stream(stream);
         fs_occluded_.set_stream(stream);
         fs_open_.set_stream(stream);
         fs_virt_violations_.set_stream(stream);
         fs_lobe_violations_.set_stream(stream);
-        if (!fs_count_dev_.is_valid() || fs_count_dev_.numel() < 8) {
-            fs_count_dev_ = core::Tensor::zeros({8}, core::Device::CUDA, core::DataType::Int32);
-            fs_count_dev_.set_stream(stream);
-        }
+        fs_count_dev_.set_stream(stream);
     }
 
     bool LidarPriorProjector::project(const core::Camera& cam,
                                       const int width,
                                       const int height,
                                       core::Tensor& depth_out,
-                                      core::Tensor& normal_out,
+                                      core::Tensor* normal_out,
                                       cudaStream_t stream,
                                       const int tile_x_offset,
                                       const int tile_y_offset,
@@ -996,15 +1083,19 @@ namespace lfs::training {
         }
         depth_out.set_stream(stream);
 
-        if (!normal_out.is_valid() || normal_out.ndim() != 3 ||
-            normal_out.shape()[0] != 3 ||
-            normal_out.shape()[1] != static_cast<size_t>(height) ||
-            normal_out.shape()[2] != static_cast<size_t>(width)) {
-            normal_out = core::Tensor::empty(
-                {3, static_cast<size_t>(height), static_cast<size_t>(width)},
-                core::Device::CUDA, core::DataType::Float32);
+        float* normal_out_ptr = nullptr;
+        if (normal_out != nullptr) {
+            if (!normal_out->is_valid() || normal_out->ndim() != 3 ||
+                normal_out->shape()[0] != 3 ||
+                normal_out->shape()[1] != static_cast<size_t>(height) ||
+                normal_out->shape()[2] != static_cast<size_t>(width)) {
+                *normal_out = core::Tensor::empty(
+                    {3, static_cast<size_t>(height), static_cast<size_t>(width)},
+                    core::Device::CUDA, core::DataType::Float32);
+            }
+            normal_out->set_stream(stream);
+            normal_out_ptr = normal_out->ptr<float>();
         }
-        normal_out.set_stream(stream);
 
         float* normal_conf_ptr = nullptr;
         if (normal_confidence_out != nullptr) {
@@ -1025,13 +1116,14 @@ namespace lfs::training {
         const auto rays = kernels::cache_camera_rays(cp, stream, tile_x_offset, tile_y_offset, full_width, full_height);
         cp.porous_max_radius = 0.018f;
 
+        const bool want_normals = (normal_out_ptr != nullptr) || (normal_conf_ptr != nullptr);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
         auto* zbuf_ptr = reinterpret_cast<uint32_t*>(scratch);
         auto* accum_w = scratch + num_pixels;
         auto* accum_depth = accum_w + num_pixels;
-        auto* accum_nrm_w = accum_depth + num_pixels;
-        auto* accum_nrm = accum_nrm_w + num_pixels;
+        auto* accum_nrm_w = want_normals ? (accum_depth + num_pixels) : nullptr;
+        auto* accum_nrm = want_normals ? (accum_nrm_w + num_pixels) : nullptr;
 
         clear_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             cp, zbuf_ptr,
@@ -1063,7 +1155,7 @@ namespace lfs::training {
             zbuf_ptr,
             accum_w, accum_depth,
             accum_nrm_w, accum_nrm,
-            depth_out.ptr<float>(), normal_out.ptr<float>(), normal_conf_ptr,
+            depth_out.ptr<float>(), normal_out_ptr, normal_conf_ptr,
             width, height, cp.erosion_px, cp.f_eff, cp.wrap_x);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.finalize");
 

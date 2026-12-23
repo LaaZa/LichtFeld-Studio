@@ -939,15 +939,22 @@ namespace lfs::training {
             if (px < 3 || px + 3 >= cam.width || py < 3 || py + 3 >= cam.height)
                 return;
 
-            const size_t num_pixels = static_cast<size_t>(cam.width) * static_cast<size_t>(cam.height);
-            const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(cam.width) + static_cast<size_t>(px);
+            const size_t W = static_cast<size_t>(cam.width);
+            const size_t num_pixels = W * static_cast<size_t>(cam.height);
+            const size_t pidx = static_cast<size_t>(py) * W + static_cast<size_t>(px);
             if (mask_ptr != nullptr) {
-                if constexpr (MaskU8) {
-                    if (static_cast<const uint8_t*>(mask_ptr)[pidx] < 128u)
-                        return;
-                } else {
-                    if (static_cast<const float*>(mask_ptr)[pidx] < 0.5f)
-                        return;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const size_t row = static_cast<size_t>(py + dy) * W;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const size_t q = row + static_cast<size_t>(px + dx);
+                        if constexpr (MaskU8) {
+                            if (static_cast<const uint8_t*>(mask_ptr)[q] < 128u)
+                                return;
+                        } else {
+                            if (static_cast<const float*>(mask_ptr)[q] < 0.5f)
+                                return;
+                        }
+                    }
                 }
             }
             const float d_v = cam.use_radial_depth ? dist_c : p_c.z;
@@ -994,7 +1001,6 @@ namespace lfs::training {
                 const float db = pb - sb;
                 return (dr * dr + dg * dg + db * db) < (0.06f * 0.06f);
             };
-            const size_t W = static_cast<size_t>(cam.width);
             if (!pixel_matches_sky(pidx) ||
                 !pixel_matches_sky(pidx - 2 * W - 2) || !pixel_matches_sky(pidx - 2 * W + 2) ||
                 !pixel_matches_sky(pidx + 2 * W - 2) || !pixel_matches_sky(pidx + 2 * W + 2)) {
@@ -1399,6 +1405,10 @@ namespace lfs::training {
         core::Tensor behind_cnt;
         core::Tensor orient_votes;
         if (!cameras.empty() && max_views > 0 && max_sweep_dim >= 32) {
+            struct SweepBuffersGuard {
+                LidarPriorProjector* self;
+                ~SweepBuffersGuard() { self->release_sweep_buffers(); }
+            } sweep_guard{this};
             hit_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
             pass_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
             behind_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
@@ -1711,6 +1721,13 @@ namespace lfs::training {
                      num_transient_surfels_ - prev_trans, num_bridge_surfels_);
         }
         return num_transient_surfels_;
+    }
+
+    void LidarPriorProjector::release_transient_evidence() {
+        fine_has_behind_ = {};
+        fine_sky_vis_cnt_ = {};
+        fine_sky_see_through_cnt_ = {};
+        fine_keys_by_vid_ = {};
     }
 
     bool LidarPriorProjector::query_solid_phi(const core::Tensor& points,
@@ -2210,6 +2227,10 @@ namespace lfs::training {
         auto* counts_base = reinterpret_cast<unsigned long long*>(counts_dev.data_ptr());
 
         size_t slot_idx = 0;
+        struct SweepBuffersGuard {
+            LidarPriorProjector* self;
+            ~SweepBuffersGuard() { self->release_sweep_buffers(); }
+        } sweep_guard{this};
         for (const size_t idx : selected) {
             const auto& cam = cameras[idx];
             if (!cam || cam->world_view_transform_ptr() == nullptr)

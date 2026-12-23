@@ -217,6 +217,7 @@ namespace lfs::vis::gui {
                 node.snapshot.world_transform = single.world_transform;
                 node.snapshot.row_count = single.data->size();
                 node.snapshot.active_sh_degree = single.data->get_active_sh_degree();
+                node.snapshot.antialiased = single.data->is_antialiased();
                 node.snapshot.data = std::move(single.data);
                 node.metadata_known = true;
                 request.nodes.clear();
@@ -310,6 +311,7 @@ namespace lfs::vis::gui {
             combined.snapshot.world_transform = merged_transform;
             combined.snapshot.row_count = merged->size();
             combined.snapshot.active_sh_degree = merged->get_active_sh_degree();
+            combined.snapshot.antialiased = merged->is_antialiased();
             combined.snapshot.data = std::shared_ptr<core::SplatData>(std::move(merged));
             combined.metadata_known = true;
             request.nodes.push_back(std::move(combined));
@@ -620,6 +622,7 @@ namespace lfs::vis::gui {
             } else {
                 publication.published_render["environment_mode"] =
                     static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                publication.published_render["environment_mode_skysphere"] = false;
             }
         }
         verifyGalleryProjectCommit(source.source_path, commit_uuid);
@@ -718,8 +721,15 @@ namespace lfs::vis::gui {
         if (request.skybox_sh) {
             // Exposure, rotation, and basis are baked into environment.lfsenv for gallery HDR playback.
             render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::Equirectangular);
+            render["environment_mode_skysphere"] = false;
             render["environment_exposure"] = 0.0;
             render["environment_rotation_degrees"] = 0.0;
+        } else {
+            if (render.contains("environment_mode") && render["environment_mode"].is_number_integer() &&
+                render["environment_mode"].get<int>() == static_cast<int>(EnvironmentBackgroundMode::Skysphere)) {
+                render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+            }
+            render["environment_mode_skysphere"] = false;
         }
         checked(document.edit_view().dom().set_json("render_settings", render));
         auto published_camera =

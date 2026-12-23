@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <core/error.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/nn/models/da3_default.hpp>
 #include <core/tensor.hpp>
@@ -14,6 +15,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <io/capture_range.hpp>
 #include <io/loader.hpp>
+#include <io/video/video_color.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +23,7 @@
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -102,6 +105,7 @@ namespace lfs::slam {
         bool feature_overlap = true;            // Fresh extraction and cross-lens SIFT match on the bounded feature worker.
         size_t pipeline_queue_capacity = 4;     // Decode and feature FIFO slots per stage; 1 is lock-step.
         bool no_dense = false;                  // Skip progressive and EOF depth; tracking and sparse map only.
+        io::video::VideoColorOptions color{};   // Shared input video color conversion policy.
         bool save_camera_images = false;        // Explicit camera-image capture. no_dense clears camera_image_directory unless this is set.
         int feature_extract_width = 0;          // 0 uses processing_width. SIFT downsample; calibration stays at processing_width.
         int sift_octaves = 4;
@@ -130,7 +134,8 @@ namespace lfs::slam {
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
         std::shared_ptr<const CaptureSource> capture_source;  // Reuse the open panorama timeline while its source is unchanged.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
-        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
+        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking for single-lens captures (off by default).
+        bool operator_mask = true;                            // Find and mask the person carrying a dual-fisheye rig before calibration.
         std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
         std::filesystem::path floorplan_path;                 // Optional 2D architectural floorplan PNG for metric localization.
         double floorplan_resolution = 0.01;                   // Meters per floorplan pixel.
@@ -270,7 +275,9 @@ namespace lfs::slam {
         int colmap_model_id = 0;               // Optional per-camera native COLMAP model id (e.g. 5=OPENCV_FISHEYE, 10=THIN_PRISM_FISHEYE).
         std::vector<double> colmap_params;     // Optional per-camera native COLMAP parameters at native resolution.
         int colmap_width = 0, colmap_height = 0;
-        core::Tensor native_valid_mask;         // Optional immutable CPU uint8 [H,W] native-resolution validity mask.
+        core::Tensor native_valid_mask; // Optional immutable CPU uint8 [H,W] native-resolution validity mask.
+        // Optional per-frame layers for source_frame_index, composed over native_valid_mask when it is written.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks;
         bool depth_rectified = false;           // Explicit calibrated perspective input; never infer this from frustum intrinsics.
         unsigned depth_view_index = 0;          // Stable physical lens/direction for depth admission spacing.
         unsigned depth_image_quarter_turns = 0; // Network input only; predictions return to this camera's original pixel/basis convention.
@@ -531,6 +538,7 @@ namespace lfs::slam {
         bool running = false, paused = false;
         SlamPhase phase = SlamPhase::Idle;
         double startup_progress = 0.0;
+        OperatorMaskStatus operator_mask_status = OperatorMaskStatus::Off;
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
@@ -567,6 +575,9 @@ namespace lfs::slam {
         size_t waiting_selected_frames = 0, peak_waiting_selected_frames = 0;
         size_t camera_images_written = 0, preview_ring_retained = 0, depth_views_refreshed = 0;
         size_t decoded_source_frames = 0, hardware_frames = 0, software_frames = 0;
+        size_t color_converted_frames = 0, hw_to_cpu_transfers = 0;
+        double hdr_tonemap_init_seconds = 0.0, hdr_tonemap_seconds = 0.0, hdr_tonemap_readback_seconds = 0.0;
+        std::string color_conversion_backend = "none";
         size_t depth_pending_views = 0, depth_updates = 0, stale_depth_results = 0;
         size_t learned_depth_refinement_attempts = 0, learned_depth_refinement_skipped = 0;
         size_t depth_dependency_version_matches = 0, depth_dependency_version_failures = 0;
@@ -632,6 +643,8 @@ namespace lfs::slam {
         std::filesystem::path source_video_path;
         bool equirectangular = false;
         std::vector<std::filesystem::path> source_video_paths;
+        io::video::VideoColorOptions tracking_color{};
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors;
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
         size_t video_count = 1;
@@ -645,6 +658,12 @@ namespace lfs::slam {
         uint64_t preview_revision_right = 0;
         uint64_t preview_ref_revision_left = 0;
         uint64_t preview_ref_revision_right = 0;
+        uint64_t preview_source_frame_left = 0;
+        uint64_t preview_source_frame_right = 0;
+        bool has_preview_source_frame_left = false;
+        bool has_preview_source_frame_right = false;
+        uint8_t preview_source_lens_left = 0;
+        uint8_t preview_source_lens_right = 1;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
@@ -661,6 +680,9 @@ namespace lfs::slam {
         // Tracking-only rig snapshots share history and copy only the live tail.
         bool separate_camera_history = false;
         std::shared_ptr<const RevisionedBuffer<TrackedCameraPose>> trajectory_history;
+        // Masks and per-clip frame numbering for tracked single-lens frames, which carry no mask of their own.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks;
+        std::vector<SourceFrameClock> source_clocks;
 
         const std::vector<CameraSample>& displayCameras() const {
             return separate_camera_history && keyframe_samples ? keyframe_samples->samples.materialized() : cameras;
@@ -712,6 +734,9 @@ namespace lfs::slam {
         bool binary = true;
         bool undistort = false;
         DatasetExportProgress progress;
+        std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
+        // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
+        std::optional<glm::dmat4> output_transform;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -779,7 +804,8 @@ namespace lfs::slam {
             size_t max_points = 0,
             const DatasetFrameSelectionOptions& frame_selection = {},
             const DatasetExportProgress& progress = {},
-            bool persist_dataset = false) const;
+            bool persist_dataset = false,
+            const std::optional<glm::dmat4>& output_transform = std::nullopt) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;
@@ -791,4 +817,10 @@ namespace lfs::slam {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
+
+    // Validates CLI --camera-mask specifications against the resolved SLAM capture layout and
+    // builds a frozen CaptureMaskSpec snapshot ready for Session::start.
+    [[nodiscard]] lfs::Result<std::shared_ptr<const CaptureMaskSpec>>
+    buildSlamCaptureMasks(const Options& options,
+                          std::span<const core::param::CameraMaskSpec> camera_masks);
 } // namespace lfs::slam

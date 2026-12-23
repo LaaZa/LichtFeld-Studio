@@ -103,10 +103,15 @@ namespace lfs::python {
         // panel's actual camera/layout and the same centralized volume derivation as SelectionTool.
         void configure_depth_filter(vis::RenderSettings& settings, const bool enabled,
                                     const float depth_near, const float depth_far,
-                                    const float frustum_half_width,
+                                    const std::optional<float> frustum_half_width,
                                     const vis::SplitViewPanelId filter_panel = vis::SplitViewPanelId::Left) {
             float aspect = 1.0f;
             float panel_width_fraction = 1.0f;
+            glm::vec2 panel_size{0.0f, 0.0f};
+            bool orthographic = settings.orthographic;
+            bool equirectangular = settings.equirectangular;
+            float effective_ortho_scale = settings.ortho_scale;
+            float home_distance = vis::kDefaultDepthFilterHomeDistance;
             std::optional<glm::mat3> owner_rotation;
             std::optional<glm::vec3> owner_translation;
 
@@ -114,14 +119,30 @@ namespace lfs::python {
                 if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
                     const auto vp_pos = gm->getViewportPos();
                     const auto vp_size = gm->getViewportSize();
+                    panel_size = {vp_size.x, vp_size.y};
                     const auto& primary_viewport = gm->getViewer()->getViewport();
+                    effective_ortho_scale = primary_viewport.effectiveOrthoScale(settings.ortho_scale);
+                    home_distance = glm::length(primary_viewport.camera.home_pivot - primary_viewport.camera.home_t);
                     std::tie(aspect, panel_width_fraction) = rm->resolveDepthFilterBoxLayout(
                         primary_viewport, {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y}, filter_panel);
                     if (const auto panel_info = rm->resolveViewerPanel(
                             primary_viewport, {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y},
                             std::nullopt, filter_panel)) {
-                        owner_rotation = panel_info->viewport->getRotationMatrix();
-                        owner_translation = panel_info->viewport->getTranslation();
+                        panel_size = {panel_info->width, panel_info->height};
+                        equirectangular = panel_info->equirectangular;
+                        if (panel_info->viewport) {
+                            effective_ortho_scale = panel_info->viewport->effectiveOrthoScale(settings.ortho_scale);
+                            home_distance = glm::length(
+                                panel_info->viewport->camera.home_pivot - panel_info->viewport->camera.home_t);
+                        }
+                        if (const auto& frame = panel_info->sampling_frame; frame) {
+                            orthographic = frame->orthographic;
+                            owner_rotation = frame->rotation;
+                            owner_translation = frame->translation;
+                        } else if (panel_info->viewport) {
+                            owner_rotation = panel_info->viewport->getRotationMatrix();
+                            owner_translation = panel_info->viewport->getTranslation();
+                        }
                     }
                 }
             }
@@ -135,6 +156,8 @@ namespace lfs::python {
                             filter_panel == vis::SplitViewPanelId::Right ? (1.0f - split_pos) : split_pos;
                     }
                     if (view_info->height > 0 && view_info->width > 0) {
+                        panel_size = {static_cast<float>(view_info->width),
+                                      static_cast<float>(view_info->height)};
                         const float full_width =
                             panel_width_fraction > 1e-4f
                                 ? static_cast<float>(view_info->width) / panel_width_fraction
@@ -154,8 +177,12 @@ namespace lfs::python {
                 }
             }
 
-            const auto volume = vis::makeDepthFilterVolume(
-                depth_near, depth_far, settings.orthographic, frustum_half_width, aspect, panel_width_fraction);
+            const auto volume = frustum_half_width.has_value()
+                                    ? vis::makeDepthFilterVolume(depth_near, depth_far, orthographic,
+                                                                 *frustum_half_width, aspect, panel_width_fraction)
+                                    : vis::makeAutoDepthFilterVolume(depth_near, depth_far, orthographic,
+                                                                     equirectangular, panel_size, aspect,
+                                                                     effective_ortho_scale, home_distance);
 
             settings.depth_filter_enabled = enabled;
             settings.depth_filter_panel = filter_panel;
@@ -199,8 +226,13 @@ namespace lfs::python {
             if (!tool || !tool->isEnabled()) {
                 if (auto* const rm = get_rm()) {
                     auto settings = rm->getSettings();
-                    const float width =
-                        tool ? tool->getDepthFrustumHalfWidth() : depth_filter_half_width(settings);
+                    const std::optional<float> width =
+                        tool ? (tool->usesAutoDepthBox()
+                                    ? std::nullopt
+                                    : std::optional<float>(tool->getDepthFrustumHalfWidth()))
+                             : (vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)
+                                    ? std::nullopt
+                                    : std::optional<float>(depth_filter_half_width(settings)));
                     configure_depth_filter(
                         settings, enabled, depth_near, depth_far, width,
                         tool ? tool->getFilterPanel() : settings.depth_filter_panel);
@@ -224,7 +256,7 @@ namespace lfs::python {
                 if (auto* const rm = get_rm()) {
                     auto settings = rm->getSettings();
                     configure_depth_filter(
-                        settings, enabled, depth_near, depth_far, frustum_half_width,
+                        settings, enabled, depth_near, depth_far, std::optional<float>(frustum_half_width),
                         tool ? tool->getFilterPanel() : settings.depth_filter_panel);
                     rm->updateSettings(settings);
                     rm->markDirty(vis::DirtyFlag::SELECTION, vis::FrameReason::Selection);
@@ -481,7 +513,7 @@ namespace lfs::python {
             "set_depth_filter_panel_range", [](bool enabled, float depth_near, float depth_far) {
                 apply_python_depth_filter_panel_range(enabled, depth_near, depth_far);
             },
-            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 6.0f, "Update selection depth filter enabled/near/far from the GUI while preserving its sizing mode.");
+            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 6.0f, "Update selection depth filter enabled/near/far from the GUI, keeping explicit positive box widths and recovering automatic finite sizing from a 0.0f slab.");
 
         sel.def(
             "get_depth_filter", []() -> std::tuple<bool, float, float> {
@@ -498,6 +530,76 @@ namespace lfs::python {
             },
             "Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). "
             "frustum_half_width is 0 for a range across the whole viewport.");
+
+        sel.def(
+            "set_depth_filter_enabled", [](bool enabled) {
+                if (auto* const tool = get_selection_tool()) {
+                    const bool was_tool_enabled = tool->isDepthFilterEnabled();
+                    const auto* const rm = get_rm();
+                    const bool was_render_enabled = rm && rm->getSettings().depth_filter_enabled;
+                    if (enabled && was_render_enabled && (!tool->isEnabled() || was_tool_enabled)) {
+                        return;
+                    }
+                    if (enabled && !was_tool_enabled) {
+                        tool->toggleDepthFilter();
+                    } else {
+                        tool->setDepthFilterEnabled(enabled);
+                    }
+                    if (!tool->isEnabled() || was_render_enabled != enabled) {
+                        tool->syncDepthFilterToRenderSettings();
+                    }
+                    lfs::python::markProjectSessionChapterCommitted("VIEW");
+                    return;
+                }
+                const auto [was_enabled, depth_near, depth_far, half_width] = read_python_depth_filter_range();
+                (void)was_enabled;
+                apply_python_depth_filter(enabled, depth_near, depth_far, half_width);
+            },
+            nb::arg("enabled"), "Enable or disable the selection depth filter, initializing a sane scene-aware range on first enable.");
+
+        sel.def(
+            "get_depth_filter_reference_distance", []() -> float {
+                if (const auto* const tool = get_selection_tool()) {
+                    return tool->getDepthFilterReferenceDistance();
+                }
+                if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
+                    const auto& vp = gm->getViewer()->getViewport();
+                    float ref_dist = glm::length(vp.camera.home_pivot - vp.camera.home_t);
+                    if (!std::isfinite(ref_dist) || ref_dist <= 1.0e-4f) {
+                        ref_dist = glm::length(vp.camera.pivot - vp.camera.t);
+                    }
+                    if (std::isfinite(ref_dist) && ref_dist > 1.0e-4f) {
+                        return std::clamp(ref_dist, 0.02f, 500.0f);
+                    }
+                }
+                return vis::kDefaultDepthFilterHomeDistance;
+            },
+            "Return the owner viewport's stable scene-scale reference distance for depth filter sliders.");
+
+        sel.def(
+            "is_depth_filter_orthographic", []() -> bool {
+                if (const auto* const tool = get_selection_tool()) {
+                    return tool->isDepthFilterOrthographic();
+                }
+                const auto* const rm = get_rm();
+                if (!rm) {
+                    return false;
+                }
+                const auto settings = rm->getSettings();
+                if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
+                    const auto vp_pos = gm->getViewportPos();
+                    const auto vp_size = gm->getViewportSize();
+                    if (const auto panel_info = rm->resolveViewerPanel(
+                            gm->getViewer()->getViewport(),
+                            {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y},
+                            std::nullopt, settings.depth_filter_panel);
+                        panel_info && panel_info->sampling_frame) {
+                        return panel_info->sampling_frame->orthographic;
+                    }
+                }
+                return settings.orthographic && !settings.equirectangular;
+            },
+            "Return whether the selection depth filter's owner panel uses orthographic projection.");
 
         // ─────────────────────────────────────────────────────────────────────
         // CROP FILTER

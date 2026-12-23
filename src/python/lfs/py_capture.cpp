@@ -7,7 +7,10 @@
 #include "core/path_utils.hpp"
 #include "io/capture_range.hpp"
 #include "io/tersus_capture_io.hpp"
+#include "io/video/log_luts.hpp"
+#include "io/video/video_color.hpp"
 #include "py_tensor.hpp"
+#include "py_video_color.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
@@ -15,6 +18,7 @@
 #include <core/nn/ops.hpp>
 
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -93,7 +97,9 @@ namespace lfs::python {
             const bool keep_subject,
             const int preview_mask_size,
             const std::string& cache_dir,
-            const std::optional<int> reviewed_border_offset) {
+            const std::optional<int> reviewed_border_offset,
+            const std::optional<bool> convert_hdr_to_sdr,
+            const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
             if (!source)
                 throw std::invalid_argument("mask_range: source must not be None");
             slam::CaptureMaskRangeRequest req;
@@ -115,9 +121,25 @@ namespace lfs::python {
             req.preview_mask_size = preview_mask_size;
             if (!cache_dir.empty())
                 req.cache_dir = core::utf8_to_path(cache_dir);
+            req.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
 
             nb::gil_scoped_release release;
             return source->maskRange(range, std::move(req));
+        }
+
+        std::shared_ptr<slam::CaptureOperatorMaskJob> launchOperatorMask(
+            const std::shared_ptr<slam::CaptureSource>& source,
+            const io::CaptureRange& range,
+            const double fps,
+            const std::optional<bool> convert_hdr_to_sdr,
+            const std::string& color_transform,
+            const ClipColorTransforms& clip_color_transforms) {
+            if (!source)
+                throw std::invalid_argument("find_operator_masks: source must not be None");
+            const auto color = resolveOptionalPythonVideoColorOptions(
+                convert_hdr_to_sdr, color_transform, clip_color_transforms);
+            nb::gil_scoped_release release;
+            return source->findOperatorMasks(range, fps, color);
         }
     } // namespace
 
@@ -240,6 +262,8 @@ namespace lfs::python {
                         spec.static_lens_unmask_mask[lens] = {};
                     if (lens < spec.external_static_lens_valid_mask.size())
                         spec.external_static_lens_valid_mask[lens] = {};
+                    if (lens < spec.extra_external_static_lens_masks.size())
+                        spec.extra_external_static_lens_masks[lens].clear();
                 },
                 nb::arg("lens"))
             .def(
@@ -287,18 +311,20 @@ namespace lfs::python {
             .def(
                 "set_frame_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask,
-                   const bool replaces_static) {
+                   const bool replaces_static, const std::optional<PyTensor>& unmask) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
+                    auto norm_unmask = unmask ? slam::normalizeBinaryMaskU8(unmask->tensor()) : core::Tensor{};
                     if (norm.is_valid())
                         spec.frame_valid_masks[lens][frame_index] = {
-                            std::move(norm), replaces_static, replaces_static, true};
+                            std::move(norm), replaces_static, replaces_static, true, std::move(norm_unmask)};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
                 nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"), nb::arg("replaces_static") = false,
+                nb::arg("unmask") = nb::none(),
                 "Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "set_frame_mask_path",
@@ -332,6 +358,16 @@ namespace lfs::python {
                 },
                 nb::arg("job"),
                 "Copy all tracked per-frame preview masks and native mask paths from a CaptureMaskRangeJob.")
+            .def(
+                "merge_operator_job",
+                [](slam::CaptureMaskSpec& spec, const std::shared_ptr<slam::CaptureOperatorMaskJob>& job) {
+                    if (job)
+                        job->populateMaskSpec(spec);
+                },
+                nb::arg("job"),
+                "Copy automatic operator masks from a completed CaptureOperatorMaskJob.")
+            .def_prop_ro("has_automatic_masks", &slam::CaptureMaskSpec::hasAutomaticMasks)
+            .def_rw("automatic_masks_partial", &slam::CaptureMaskSpec::automatic_masks_partial)
             .def_prop_ro("has_external_masks", &slam::CaptureMaskSpec::hasExternalMasks)
             .def(
                 "frame_mask_count",
@@ -395,6 +431,48 @@ namespace lfs::python {
             .def("mask_count", [](const slam::CaptureMaskRangeJob& job) { return job.allMaskPaths().size(); })
             .def("populate_mask_spec", &slam::CaptureMaskRangeJob::populateMaskSpec, nb::arg("spec"));
 
+        nb::class_<slam::CaptureOperatorMaskJob>(
+            m, "CaptureOperatorMaskJob",
+            "Async automatic camera-operator detection and tracking job for dual-fisheye video CaptureSources.")
+            .def("cancel", &slam::CaptureOperatorMaskJob::cancel)
+            .def("wait", &slam::CaptureOperatorMaskJob::wait, nb::call_guard<nb::gil_scoped_release>())
+            .def("status", [](const slam::CaptureOperatorMaskJob& job) {
+                const auto st = job.status();
+                nb::dict d;
+                d["running"] = st.running;
+                d["done"] = st.done;
+                d["cancelled"] = st.cancelled;
+                d["phase"] = st.phase;
+                d["completed"] = st.completed;
+                d["total"] = st.total;
+                d["clip_index"] = st.clip_index;
+                d["clip_count"] = st.clip_count;
+                d["lens"] = st.lens;
+                d["source_frame"] = st.source_frame;
+                d["progress"] = st.progress;
+                d["wall_seconds"] = st.wall_seconds;
+                d["operator_status"] = std::string(slam::operatorMaskStatusName(st.operator_status));
+                d["error"] = st.error;
+                return d;
+            })
+            .def("live_preview", [](const slam::CaptureOperatorMaskJob& job) {
+                auto p = job.livePreview();
+                nb::object left = p.left.is_valid() ? nb::cast(PyTensor(std::move(p.left))) : nb::none();
+                nb::object right = p.right.is_valid() ? nb::cast(PyTensor(std::move(p.right))) : nb::none();
+                nb::object mleft = p.mask_left.is_valid() ? nb::cast(PyTensor(std::move(p.mask_left))) : nb::none();
+                nb::object mright = p.mask_right.is_valid() ? nb::cast(PyTensor(std::move(p.mask_right))) : nb::none();
+                return nb::make_tuple(left, right, mleft, mright, p.revision);
+            })
+            .def("preview_mask", [](const slam::CaptureOperatorMaskJob& job, const size_t lens, const uint64_t source_frame, const int width, const int height) -> nb::object {
+                    auto t = job.previewMask(lens, source_frame, width, height);
+                    return t.is_valid() ? nb::cast(PyTensor(std::move(t))) : nb::none(); }, nb::arg("lens"), nb::arg("source_frame"), nb::arg("width") = 364, nb::arg("height") = 364)
+            .def("masked_fraction", &slam::CaptureOperatorMaskJob::maskedFraction, nb::arg("lens"))
+            .def("frame_count", &slam::CaptureOperatorMaskJob::frameCount, nb::arg("lens"))
+            .def("masked_pair_count", &slam::CaptureOperatorMaskJob::maskedPairCount)
+            .def("masked_frame_indices", &slam::CaptureOperatorMaskJob::maskedFrameIndices, nb::arg("lens"))
+            .def("coverage", &slam::CaptureOperatorMaskJob::coverage, nb::arg("lens"))
+            .def("populate_mask_spec", &slam::CaptureOperatorMaskJob::populateMaskSpec, nb::arg("spec"));
+
         nb::class_<slam::CaptureSource>(
             m, "CaptureSource",
             "Unified random-access capture source over MCAP, video, dual-fisheye recordings, and image folders.")
@@ -438,7 +516,9 @@ namespace lfs::python {
                     d["size_bytes"] = c.size_bytes;
                     d["color"] = c.preview.color;
                     d["hdr_type"] = c.preview.hdr_type;
+                    d["hdr_to_sdr_supported"] = c.preview.hdr_to_sdr_supported;
                     d["assumed_sdr"] = c.preview.assumed_sdr;
+                    d["log_profile"] = c.preview.log_profile;
                     d["projection"] = c.preview.projection;
                     d["projection_calibrated"] = bool(c.preview.calibration);
                     out.append(d);
@@ -480,13 +560,33 @@ namespace lfs::python {
                         data = s.readEncoded(lens, frame_index);
                     }
                     return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size()); }, nb::arg("lens"), nb::arg("frame_index"))
-            .def("read_preview", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index, const int max_dim) -> nb::object {
+            .def("set_color_options", [](slam::CaptureSource& s, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
+                    const auto options = resolvePythonVideoColorOptions(
+                        convert_hdr_to_sdr, color_transform, io::video::VideoColorMode::HdrToSdr, clip_color_transforms);
+                    nb::gil_scoped_release release;
+                    s.setColorOptions(options); }, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, "Set the input color conversion used by previews, exports and mask tracking: 'auto', 'original', "
+                                                                                                                                                                                                                                                                                                                                                                "'hdr_to_sdr', 'builtin:<id>' (see log_profiles()) or the path of a 3D .cube LUT. "
+                                                                                                                                                                                                                                                                                                                                                                "clip_color_transforms maps the paths of individual videos to their own conversion.")
+            .def("color_options", [](const slam::CaptureSource& s) {
+                const auto options = s.colorOptions();
+                nb::dict d;
+                d["mode"] = std::string(io::video::videoColorModeName(options.mode));
+                d["color_transform"] = io::video::videoColorSpec(options);
+                ClipColorTransforms clips;
+                for (const auto& [path, color] : options.per_path_overrides)
+                    clips.emplace(core::path_to_utf8(path), io::video::videoColorSpec(color));
+                d["clip_color_transforms"] = clips;
+                d["convert_hdr_to_sdr"] = options.mode == io::video::VideoColorMode::HdrToSdr ||
+                                          options.mode == io::video::VideoColorMode::Auto;
+                return d; })
+            .def("read_preview", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index, const int max_dim, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) -> nb::object {
+                    const auto color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     core::Tensor img;
                     {
                         nb::gil_scoped_release release;
-                        img = s.readPreview(lens, frame_index, max_dim);
+                        img = s.readPreview(lens, frame_index, max_dim, color);
                     }
-                    return img.is_valid() ? nb::cast(PyTensor(std::move(img))) : nb::none(); }, nb::arg("lens"), nb::arg("frame_index"), nb::arg("max_dim") = 364)
+                    return img.is_valid() ? nb::cast(PyTensor(std::move(img))) : nb::none(); }, nb::arg("lens"), nb::arg("frame_index"), nb::arg("max_dim") = 364, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("odometry", [](const slam::CaptureSource& s) -> nb::object {
                 const auto& od = s.odometry();
                 if (!od)
@@ -513,17 +613,19 @@ namespace lfs::python {
                     nb::gil_scoped_release release;
                     return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
             .def("select_frames", &slam::CaptureSource::selectFrames, nb::arg("range"), nb::arg("lens") = size_t(0), nb::call_guard<nb::gil_scoped_release>())
-            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality) {
+            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
+                    const auto color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     slam::CaptureExportResult res;
                     {
                         nb::gil_scoped_release release;
-                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality);
+                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality, {}, {}, color);
                     }
                     nb::dict d;
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
-                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95)
-            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt);
+                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+            .def("find_operator_masks", &launchOperatorMask, nb::arg("range"), nb::arg("fps") = 30.0, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{});
 
         m.def(
             "open",
@@ -566,8 +668,14 @@ namespace lfs::python {
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
               nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
-              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt,
+              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(),
+              nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{},
               "Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.");
+
+        m.def("find_operator_masks", &launchOperatorMask, nb::arg("source"), nb::arg("range"),
+              nb::arg("fps") = 30.0, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(),
+              nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{},
+              "Run automatic camera-operator detection and tracking on a dual-fisheye video CaptureSource.");
 
         m.def(
             "load_binary_pcd",
@@ -852,6 +960,30 @@ namespace lfs::python {
             nb::arg("times_s"), nb::arg("speeds_mps"), nb::arg("at_rest_spans"),
             nb::arg("vmax"), nb::arg("dp_scale") = 1.0f,
             "Render the SLAM Speed / Motion timeline lane in native C++.");
+
+        m.def(
+            "hdr_to_sdr_runtime_available",
+            []() {
+                nb::gil_scoped_release release;
+                return io::video::isHdrTonemapRuntimeAvailable();
+            },
+            "Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.");
+
+        m.def(
+            "log_profiles",
+            []() {
+                nb::list out;
+                for (const auto& profile : io::video::logProfiles()) {
+                    nb::dict d;
+                    d["id"] = std::string(profile.id);
+                    d["name"] = std::string(profile.name);
+                    d["approximate"] = profile.approximate;
+                    out.append(d);
+                }
+                return out;
+            },
+            "Built-in camera Log conversions, usable as color_transform='builtin:<id>'. "
+            "'approximate' marks an encoding whose vendor publishes no curve.");
 
         m.def(
             "render_slam_fit_lane",

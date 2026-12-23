@@ -2,7 +2,11 @@
 #include "../components/calibration_correction.hpp"
 #include "core/cuda_error.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/tensor/internal/cuda_event_pool.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/stream_lifetime.hpp"
 #include "kernel_stream.hpp"
+#include "lfs/kernels/float_image_view.hpp"
 #include "lfs/kernels/ssim.cuh"
 #include "normal_loss.hpp"
 #include "parent_projection.cuh"
@@ -109,6 +113,7 @@ namespace lfs::training {
             return b + .5f * f * ((c - a) + f * ((2 * a - 5 * b + 4 * c - d) + f * (3 * (b - c) + d - a)));
         }
         struct Maps {
+            uint8_t* out_valid;
             const void* mask;
             void* out_mask;
             bool mask_float;
@@ -145,7 +150,7 @@ namespace lfs::training {
             return fminf(fmaxf(value, low), high);
         }
         template <bool Mapped, class Pixel>
-        __global__ void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
+        __global__ void sample(Tile t, const Pixel* src, kernels::FloatImageView render, const float2* row, float* output, Maps maps) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             if (a >= n)
                 return;
@@ -164,7 +169,7 @@ namespace lfs::training {
                         return float(plane[i]) * scale * alpha + background * (1 - alpha);
                     });
                 };
-                float value = render[c * n + a];
+                float value = render.load(static_cast<size_t>(c) * n + a);
                 if (valid && maps.alpha) {
                     value = over(maps.background_image ? maps.background[c * pixels + dest] : maps.background[c]);
                 } else if (valid) {
@@ -176,6 +181,8 @@ namespace lfs::training {
                     maps.stable[c * pixels + dest] = valid ? over(maps.stable_background[c]) : value;
                 output[c * n + a] = value;
             }
+            if (maps.out_valid)
+                maps.out_valid[a] = valid ? uint8_t{1} : uint8_t{0};
             if (maps.mask) {
                 const int q = valid ? int(p.y + .5f) * t.width + column(t, int(s.x + s.u + .5f)) : 0;
                 if (maps.mask_float)
@@ -189,17 +196,16 @@ namespace lfs::training {
                 maps.out_edge[a] = valid ? linear(maps.edge, t, s) : 0;
         }
 
-        template <bool Mapped>
-        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad, int channels) {
-            const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
-            Source s{};
-            if (a >= n || source(locate<Mapped>(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
+        __global__ void clear_outside_valid(const uint8_t* __restrict__ valid, float* __restrict__ grad,
+                                            const int n, const int channels) {
+            const int a = blockIdx.x * blockDim.x + threadIdx.x;
+            if (a >= n || valid[a])
                 return;
             for (int c = 0; c < channels; ++c)
-                grad[c * n + a] = 0;
+                grad[c * n + a] = 0.f;
         }
 
-        // The prior's own grid is a tile covering the whole photograph at the prior's resolution.
+        // The prior's own grid is a tile covering the whole photograph at the prior's own resolution.
         template <bool Mapped>
         __global__ void follow_prior(Tile t, const float2* row, const float* src, float* output, int channels) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
@@ -295,9 +301,9 @@ namespace lfs::training {
 
         // Each block owns four corners of a single cell. Only the update gathers across cells.
         template <bool Mapped>
-        __global__ void accumulate_tile(Tile t, const float2* row, const float* image, const float* rendered,
-                                        const float* grad, const float* raw_grad, const void* weight, bool float_weight, float values,
-                                        int margin, float* partials, int chunks, bool first) {
+        __global__ void accumulate_tile(Tile t, const float2* row, const float* image, kernels::FloatImageView rendered,
+                                        const float* grad, const float* raw_grad, const void* weight, bool float_weight,
+                                        const uint8_t* valid, float values, int margin, float* partials, int chunks, bool first) {
             const int cells = t.side - 1;
             const int cell = Mapped ? 0 : blockIdx.y, col = cell % cells, r = cell / cells;
             const int x0 = Mapped ? t.x : (2 * col * t.width + cells - 1) / (2 * cells), x1 = Mapped ? t.x + t.w : (2 * (col + 1) * t.width + cells - 1) / (2 * cells);
@@ -339,8 +345,11 @@ namespace lfs::training {
                         float w = 1.f;
                         if (weight)
                             w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
-                        if (w > 0.f && source(p, t, s)) {
-                            const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                        const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                        // Skip central differences whose stencil crosses into render-substituted pixels outside the photo.
+                        const bool valid_stencil = !valid || (valid[a] && valid[a + left] && valid[a + right] &&
+                                                              valid[a - t.w] && valid[a + t.w]);
+                        if (w > 0.f && valid_stencil && source(p, t, s)) {
                             float4 jac{};
                             if constexpr (Mapped)
                                 jac = control_jacobian(t.view, p.x, p.y);
@@ -350,7 +359,7 @@ namespace lfs::training {
                                 const float ix = .5f * (image[i + right] - image[i + left]), iy = .5f * (image[i + t.w] - image[i - t.w]);
                                 const float dx = Mapped ? jac.x * ix + jac.y * iy : t.sx * ix;
                                 const float dy = Mapped ? jac.z * ix + jac.w * iy : t.sy * iy;
-                                const float residual = image[i] - rendered[i];
+                                const float residual = image[i] - rendered.load(static_cast<size_t>(i));
                                 ss += residual * residual;
                                 const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.0f)) : residual;
                                 q[0] += dx * g;
@@ -506,10 +515,13 @@ namespace lfs::training {
             }
         }
         void reserve(Tensor& buffer, TensorShape shape, DataType dtype = DataType::Float32) {
+            const auto stream = getCurrentCUDAStream();
             if (!buffer.is_valid() || buffer.shape() != shape || buffer.dtype() != dtype)
                 buffer = Tensor::empty(shape, Device::CUDA, dtype);
-            if (buffer.stream() != getCurrentCUDAStream())
-                buffer.set_stream(getCurrentCUDAStream());
+            else if (buffer.stream() != stream) {
+                buffer.sync_to_stream(stream);
+                buffer.set_stream(stream);
+            }
         }
         int chunks_for(Tile t) {
             const int cells = t.side - 1;
@@ -529,8 +541,19 @@ namespace lfs::training {
                                                Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile,
                                                const Composite* composite, bool wrap, const UndistortParams* view) {
         const auto stream = getCurrentCUDAStream();
+        LFS_ASSERT(photo.is_valid() && render.is_valid() &&
+                   photo.device() == Device::CUDA && render.device() == Device::CUDA &&
+                   photo.ndim() == 3 && photo.shape()[0] == 3 &&
+                   render.ndim() == 3 && render.shape()[0] == 3 &&
+                   (photo.dtype() == DataType::Float32 || photo.dtype() == DataType::UInt8) &&
+                   (render.dtype() == DataType::Float32 || render.dtype() == DataType::Float16));
+        (void)photo.data_ptr();
+        (void)render.data_ptr();
         const int side = field_.shape()[1], points = side * side;
         const auto w = render.shape()[2], h = render.shape()[1];
+        LFS_ASSERT(slot >= 0 && size_t(slot) < field_.shape()[0] && x >= 0 && y >= 0 &&
+                   w > 0 && h > 0 && x + w <= photo.shape()[2] && y + h <= photo.shape()[1] &&
+                   photo.is_contiguous() && render.is_contiguous());
         tile_ = {int(photo.shape()[2]), int(photo.shape()[1]), x, y, int(w), int(h), side, sx, sy, wrap};
         if (view) {
             tile_.view = *view;
@@ -538,14 +561,15 @@ namespace lfs::training {
         }
         slot_ = slot;
         first_tile_ = first_tile;
-        LFS_ASSERT(slot >= 0 && size_t(slot) < field_.shape()[0] && x >= 0 && y >= 0 &&
-                   x + w <= photo.shape()[2] && y + h <= photo.shape()[1] && photo.is_contiguous() && render.is_contiguous());
+        field_.sync_to_stream(stream);
         if (field_.stream() != stream)
             field_.set_stream(stream);
         photo.sync_to_stream(stream);
         render.sync_to_stream(stream);
         reserve(image_, {3, h, w});
+        reserve(validity_, {h, w}, DataType::UInt8);
         Maps maps{};
+        maps.out_valid = validity_.ptr<uint8_t>();
         if (composite) {
             LFS_ASSERT(composite->alpha->is_contiguous() && composite->alpha->numel() * 3 == photo.numel() &&
                        (composite->background->numel() == 3 || composite->background->numel() == photo.numel()));
@@ -583,7 +607,8 @@ namespace lfs::training {
         }
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot * points;
         const auto launch = [&]<bool Mapped>(auto src) {
-            sample<Mapped><<<(w * h + 255) / 256, 256, 0, stream>>>(tile_, src, render.ptr<float>(), row, image_.ptr<float>(), maps);
+            sample<Mapped><<<(w * h + 255) / 256, 256, 0, stream>>>(
+                tile_, src, kernels::FloatImageView(render), row, image_.ptr<float>(), maps);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.sample");
         };
         const auto dispatch = [&](auto src) {
@@ -613,12 +638,18 @@ namespace lfs::training {
         const int chunks = chunks_for(tile_);
         const Tensor* full = &gradient;
         const float* raw_grad_ptr = nullptr;
+        std::optional<cudaStream_t> precomputed_producer_stream;
+        std::optional<cudaStream_t> copied_gradient_producer_stream;
         Tensor scratch_sum;
         if (raw && gradient.is_valid()) {
             if (raw->precomputed.is_valid()) {
+                LFS_ASSERT(raw->precomputed.device() == Device::CUDA);
+                (void)raw->precomputed.data_ptr();
                 LFS_ASSERT(raw->precomputed.is_contiguous() &&
                            raw->precomputed.dtype() == DataType::Float32 &&
                            raw->precomputed.numel() == gradient.numel());
+                precomputed_producer_stream = raw->precomputed.stream();
+                raw->precomputed.sync_to_stream(stream);
                 raw_grad_ptr = raw->precomputed.ptr<float>();
             } else {
                 // The target enters both parts of the decoupled loss, so its gradient is their sum.
@@ -636,18 +667,58 @@ namespace lfs::training {
                 } else {
                     reserve(gradient_, gradient.shape());
                 }
+                copied_gradient_producer_stream = gradient.stream();
+                gradient.sync_to_stream(stream);
                 sum->copy_from(gradient);
                 kernels::accumulate_decoupled_raw_gradient(*raw, *sum);
                 full = sum;
             }
         }
         reserve(partials_, {size_t(cells * cells), size_t(chunks), partial_size});
+        const auto field_producer_stream = field_.stream();
+        const auto image_producer_stream = image_.stream();
+        const std::optional<cudaStream_t> validity_producer_stream =
+            validity_.is_valid() ? std::optional<cudaStream_t>(validity_.stream()) : std::nullopt;
+        field_.sync_to_stream(stream);
+        LFS_ASSERT(image_.is_valid() && image_.device() == Device::CUDA);
+        image_.sync_to_stream(stream);
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
+        const uint8_t* valid_ptr = nullptr;
+        if (validity_.is_valid() && validity_.numel() == size_t(tile_.w) * size_t(tile_.h)) {
+            validity_.sync_to_stream(stream);
+            valid_ptr = validity_.ptr<uint8_t>();
+        }
+        LFS_ASSERT(render.is_valid() && render.device() == Device::CUDA &&
+                   render.ndim() == 3 && render.shape()[0] == 3 &&
+                   render.shape()[1] == size_t(tile_.h) && render.shape()[2] == size_t(tile_.w) &&
+                   (render.dtype() == DataType::Float32 || render.dtype() == DataType::Float16));
+        (void)render.data_ptr();
+        LFS_ASSERT(render.is_contiguous());
+        const auto render_producer_stream = render.stream();
+        render.sync_to_stream(stream);
+        std::optional<cudaStream_t> full_producer_stream;
+        if (full->is_valid()) {
+            (void)full->data_ptr();
+            LFS_ASSERT(full->device() == Device::CUDA && full->dtype() == DataType::Float32 &&
+                       full->is_contiguous() && full->numel() == size_t(3) * size_t(tile_.h) * size_t(tile_.w));
+            full_producer_stream = full->stream();
+            full->sync_to_stream(stream);
+        }
+        std::optional<cudaStream_t> weight_producer_stream;
+        if (weight.is_valid()) {
+            (void)weight.data_ptr();
+            LFS_ASSERT(weight.device() == Device::CUDA && weight.is_contiguous() &&
+                       (weight.dtype() == DataType::Float32 || weight.dtype() == DataType::UInt8 ||
+                        weight.dtype() == DataType::Bool) &&
+                       weight.numel() == size_t(tile_.h) * size_t(tile_.w));
+            weight_producer_stream = weight.stream();
+            weight.sync_to_stream(stream);
+        }
         const auto launch = [&]<bool Mapped>(dim3 blocks) {
-            accumulate_tile<Mapped><<<blocks, threads, 0, stream>>>(tile_, row, image_.ptr<float>(), render.ptr<float>(),
+            accumulate_tile<Mapped><<<blocks, threads, 0, stream>>>(tile_, row, image_.ptr<float>(), kernels::FloatImageView(render),
                                                                     full->is_valid() ? full->ptr<float>() : nullptr, raw_grad_ptr,
                                                                     weight.is_valid() ? weight.data_ptr() : nullptr, weight.is_valid() && weight.dtype() == DataType::Float32,
-                                                                    values, margin, partials_.ptr<float>(), chunks, first_tile_);
+                                                                    valid_ptr, values, margin, partials_.ptr<float>(), chunks, first_tile_);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
         };
         if (tile_.view.view) {
@@ -656,31 +727,59 @@ namespace lfs::training {
             launch.template operator()<true>(dim3((tile_.w + 31) / 32, (tile_.h + 15) / 16));
         } else
             launch.template operator()<false>(dim3(chunks, cells * cells));
+        auto bridge_back = [&](const cudaStream_t producer_stream) {
+            if (producer_stream != stream && !core::is_stream_retired(producer_stream) &&
+                !core::bridgeStreams(stream, producer_stream)) {
+                throw std::runtime_error("CUDA calibration stream synchronization failed");
+            }
+        };
+        bridge_back(field_producer_stream);
+        bridge_back(image_producer_stream);
+        bridge_back(render_producer_stream);
+        if (validity_producer_stream)
+            bridge_back(*validity_producer_stream);
+        if (full->is_valid())
+            kernels::record_borrowed_loss_view_use(*full, stream, full_producer_stream);
+        if (copied_gradient_producer_stream)
+            kernels::record_borrowed_loss_view_use(gradient, stream, copied_gradient_producer_stream);
+        if (weight_producer_stream)
+            bridge_back(*weight_producer_stream);
+        if (raw && raw->precomputed.is_valid())
+            kernels::record_borrowed_loss_view_use(raw->precomputed, stream, precomputed_producer_stream);
     }
 
     void CalibrationCorrection::clear_outside(Tensor& gradient) const {
         const auto stream = getCurrentCUDAStream();
-        const int points = tile_.side * tile_.side, n = tile_.w * tile_.h;
+        const int n = tile_.w * tile_.h;
         const int channels = (gradient.numel() == size_t(n)) ? 1 : 3;
+        LFS_ASSERT(gradient.is_valid() && gradient.device() == Device::CUDA);
+        (void)gradient.data_ptr();
         LFS_ASSERT(gradient.is_contiguous() && gradient.dtype() == DataType::Float32 &&
                    gradient.numel() == size_t(channels * n));
+        LFS_ASSERT(validity_.is_valid() && validity_.numel() == size_t(n));
+        const auto gradient_producer_stream = gradient.stream();
+        const auto validity_producer_stream = validity_.stream();
         gradient.sync_to_stream(stream);
-        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
-        const auto launch = [&]<bool Mapped>() {
-            clear_outside_tile<Mapped><<<(n + 255) / 256, 256, 0, stream>>>(tile_, row, gradient.ptr<float>(), channels);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
-        };
-        if (tile_.view.view)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+        if (gradient.stream() != stream)
+            gradient.set_stream(stream);
+        validity_.sync_to_stream(stream);
+        clear_outside_valid<<<(n + 255) / 256, 256, 0, stream>>>(
+            validity_.ptr<uint8_t>(), gradient.ptr<float>(), n, channels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
+        kernels::record_borrowed_loss_view_use(gradient, stream, gradient_producer_stream);
+        if (validity_producer_stream != stream && !core::is_stream_retired(validity_producer_stream) &&
+            !core::bridgeStreams(stream, validity_producer_stream)) {
+            throw std::runtime_error("CUDA calibration clear_outside stream synchronization failed");
+        }
     }
 
     Tensor CalibrationCorrection::follow(const Tensor& prior, bool normal) const {
         const auto stream = getCurrentCUDAStream();
         const int channels = normal ? 3 : 1, points = tile_.side * tile_.side;
         const auto& shape = prior.shape();
-        LFS_ASSERT(prior.device() == Device::CUDA && prior.dtype() == DataType::Float32 && prior.is_contiguous() &&
+        LFS_ASSERT(prior.is_valid() && prior.device() == Device::CUDA && prior.dtype() == DataType::Float32);
+        (void)prior.data_ptr();
+        LFS_ASSERT(prior.is_contiguous() &&
                    shape.rank() >= 2 && prior.numel() == size_t(channels) * shape[shape.rank() - 1] * shape[shape.rank() - 2]);
         const int w = int(shape[shape.rank() - 1]), h = int(shape[shape.rank() - 2]);
         // The field is read at the prior's own pixel centres, its displacement scaled to the prior's pixels.
@@ -695,6 +794,8 @@ namespace lfs::training {
             t.view.dst_width = w;
             t.view.dst_height = h;
         }
+        const auto field_producer_stream = field_.stream();
+        field_.sync_to_stream(stream);
         prior.sync_to_stream(stream);
         auto output = Tensor::empty(shape, Device::CUDA);
         output.set_stream(stream);
@@ -707,15 +808,29 @@ namespace lfs::training {
             launch.template operator()<true>();
         else
             launch.template operator()<false>();
+        if (field_producer_stream != stream && !core::is_stream_retired(field_producer_stream) &&
+            !core::bridgeStreams(stream, field_producer_stream)) {
+            throw std::runtime_error("CUDA calibration field stream synchronization failed");
+        }
         return output;
     }
 
     void CalibrationCorrection::update() {
         const auto stream = getCurrentCUDAStream();
         const int points = tile_.side * tile_.side;
+        LFS_ASSERT(partials_.is_valid() && partials_.device() == Device::CUDA);
+        const auto partials_producer_stream = partials_.stream();
+        partials_.sync_to_stream(stream);
+        field_.sync_to_stream(stream);
+        if (field_.stream() != stream)
+            field_.set_stream(stream);
         auto row = reinterpret_cast<float2*>(field_.ptr<float>()) + slot_ * points;
         update_row<<<1, points, 3 * points * sizeof(float), stream>>>(row, partials_.ptr<float>(), chunks_for(tile_), tile_, constants,
                                                                       step_);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
+        if (partials_producer_stream != stream && !core::is_stream_retired(partials_producer_stream) &&
+            !core::bridgeStreams(stream, partials_producer_stream)) {
+            throw std::runtime_error("CUDA calibration partials stream synchronization failed");
+        }
     }
 } // namespace lfs::training

@@ -8,6 +8,7 @@
 #include "gui/gui_manager.hpp"
 #include "input/sdl_coordinate_utils.hpp"
 #include "operator/operator_registry.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
@@ -181,7 +182,13 @@ namespace lfs::vis::tools {
 
         if (preserve_restored_render_state_) {
             preserve_restored_render_state_ = false;
-            return;
+            const auto* const rm = tool_context_->getRenderingManager();
+            const bool needs_auto_box_upgrade =
+                enabled && depth_filter_enabled_ && usesAutoDepthBox() && rm &&
+                depthFilterSpansViewport(rm->getSettings().depth_filter_min, rm->getSettings().depth_filter_max);
+            if (!needs_auto_box_upgrade) {
+                return;
+            }
         }
         if (enabled) {
             applySelectionFilterSettings(*tool_context_);
@@ -191,16 +198,133 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::setDepthFilterEnabled(const bool enabled) {
+        preserve_restored_render_state_ = false;
         if (depth_filter_enabled_ == enabled) {
             return;
         }
 
         switchDepthFilter(enabled);
+        if (enabled && !depth_range_configured_ && tool_context_) {
+            const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+            const float focus_distance = computeInitialFocusDistance(owner);
+            depth_near_ = 0.0f;
+            depth_far_ = defaultDepthFilterFar(focus_distance);
+        }
         if (!tool_context_ || !isEnabled()) {
             return;
         }
 
         applySelectionFilterSettings(*tool_context_);
+    }
+
+    float SelectionTool::computeInitialFocusDistance(
+        const std::optional<RenderingManager::ViewerPanelInfo>& owner) const {
+        if (!tool_context_) {
+            return kDefaultDepthFilterHomeDistance;
+        }
+        const Viewport* const owner_vp = (owner && owner->viewport) ? owner->viewport : &tool_context_->getViewport();
+        if (owner && owner->sampling_frame) {
+            const auto& frame = *owner->sampling_frame;
+            const bool custom_sampling_camera =
+                frame.intrinsics_override.has_value() ||
+                glm::length(frame.translation - owner_vp->camera.t) > 1.0e-4f;
+            if (custom_sampling_camera) {
+                const glm::vec3 forward = lfs::rendering::cameraForward(frame.rotation);
+                const float home_depth = glm::dot(owner_vp->camera.home_pivot - frame.translation, forward);
+                if (std::isfinite(home_depth) && home_depth > 1.0e-4f) {
+                    return home_depth;
+                }
+                const float pivot_depth = glm::dot(owner_vp->camera.pivot - frame.translation, forward);
+                if (std::isfinite(pivot_depth) && pivot_depth > 1.0e-4f) {
+                    return pivot_depth;
+                }
+                const float dist = glm::length(owner_vp->camera.home_pivot - frame.translation);
+                if (std::isfinite(dist) && dist > 1.0e-4f) {
+                    return dist;
+                }
+                return getDepthFilterReferenceDistance();
+            }
+        }
+        float focus_distance = glm::length(owner_vp->camera.pivot - owner_vp->camera.t);
+        if (!std::isfinite(focus_distance) || focus_distance <= 1.0e-4f) {
+            focus_distance = getDepthFilterReferenceDistance();
+        }
+        return focus_distance;
+    }
+
+    float SelectionTool::getDepthFilterReferenceDistance() const {
+        if (!tool_context_) {
+            return kDefaultDepthFilterHomeDistance;
+        }
+        const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+        const Viewport* const owner_vp = (owner && owner->viewport) ? owner->viewport : &tool_context_->getViewport();
+        float ref_dist = glm::length(owner_vp->camera.home_pivot - owner_vp->camera.home_t);
+        if (!std::isfinite(ref_dist) || ref_dist <= 1.0e-4f) {
+            ref_dist = glm::length(owner_vp->camera.pivot - owner_vp->camera.t);
+        }
+        if (!std::isfinite(ref_dist) || ref_dist <= 1.0e-4f) {
+            return kDefaultDepthFilterHomeDistance;
+        }
+        return std::clamp(ref_dist, 0.02f, 500.0f);
+    }
+
+    void SelectionTool::resetDepthFilterForNewScene() {
+        preserve_restored_render_state_ = false;
+        depth_filter_enabled_ = false;
+        depth_box_half_width_.reset();
+        depth_range_configured_ = false;
+        depth_near_ = 0.0f;
+        depth_far_ = kDefaultDepthFilterFar;
+        filter_panel_ = SplitViewPanelId::Left;
+        if (!tool_context_) {
+            return;
+        }
+        if (auto* const rm = tool_context_->getRenderingManager()) {
+            const auto current = rm->getSettings();
+            auto settings = current;
+            const RenderSettings defaults{};
+            settings.depth_filter_enabled = false;
+            settings.depth_filter_panel = defaults.depth_filter_panel;
+            settings.depth_filter_transform = defaults.depth_filter_transform;
+            settings.depth_filter_min = defaults.depth_filter_min;
+            settings.depth_filter_max = defaults.depth_filter_max;
+            if (!sameSelectionFilter(current, settings)) {
+                rm->updateSettings(settings);
+                rm->markDirty(DirtyFlag::SELECTION, FrameReason::Selection);
+            }
+        }
+    }
+
+    void SelectionTool::syncDepthFilterToRenderSettings(const bool update_transform) const {
+        if (!tool_context_) {
+            return;
+        }
+        auto* const rm = tool_context_->getRenderingManager();
+        if (!rm) {
+            return;
+        }
+        const auto current = rm->getSettings();
+        auto settings = current;
+        settings.depth_filter_enabled = depth_filter_enabled_;
+        settings.depth_filter_panel = filter_panel_;
+        if (depth_filter_enabled_) {
+            const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+            const auto* const frame = owner && owner->sampling_frame ? &*owner->sampling_frame : nullptr;
+            const auto& camera = tool_context_->getViewport().camera;
+            const auto volume = depthFilterVolume(*tool_context_, current, owner,
+                                                  frame ? frame->orthographic : current.orthographic);
+            if (update_transform) {
+                settings.depth_filter_transform = lfs::geometry::EuclideanTransform(
+                    glm::quat_cast(frame ? frame->rotation : camera.R), frame ? frame->translation : camera.t);
+            }
+            settings.depth_filter_min = volume.box_min;
+            settings.depth_filter_max = volume.box_max;
+        }
+        if (sameSelectionFilter(current, settings)) {
+            return;
+        }
+        rm->updateSettings(settings);
+        rm->markDirty(DirtyFlag::SELECTION, FrameReason::Selection);
     }
 
     void SelectionTool::switchDepthFilter(const bool enabled) {
@@ -211,7 +335,19 @@ namespace lfs::vis::tools {
         depth_filter_enabled_ = enabled;
     }
 
+    void SelectionTool::recoverAutoDepthBoxIfUnbounded() {
+        if (depth_box_half_width_.has_value() && *depth_box_half_width_ <= 0.0f) {
+            depth_box_half_width_.reset();
+        }
+    }
+
     bool SelectionTool::orthographicView() const {
+        if (tool_context_) {
+            if (const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+                owner && owner->sampling_frame) {
+                return owner->sampling_frame->orthographic;
+            }
+        }
         const auto* const rm = tool_context_ ? tool_context_->getRenderingManager() : nullptr;
         return rm && rm->getSettings().orthographic;
     }
@@ -222,6 +358,7 @@ namespace lfs::vis::tools {
         const auto range = clampDepthFilterRange(depth_near, depth_far, signed_near);
         depth_near_ = range.depth_near;
         depth_far_ = range.depth_far;
+        depth_range_configured_ = true;
         if (frustum_half_width.has_value()) {
             depth_box_half_width_ = sanitizeDepthFilterHalfWidth(*frustum_half_width);
         } else {
@@ -232,26 +369,37 @@ namespace lfs::vis::tools {
     void SelectionTool::setDepthFilterPanelRange(const bool enabled,
                                                  const float depth_near,
                                                  const float depth_far) {
-        storeDepthFilterRange(depth_near, depth_far, depth_box_half_width_, orthographicView());
+        preserve_restored_render_state_ = false;
+        const std::optional<float> panel_width =
+            (depth_box_half_width_.has_value() && *depth_box_half_width_ > 0.0f)
+                ? depth_box_half_width_
+                : std::nullopt;
+        storeDepthFilterRange(depth_near, depth_far, panel_width, orthographicView());
         switchDepthFilter(enabled);
-        if (!tool_context_ || !isEnabled() ||
-            preserve_restored_render_state_) {
+        if (!tool_context_ || !isEnabled()) {
             return;
         }
         applySelectionFilterSettings(*tool_context_);
+    }
+
+    void SelectionTool::toggleDepthFilter() {
+        if (!depth_filter_enabled_) {
+            recoverAutoDepthBoxIfUnbounded();
+        }
+        setDepthFilterEnabled(!depth_filter_enabled_);
     }
 
     void SelectionTool::setDepthFilterRange(const bool enabled,
                                             const float depth_near,
                                             const float depth_far,
                                             const float frustum_half_width) {
+        preserve_restored_render_state_ = false;
         // Perspective depth starts at the eye. An orthographic view also shows what lies
         // behind the camera position, so its range is signed.
         storeDepthFilterRange(depth_near, depth_far, frustum_half_width, orthographicView());
 
         switchDepthFilter(enabled);
-        if (!tool_context_ || !isEnabled() ||
-            preserve_restored_render_state_) {
+        if (!tool_context_ || !isEnabled()) {
             return;
         }
 
@@ -261,10 +409,12 @@ namespace lfs::vis::tools {
     // Project restore runs before the saved projection is live, so the range keeps its sign
     // here. depthFilterVolume() still starts a perspective range at the eye.
     void SelectionTool::restoreDepthFilterRange(const float depth_near, const float depth_far,
-                                                const float frustum_half_width, const bool auto_box) {
+                                                const float frustum_half_width, const bool auto_box,
+                                                const bool configured) {
         const std::optional<float> width =
             auto_box ? std::nullopt : std::optional<float>(sanitizeDepthFilterHalfWidth(frustum_half_width));
         storeDepthFilterRange(depth_near, depth_far, width, true);
+        depth_range_configured_ = configured;
     }
 
     void SelectionTool::restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max) {
@@ -272,17 +422,18 @@ namespace lfs::vis::tools {
         const bool legacy_positive_z = box_min.z >= 0.0f && box_max.z > 0.0f;
         const float near_depth = legacy_positive_z ? box_min.z : -box_max.z;
         const float far_depth = legacy_positive_z ? box_max.z : -box_min.z;
-        const std::optional<float> explicit_width =
-            depthFilterSpansViewport(box_min, box_max) ? std::optional<float>(0.0f) : std::nullopt;
-        storeDepthFilterRange(near_depth, far_depth, explicit_width, true);
+        storeDepthFilterRange(near_depth, far_depth, std::nullopt, true);
     }
 
     void SelectionTool::adjustDepthFar(const float scale) {
+        preserve_restored_render_state_ = false;
+        recoverAutoDepthBoxIfUnbounded();
         // Invertible signed zoom step so opposite Alt+scroll notches return to the exact
         // starting depth across positive, zero, and negative orthographic depths.
         const float near_limit = orthographicView() ? depth_near_ : std::max(depth_near_, 0.0f);
         const float stepped = stepSignedDepth(depth_far_, scale);
         depth_far_ = std::clamp(stepped, near_limit + DEPTH_MIN, DEPTH_MAX);
+        depth_range_configured_ = true;
         if (tool_context_ && isEnabled() && depth_filter_enabled_) {
             applySelectionFilterSettings(*tool_context_);
         }
@@ -316,6 +467,7 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::setCropFilterEnabled(const bool enabled) {
+        preserve_restored_render_state_ = false;
         crop_filter_enabled_ = enabled;
         if (!tool_context_ || !isEnabled()) {
             return;
@@ -337,23 +489,19 @@ namespace lfs::vis::tools {
                                          *depth_box_half_width_, full_aspect, panel_width_fraction);
         }
         glm::vec2 panel_size{bounds.width, bounds.height};
-        float focal_length_mm = settings.focal_length_mm;
         bool equirectangular = settings.equirectangular;
         const Viewport* owner_vp = &ctx.getViewport();
         if (owner) {
             panel_size = {owner->width, owner->height};
             equirectangular = owner->equirectangular;
-            if (const auto& frame = owner->sampling_frame; frame && frame->intrinsics_override) {
-                focal_length_mm = lfs::rendering::SENSOR_HEIGHT_35MM * frame->intrinsics_override->focal_y /
-                                  static_cast<float>(frame->size.y);
-            }
             if (owner->viewport) {
                 owner_vp = owner->viewport;
             }
         }
         const float effective_ortho_scale = owner_vp->effectiveOrthoScale(settings.ortho_scale);
+        const float home_distance = glm::length(owner_vp->camera.home_pivot - owner_vp->camera.home_t);
         return makeAutoDepthFilterVolume(depth_near_, depth_far_, orthographic, equirectangular,
-                                         focal_length_mm, panel_size, full_aspect, effective_ortho_scale);
+                                         panel_size, full_aspect, effective_ortho_scale, home_distance);
     }
 
     void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx) const {
