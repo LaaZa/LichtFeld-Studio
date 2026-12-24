@@ -65,6 +65,7 @@ class CaptureRailPanel(Panel):
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
+        self._camera_masks_sig = None
         self._thumb_path = ""
         self._layout_options_source = None
         self._layout_options_override = None
@@ -157,6 +158,7 @@ class CaptureRailPanel(Panel):
             return
         st = controller_mod.get
         model.bind_func("people_range_running", lambda: st()._people_range is not None)
+        model.bind_func("mask_range_running", lambda: st()._active_range_job is not None)
         model.bind_func("operator_mask_running", lambda: st().operator_mask_running())
         b = model.bind_func
 
@@ -430,6 +432,7 @@ class CaptureRailPanel(Panel):
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
+        self._camera_masks_sig = None
         self._thumb_path = ""
         s = controller_mod.get()
         s.ensure_hooks()
@@ -473,6 +476,31 @@ class CaptureRailPanel(Panel):
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
                 self._clips_sig = csig
+        cam_masks_el = doc.get_element_by_id("cs-camera-masks") if s.capture_path and s.stage == 3 else None
+        if cam_masks_el is None:
+            self._camera_masks_sig = None
+        else:
+            can_edit_static = (
+                s.can_edit_static_masks()
+                if hasattr(s, "can_edit_static_masks")
+                else (not s.mask_edit_locked() and s.can_edit_masks() and not s.slam_in_progress())
+            )
+            locked = not can_edit_static
+            target_count = s.mask_target_count() if hasattr(s, "mask_target_count") else max(1, int(s.lens_count))
+            label_fn = s.mask_target_label if hasattr(s, "mask_target_label") else s.lens_label
+            dir_fn = s.lens_mask_dir_paths if hasattr(s, "lens_mask_dir_paths") else (lambda _l: ())
+            msig = (
+                s.source,
+                target_count,
+                tuple(label_fn(l) for l in range(target_count)),
+                tuple(tuple(s.lens_static_mask_paths(l)) for l in range(target_count)),
+                tuple(tuple(dir_fn(l)) for l in range(target_count)),
+                locked,
+                lf.ui.get_current_language() if hasattr(lf.ui, "get_current_language") else "",
+            )
+            if msig != self._camera_masks_sig:
+                self._build_camera_masks(doc, cam_masks_el, s, locked)
+                self._camera_masks_sig = msig
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
             el = doc.get_element_by_id("cs-device-thumb")
@@ -586,6 +614,84 @@ class CaptureRailPanel(Panel):
                         else:
                             controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    @staticmethod
+    def _build_camera_masks(doc, container, s, locked: bool) -> None:
+        tr = lf.ui.tr
+        add_label = html_lib.escape(tr("capture.mask_add_file"))
+        rm_label = html_lib.escape(tr("capture.mask_remove_file"), quote=True)
+        disabled = ' disabled="disabled"' if locked else ""
+        rm_title = "" if locked else f' title="{rm_label}"'
+        groups_html = []
+        rm_bindings: list[tuple[str, int, str]] = []
+        dir_rm_bindings: list[tuple[str, int, str]] = []
+        target_count = s.mask_target_count() if hasattr(s, "mask_target_count") else max(1, int(s.lens_count))
+        dir_fn = s.lens_mask_dir_paths if hasattr(s, "lens_mask_dir_paths") else (lambda _l: ())
+        for lens in range(target_count):
+            label = html_lib.escape(
+                s.mask_target_label(lens) if hasattr(s, "mask_target_label") else s.lens_label(lens)
+            )
+            paths = s.lens_static_mask_paths(lens)
+            dirs = dir_fn(lens)
+            files_html = []
+            for idx, mpath in enumerate(paths):
+                name = html_lib.escape(os.path.basename(mpath))
+                full = html_lib.escape(mpath, quote=True)
+                rm_id = f"cs-cam-mask-rm-{lens}-{idx}"
+                rm_bindings.append((rm_id, lens, mpath))
+                files_html.append(
+                    f'<div class="cs-cam-mask-file" title="{full}">'
+                    f'<span class="cs-cam-mask-name">{name}</span>'
+                    f'<button type="button" class="cs-cam-mask-rm" id="{rm_id}"'
+                    f'{rm_title} aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'</div>'
+                )
+            for idx, dpath in enumerate(dirs):
+                base = os.path.basename(dpath.rstrip("/\\")) or dpath
+                name = html_lib.escape(f"{base}/")
+                full = html_lib.escape(dpath, quote=True)
+                rm_id = f"cs-cam-mask-dir-rm-{lens}-{idx}"
+                dir_rm_bindings.append((rm_id, lens, dpath))
+                files_html.append(
+                    f'<div class="cs-cam-mask-file" title="{full}">'
+                    f'<span class="cs-cam-mask-name">{name}</span>'
+                    f'<button type="button" class="cs-cam-mask-rm" id="{rm_id}"'
+                    f'{rm_title} aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'</div>'
+                )
+            files_block = f'<div class="cs-cam-mask-files">{"".join(files_html)}</div>' if files_html else ""
+            groups_html.append(
+                f'<div class="cs-cam-mask-group">'
+                f'<div class="cs-cam-mask-head">'
+                f'<span class="cs-cam-mask-label">{label}</span>'
+                f'<button type="button" class="btn btn--secondary cs-cam-mask-add"'
+                f' id="cs-cam-mask-add-{lens}"{disabled}>{add_label}</button>'
+                f'</div>'
+                f'{files_block}'
+                f'</div>'
+            )
+        container.set_inner_rml("".join(groups_html))
+        for lens in range(target_count):
+            add_btn = doc.get_element_by_id(f"cs-cam-mask-add-{lens}")
+            if add_btn is not None:
+                def _on_add(ev, l=lens):
+                    ev.stop_propagation()
+                    controller_mod.get().choose_lens_static_mask(l)
+                add_btn.add_event_listener("click", _on_add)
+        for rm_id, lens, mpath in rm_bindings:
+            rm_btn = doc.get_element_by_id(rm_id)
+            if rm_btn is not None:
+                def _on_rm_file(ev, l=lens, p=mpath):
+                    ev.stop_propagation()
+                    controller_mod.get().remove_lens_static_mask(l, p)
+                rm_btn.add_event_listener("click", _on_rm_file)
+        for rm_id, lens, dpath in dir_rm_bindings:
+            rm_btn = doc.get_element_by_id(rm_id)
+            if rm_btn is not None:
+                def _on_rm_dir(ev, l=lens, p=dpath):
+                    ev.stop_propagation()
+                    controller_mod.get().remove_lens_mask_dir(l, p)
+                rm_btn.add_event_listener("click", _on_rm_dir)
 
     @staticmethod
     def _clear_clip_focus_style(event):
@@ -899,7 +1005,14 @@ class CaptureRailPanel(Panel):
         if lens >= len(s.coverage):
             return ""
         c = s.coverage[lens]
-        parts = [f"Lens {lens + 1}: {100.0 * c['masked']:.1f}% masked"]
+        target = s._external_mask_target(lens) if hasattr(s, "_external_mask_target") else lens
+        if hasattr(s, "mask_target_label"):
+            label = s.mask_target_label(target)
+        elif hasattr(s, "lens_label"):
+            label = s.lens_label(lens)
+        else:
+            label = _tr("capture.mask_lens_label", "Lens {lens}").format(lens=lens + 1)
+        parts = [f"{label}: {100.0 * c['masked']:.1f}% masked"]
         if c["rim"] > 0.001:
             parts.append(f"rim {100.0 * c['rim']:.1f}%")
         if c["paint"] > 0.001:

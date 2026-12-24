@@ -53,7 +53,9 @@ class SlamHandoffMixin:
     def can_start_slam(self) -> bool:
         return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
-                and self._people_range is None and not self.operator_mask_running()
+                and self._people_range is None
+                and not (self._active_range_job is not None and self.operator_mask_needs_run())
+                and not self.operator_mask_running()
                 and self.handoff_phase != "exporting")
 
     def slam_work_directory(self) -> str:
@@ -80,7 +82,10 @@ class SlamHandoffMixin:
             self.touch()
             return
         if self.calibration_path:
-            self._refresh_calibration()
+            if hasattr(self, "_apply_calibration_change"):
+                self._apply_calibration_change(self.calibration_path)
+            else:
+                self._refresh_calibration()
             if self.calibration_error:
                 self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=self.calibration_error)
                 self.touch()
@@ -131,10 +136,21 @@ class SlamHandoffMixin:
             self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
             self.touch()
             return
+        if self.people_proposal is not None:
+            self.cancel_people()
         if self.operator_mask_needs_run():
             self.start_operator_mask(continue_action=("start_slam", confirmed_rig_order), from_slam=True)
             return
-        mask_spec = self.build_mask_spec()
+        try:
+            mask_spec = self.build_mask_spec()
+        except Exception as error:
+            msg = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            if hasattr(self, "_set_external_mask_error"):
+                self._set_external_mask_error(msg)
+            else:
+                self.error = msg
+            self.touch()
+            return
         session = lf.slam.Session()
         vpaths = list(getattr(self, "video_paths", []) or [])
         calib_path = str(getattr(self, "calibration_path", "") or "")
@@ -726,7 +742,7 @@ class SlamHandoffMixin:
         return ("Fit", "—")
 
     # ------------------------------------------------------------------ Stage 5: Regular Trainer Handoff
-    def _configure_training_params_for_handoff(self, has_masks: bool) -> None:
+    def _configure_training_params_for_handoff(self, has_masks: bool | None) -> None:
         self.camera.mode = "idle"
         settings = lf.get_render_settings()
         if settings is not None:
@@ -744,7 +760,8 @@ class SlamHandoffMixin:
                     params.apply_training_profile("lidar")
                 elif getattr(params, "training_profile", "sfm") == "lidar":
                     params.apply_training_profile("sfm")
-            params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
+            if has_masks is not None:
+                params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
             params.gut = False
             params.undistort = False
             params.pose_opt = True
@@ -836,14 +853,32 @@ class SlamHandoffMixin:
 
     def _protected_source_paths(self) -> list[str]:
         paths: list[str] = []
+        seen: set[str] = set()
+
+        def _add(value) -> None:
+            if not value:
+                return
+            s = str(value)
+            key = os.path.normcase(s)
+            if key not in seen:
+                seen.add(key)
+                paths.append(s)
+
         for attr in ("capture_path", "calibration_path"):
-            value = getattr(self, attr, "")
-            if value:
-                paths.append(str(value))
+            _add(getattr(self, attr, ""))
         for attr in ("video_paths", "dropped_mask_paths"):
             for value in getattr(self, attr, ()) or ():
-                if value:
-                    paths.append(str(value))
+                _add(value)
+        for value in (getattr(self, "all_static_mask_paths", lambda: ())() or ()):
+            _add(value)
+        for bucket in (getattr(self, "dropped_mask_dirs", None) or {}).values():
+            for value in bucket:
+                _add(value)
+        for files, dirs in (getattr(self, "_stashed_video_masks", None) or {}).values():
+            for value in files:
+                _add(value)
+            for value in dirs:
+                _add(value)
         return paths
 
     @staticmethod
@@ -958,7 +993,7 @@ class SlamHandoffMixin:
             moved_new: list[str] = []
             try:
                 # Preserve the old dataset entries so a failed sequence of renames can be rolled back.
-                for name in ("sparse", "images", "masks"):
+                for name in ("sparse", "images", "masks", "camera_masks"):
                     existing_entry = requested / name
                     if os.path.lexists(existing_entry):
                         existing_entry.rename(backup / name)
@@ -1051,14 +1086,32 @@ class SlamHandoffMixin:
                     kwargs = {"progress": report} if report is not None else {}
                     if output_transform is not None:
                         kwargs["output_transform"] = output_transform
+                    export_with_masks = getattr(session, "_export_colmap_with_masks", None)
+                    if callable(export_with_masks):
+                        _out_path, raw_masks = export_with_masks(
+                            str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs
+                        )
+                        rel_masks: list[tuple[str, str]] = []
+                        for item in raw_masks or ():
+                            cam_sel = str(item.get("camera", "") or "")
+                            mask_file = str(item.get("file", "") or "")
+                            if not mask_file:
+                                continue
+                            try:
+                                rel_file = os.path.relpath(mask_file, str(staging))
+                            except ValueError:
+                                rel_file = mask_file
+                            rel_masks.append((cam_sel, rel_file))
+                        return rel_masks
                     session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
+                    return []
 
-                destination, temp, _ = self._prepare_dataset(
+                destination, temp, rel_camera_masks = self._prepare_dataset(
                     target, write, cancel=cancel, allow_work_root=allow_work_root,
                     exact_path=exact_path, overwrite=overwrite,
                     validate=lambda path: self._validate_destination(session, path, extra_sources),
                 )
-                return destination, temp, exact_path, overwrite, extra_sources
+                return destination, temp, exact_path, overwrite, extra_sources, rel_camera_masks
 
             future = self.pool.submit(prepare_training_export)
         self.dataset_export_cancel = cancel
@@ -1107,7 +1160,17 @@ class SlamHandoffMixin:
 
         prepare = getattr(session, "_prepare_handoff", None)
         requested = Path(output_dir or self._cli_output_path) if output_dir or self._cli_output_path else None
-        use_memory = picked_destination or (requested is None and callable(prepare))
+        # Dataset export options apply to a requested output, including the
+        # destination selected by the Prepare for Training button. A transient
+        # handoff keeps the native cameras and does not create an export.
+        binary = requested is None or self.dataset_export_format == "bin"
+        undistort = requested is not None and self.dataset_export_undistort
+        use_memory = (
+            callable(prepare)
+            and binary
+            and not undistort
+            and (picked_destination or requested is None)
+        )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
         def launch(destination=requested, *, do_overwrite=overwrite) -> None:
@@ -1116,13 +1179,18 @@ class SlamHandoffMixin:
             self.exported_dataset_dir = ""
             self._handoff_scene_generation = scene_generation
             self._handoff_session = session
+            self._handoff_save_exported_dir = bool(destination is not None)
+            self._handoff_load_epoch = None
+            self._handoff_load_target = None
+            self._handoff_had_scene_cameras = False
             if use_memory:
                 self._start_memory_handoff(
                     session, prepare, frame_sel, scene_generation, target=destination, overwrite=do_overwrite,
                 )
             else:
                 self._export_for_training(destination, frame_sel, overwrite=do_overwrite,
-                                          output_transform=self._dataset_output_transform())
+                                          output_transform=self._dataset_output_transform(),
+                                          binary=binary, undistort=undistort)
 
         if requested is not None and not overwrite and (picked_destination or not output_dir):
             if self._prompt_existing_export_destination(
@@ -1177,7 +1245,7 @@ class SlamHandoffMixin:
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
-        output_transform,
+        output_transform, binary: bool, undistort: bool,
     ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
@@ -1187,7 +1255,7 @@ class SlamHandoffMixin:
             parent, name = _capture_dataset_location(self.capture_path)
             target = (Path(override) if override else parent) / name
         self._start_colmap_export(
-            target, frame_sel, binary=True, undistort=False,
+            target, frame_sel, binary=binary, undistort=undistort,
             allow_work_root=not explicit_export and not override,
             exact_path=explicit_export if exact_path is None else exact_path,
             overwrite=overwrite,
@@ -1201,9 +1269,11 @@ class SlamHandoffMixin:
             pass
 
     def _handoff_scene_stale(self) -> bool:
+        session_changed = self._handoff_session is not None and self.session is not self._handoff_session
+        if getattr(self, "_handoff_load_target", None) is not None:
+            return session_changed
         return (self._handoff_scene_generation is not None
-                and (lf.slam._scene_epoch() != self._handoff_scene_generation
-                     or (self._handoff_session is not None and self.session is not self._handoff_session)))
+                and (lf.slam._scene_epoch() != self._handoff_scene_generation or session_changed))
 
     def _cancel_pending_handoff(self) -> None:
         future = getattr(self, "handoff_future", None)
@@ -1252,6 +1322,11 @@ class SlamHandoffMixin:
         self._handoff_destination = None
         self._handoff_scene_generation = None
         self._handoff_session = None
+        self._handoff_save_exported_dir = False
+        self._handoff_load_epoch = None
+        self._handoff_load_target = None
+        self._handoff_had_scene_cameras = False
+        self._handoff_exported_camera_masks = []
         self.handoff_phase = self.status[5] = "ready"
         self.touch()
 
@@ -1310,7 +1385,7 @@ class SlamHandoffMixin:
                     self.exported_dataset_dir = saved_path
                     if backup is not None:
                         self._schedule_handoff_cleanup(self._clean_export_backup, backup)
-                self._configure_training_params_for_handoff(has_masks=False)
+                self._configure_training_params_for_handoff(has_masks=None)
                 result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
                 if saved_path is not None and result is None:
                     raise CancelledError()
@@ -1340,16 +1415,31 @@ class SlamHandoffMixin:
                     log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
                 # A failed scene apply may have cleared the old scene itself.
                 self._handoff_scene_generation = lf.slam._scene_epoch()
-                self._export_for_training(None, frame_sel, output_transform=output_transform)
+                self._export_for_training(None, frame_sel, output_transform=output_transform,
+                                          binary=True, undistort=False)
                 return
             if result is None:
                 self._discard_stale_handoff()
                 return
             self._handoff_scene_generation = None
             self._handoff_session = None
+            self._handoff_save_exported_dir = False
+            self._handoff_load_epoch = None
+            self._handoff_load_target = None
+            self._handoff_had_scene_cameras = False
+            self._handoff_exported_camera_masks = []
             self.dataset_dir = str(result["staging_root"])
             self.handoff_counts["masks"] = int(result["masks"])
             self.handoff_counts["in_memory"] = True
+            has_masks = int(result["masks"]) > 0 or bool(result.get("camera_masks"))
+            opt_fn = getattr(lf, "optimization_params", None)
+            params = opt_fn() if callable(opt_fn) else None
+            mask_mode_enum = getattr(lf, "MaskMode", None)
+            if params and params.has_params() and mask_mode_enum is not None:
+                if has_masks and params.mask_mode == mask_mode_enum.NONE:
+                    params.mask_mode = mask_mode_enum.IGNORE
+                elif not has_masks and params.mask_mode != mask_mode_enum.NONE:
+                    params.mask_mode = mask_mode_enum.NONE
             self.timeline_visible = False
             self._sync_timeline_dock(force=True)
             self.handoff_t = time.monotonic()
@@ -1369,7 +1459,11 @@ class SlamHandoffMixin:
                     self.status[5] = "done"
                     self.touch()
                     return
-                destination, temp, exact_path, overwrite, extra_sources = raw_result
+                if len(raw_result) >= 6:
+                    destination, temp, exact_path, overwrite, extra_sources, rel_camera_masks = raw_result
+                else:
+                    destination, temp, exact_path, overwrite, extra_sources = raw_result
+                    rel_camera_masks = []
 
                 def authorize_export():
                     if self._handoff_scene_stale() or (cancel is not None and cancel.is_set()):
@@ -1387,15 +1481,26 @@ class SlamHandoffMixin:
                 if backup is not None:
                     self._schedule_handoff_cleanup(self._clean_export_backup, backup)
                 self._handoff_scene_generation = None
-                self._handoff_session = None
                 self.dataset_dir = saved_path
+                if getattr(self, "_handoff_save_exported_dir", False):
+                    self.exported_dataset_dir = saved_path
+                self._handoff_save_exported_dir = False
+                resolved_camera_masks: list[dict[str, str]] = []
+                for cam_sel, rel_file in rel_camera_masks:
+                    abs_mask = rel_file if os.path.isabs(rel_file) else os.path.join(saved_path, rel_file)
+                    if os.path.isfile(abs_mask):
+                        resolved_camera_masks.append({"camera": cam_sel, "file": abs_mask})
+                self._handoff_exported_camera_masks = resolved_camera_masks
                 masks_dir = os.path.join(self.dataset_dir, "masks")
-                has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
+                has_masks = (os.path.isdir(masks_dir) and any(os.scandir(masks_dir))) or bool(resolved_camera_masks)
                 self._configure_training_params_for_handoff(has_masks=has_masks)
                 self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
                 self.handoff_counts["in_memory"] = False
                 self.timeline_visible = False
                 self._sync_timeline_dock(force=True)
+                self._handoff_load_target = os.path.normcase(os.path.abspath(self.dataset_dir))
+                self._handoff_load_epoch = lf.slam._scene_epoch()
+                self._handoff_had_scene_cameras = bool(self._scene_camera_names())
                 lf.load_file(
                     self.dataset_dir,
                     is_dataset=True,
@@ -1414,6 +1519,10 @@ class SlamHandoffMixin:
             except Exception as error:
                 self._handoff_scene_generation = None
                 self._handoff_session = None
+                self._handoff_save_exported_dir = False
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
                 self.handoff_phase = "error"
                 self.status[5] = "error"
                 if saved_path is not None:
@@ -1425,14 +1534,52 @@ class SlamHandoffMixin:
                 return
         elif self.handoff_phase == "loading":
             names = self._scene_camera_names()
-            if names or time.monotonic() - self.handoff_t > 20.0:
-                self._apply_range_to_cameras(names)
+            load_target = getattr(self, "_handoff_load_target", None)
+            load_epoch = getattr(self, "_handoff_load_epoch", None)
+            had_cams = bool(getattr(self, "_handoff_had_scene_cameras", False))
+            epoch_changed = load_epoch is None or lf.slam._scene_epoch() != load_epoch
+            dataset_matches = True
+            if load_target is not None:
+                dp_fn = getattr(lf, "dataset_params", None)
+                dp = dp_fn() if callable(dp_fn) else None
+                loaded_path = ""
+                if dp is not None and getattr(dp, "has_params", lambda: False)():
+                    loaded_path = str(getattr(dp, "data_path", "") or "")
+                if loaded_path:
+                    if os.path.normcase(os.path.abspath(loaded_path)) != load_target:
+                        if epoch_changed:
+                            self._discard_stale_handoff()
+                            return
+                        dataset_matches = False
+            ready = bool(names) and (not had_cams or epoch_changed) and dataset_matches
+            if ready:
+                self._handoff_session = None
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
+                self._finish_camera_loading(names)
+            elif time.monotonic() - self.handoff_t > 20.0:
+                self._handoff_session = None
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
+                if load_target is not None:
+                    self.handoff_phase = "error"
+                    self.status[5] = "error"
+                    self.error = lf.ui.tr("capture.dataset_saved_training_failed").format(
+                        path=self.dataset_dir,
+                        error=lf.ui.tr("training_panel.no_dataset_loaded"),
+                    )
+                    self.touch()
+                else:
+                    self._finish_camera_loading(names)
         elif self.handoff_phase in ("settling", "handed_off"):
             self._settle_view()
 
     @staticmethod
     def _scene_camera_names() -> list[str]:
-        scene = lf.get_scene()
+        getter = getattr(lf, "get_scene", None)
+        scene = getter() if callable(getter) else None
         if scene is None:
             return []
         names = []
@@ -1444,53 +1591,24 @@ class SlamHandoffMixin:
             return []
         return names
 
-    def _apply_range_to_cameras(self, names: list[str]) -> None:
-        times = getattr(self, "frame_times", ()) or ()
-        rng = getattr(self, "capture_range", None)
-        to_disable = []
-        seen = set()
-        for name in names:
-            base = os.path.splitext(os.path.basename(name))[0]
-            pair = None
-            if base.startswith("rig_"):
+    def _finish_camera_loading(self, names: list[str]) -> None:
+        # SLAM and dataset selection already determine which cameras are exported.
+        # The rig filename pair index identifies an emitted SLAM pair, not a source frame.
+        exported_masks = list(getattr(self, "_handoff_exported_camera_masks", ()) or ())
+        self._handoff_exported_camera_masks = []
+        if exported_masks:
+            dp_fn = getattr(lf, "dataset_params", None)
+            dp = dp_fn() if callable(dp_fn) else None
+            setter = getattr(dp, "set_camera_masks", None) if dp is not None else None
+            if callable(setter) and getattr(dp, "has_params", lambda: False)():
                 try:
-                    pair = int(base.split("_")[1])
-                except (IndexError, ValueError):
-                    pair = None
-            elif base.startswith("clip") and "_rig_" in base:
-                try:
-                    pair = int(base.split("_rig_", 1)[1].split("_")[0])
-                except (IndexError, ValueError):
-                    pair = None
-            if (pair is not None and 0 <= pair < len(times)
-                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)
-                    and name not in seen):
-                seen.add(name)
-                to_disable.append(name)
-        disabled = []
-        if to_disable:
-            batch = getattr(lf, "set_camera_training_flags", None)
-            if callable(batch):
-                try:
-                    batch([(name, False) for name in to_disable])
-                    disabled = list(to_disable)
-                except Exception:
-                    for name in to_disable:
-                        try:
-                            lf.set_camera_training_enabled(name, False)
-                            disabled.append(name)
-                        except Exception:
-                            pass
-            else:
-                for name in to_disable:
-                    try:
-                        lf.set_camera_training_enabled(name, False)
-                        disabled.append(name)
-                    except Exception:
-                        pass
-        self.disabled_cameras = disabled
+                    setter(exported_masks)
+                except Exception as exc:
+                    log = getattr(lf, "log", None)
+                    if log is not None:
+                        log.warn(f"Capture: could not attach exported camera masks: {exc}")
         self.handoff_counts["cameras"] = len(names)
-        self.handoff_counts["disabled"] = len(disabled)
+        self.handoff_counts["disabled"] = 0
         self.handoff_phase = "settling"
         self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
         self.touch()
@@ -1529,7 +1647,7 @@ class SlamHandoffMixin:
             settings = lf.get_render_settings()
             if settings is not None:
                 if hasattr(settings, "show_camera_frustums"):
-                    settings.show_camera_frustums = False
+                    settings.show_camera_frustums = True
                 settings.point_cloud_mode = False
                 settings.show_grid = False
                 settings.background_color = (0.038, 0.056, 0.088)

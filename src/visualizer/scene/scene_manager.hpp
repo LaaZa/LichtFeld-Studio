@@ -5,6 +5,7 @@
 #pragma once
 #include "core/temporal_export_options.hpp"
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
@@ -14,6 +15,7 @@
 #include "core/services.hpp"
 #include "core/splat_data_mirror.hpp"
 #include "geometry/bounding_box.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/sidecar_discovery.hpp"
@@ -165,6 +167,9 @@ namespace lfs::vis {
             import_license_callback_ = std::move(callback);
         }
         std::string addSplatFile(const std::filesystem::path& path, const std::string& name = "", bool is_visible = true);
+        // Adds the skybox an import brought along as a hidden "<scan>_env" node beside its scan.
+        // The scan is already in the scene, so a failure is only logged.
+        void addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment);
         std::string addGeneratedSplatNode(std::unique_ptr<core::SplatData> model,
                                           const std::string& source_name,
                                           const std::string& desired_name,
@@ -299,6 +304,25 @@ namespace lfs::vis {
         // Rescans dataset mask folders for cameras missing masks
         // and synchronizes scene camera node mirrors.
         size_t refreshDatasetSidecars();
+
+        // Summarizes the per-camera mask target groups in the currently loaded dataset.
+        [[nodiscard]] std::vector<lfs::io::DatasetCameraGroup> getDatasetCameraGroups() const;
+
+        // Atomically validates and reconciles dataset-level static per-camera masks (--camera-mask)
+        // on the live scene cameras, ParameterManager, and automatic MaskMode state.
+        lfs::Status setDatasetCameraMasks(
+            std::vector<lfs::core::param::CameraMaskSpec> specs,
+            bool tolerate_invalid_specs = false);
+
+        // Atomically validates and reconciles live scene camera masks for an incoming config file
+        // import before ParameterManager commits the imported training configuration.
+        lfs::Status reconcileCameraMasksForConfigImport(
+            const std::vector<lfs::core::param::CameraMaskSpec>& specs,
+            const std::string& images_folder,
+            bool tolerate_invalid_specs = false);
+
+        // Reconciles automatic MaskMode across strategy roles after committing a config file import.
+        void reconcileAutoMaskModeAfterConfigImport() const;
 
         // Apply pre-loaded dataset to scene (for async loading)
         // The LoadResult comes from background thread, scene modification happens on main thread
@@ -567,6 +591,7 @@ namespace lfs::vis {
             std::string image_name;
             std::filesystem::path image_path;
             std::filesystem::path mask_path;
+            std::vector<std::filesystem::path> extra_mask_paths;
             int camera_width = 0;
             int camera_height = 0;
             int uid = 0;
@@ -576,6 +601,9 @@ namespace lfs::vis {
             bool has_alpha = false;
             bool has_image = true;
             std::optional<double> capture_seconds;
+            bool undistort_precomputed = false;
+            bool undistort_prepared = false;
+            lfs::core::UndistortParams undistort_params{};
         };
         struct InMemoryDatasetBackup {
             std::filesystem::path staging_root;
@@ -587,6 +615,16 @@ namespace lfs::vis {
             std::string loader_used;
         };
         std::optional<InMemoryDatasetBackup> in_memory_dataset_backup_;
+
+        struct CameraGroupsCache {
+            std::uint64_t camera_list_generation = 0;
+            size_t camera_count = 0;
+            std::filesystem::path norm_root;
+            std::filesystem::path norm_images;
+            std::vector<lfs::io::DatasetCameraGroup> groups;
+            bool valid = false;
+        };
+        mutable CameraGroupsCache cached_camera_groups_;
 
         SelectionState selection_;
 

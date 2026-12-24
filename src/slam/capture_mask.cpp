@@ -200,39 +200,39 @@ namespace lfs::slam {
                 }
             }
         }
-        [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
-            if (image_path.empty())
-                return std::nullopt;
-            std::error_code ec;
-            if (!core::native_fs::is_regular_file(image_path, ec))
-                return std::nullopt;
-            try {
-                auto [raw, mw, mh, mc] = core::load_image(image_path);
-                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
-                if (!raw || mw <= 0 || mh <= 0 || mc < 1)
-                    return std::nullopt;
-                auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
-                                                core::Device::CPU, core::DataType::UInt8);
-                uint8_t* dst = mask.ptr<uint8_t>();
-                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-                for (size_t i = 0; i < n; ++i) {
-                    const size_t base = i * static_cast<size_t>(mc);
-                    const uint8_t luma =
-                        mc >= 3 ? static_cast<uint8_t>(
-                                      (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
-                                       29 * static_cast<int>(raw[base + 2])) >>
-                                      8)
-                                : raw[base];
-                    dst[i] = luma > 127 ? 255 : 0;
-                }
-                return mask;
-            } catch (...) {
-                // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
-                return std::nullopt;
-            }
-        }
-
     } // namespace
+
+    std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
+        if (image_path.empty())
+            return std::nullopt;
+        std::error_code ec;
+        if (!core::native_fs::is_regular_file(image_path, ec))
+            return std::nullopt;
+        try {
+            auto [raw, mw, mh, mc] = core::load_image(image_path);
+            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
+            if (!raw || mw <= 0 || mh <= 0 || mc < 1)
+                return std::nullopt;
+            auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
+                                            core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t base = i * static_cast<size_t>(mc);
+                const uint8_t luma =
+                    mc >= 3 ? static_cast<uint8_t>(
+                                  (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                   29 * static_cast<int>(raw[base + 2])) >>
+                                  8)
+                            : raw[base];
+                dst[i] = luma > 127 ? 255 : 0;
+            }
+            return mask;
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
+            return std::nullopt;
+        }
+    }
 
     CaptureMaskSpec CaptureMaskSpec::clone() const {
         CaptureMaskSpec copy;
@@ -428,6 +428,106 @@ namespace lfs::slam {
         const bool has_t = src_lens < frame_valid_masks.size() && frame_valid_masks[src_lens].contains(source_frame_index);
         const bool has_p = src_lens < frame_mask_paths.size() && frame_mask_paths[src_lens].contains(source_frame_index);
         return has_t || has_p;
+    }
+
+    bool CaptureMaskSpec::hasDynamicMaskForFrame(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        if (hasFrameMask(lens, source_frame_index))
+            return true;
+        if (clipMask(lens, source_frame_index) != nullptr || clipUnmaskMask(lens, source_frame_index) != nullptr)
+            return true;
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        return automaticBracket(*this, auto_lens, source_frame_index)[0] != nullptr;
+    }
+
+    bool CaptureMaskSpec::hasStaticOverrideForLens(const size_t src_lens) const noexcept {
+        if (src_lens < frame_valid_masks.size()) {
+            for (const auto& [_, fm] : frame_valid_masks[src_lens]) {
+                if (fm.replaces_static || isValidCpuMaskU8(fm.unmask))
+                    return true;
+            }
+        }
+        return std::ranges::any_of(clip_unmask_masks, [src_lens](const ClipMask& cm) {
+            return cm.lens == src_lens && isValidCpuMaskU8(cm.valid);
+        });
+    }
+
+    core::Tensor CaptureMaskSpec::composeStaticLensValidMask(
+        const size_t src_lens,
+        const int native_w,
+        const int native_h,
+        const core::Tensor& base_native_mask) const {
+        if (native_w <= 0 || native_h <= 0)
+            return {};
+
+        const bool has_base = isValidCpuMaskU8(base_native_mask);
+        const bool has_ext_static =
+            (src_lens < external_static_lens_valid_mask.size() &&
+             isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) ||
+            (src_lens < extra_external_static_lens_masks.size() &&
+             std::ranges::any_of(extra_external_static_lens_masks[src_lens], isValidCpuMaskU8));
+        const bool allow_static_paint = !hasStaticOverrideForLens(src_lens);
+        const bool has_static_paint =
+            allow_static_paint && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
+        const core::Tensor* static_unmask =
+            (allow_static_paint && src_lens < static_lens_unmask_mask.size() &&
+             isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+
+        if (!has_base && !has_ext_static && !has_static_paint)
+            return {};
+        if (!has_ext_static && !has_static_paint)
+            return base_native_mask;
+
+        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
+        if (has_base &&
+            static_cast<int>(base_native_mask.shape()[1]) == native_w &&
+            static_cast<int>(base_native_mask.shape()[0]) == native_h) {
+            std::memcpy(dst, base_native_mask.ptr<uint8_t>(), total);
+        } else {
+            std::memset(dst, 255, total);
+            if (has_base) {
+                applyMaskAndNearest(dst, native_w, native_h, base_native_mask.ptr<uint8_t>(),
+                                    static_cast<int>(base_native_mask.shape()[1]),
+                                    static_cast<int>(base_native_mask.shape()[0]));
+            }
+        }
+
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
+            const auto& m = external_static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
+        }
+
+        std::vector<uint8_t> floor_mask;
+        if (static_unmask && has_static_paint) {
+            floor_mask.resize(total);
+            std::memcpy(floor_mask.data(), dst, total);
+        }
+        if (has_static_paint) {
+            const auto& m = static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (static_unmask && !floor_mask.empty()) {
+            applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, static_unmask->ptr<uint8_t>(),
+                               static_cast<int>(static_unmask->shape()[1]),
+                               static_cast<int>(static_unmask->shape()[0]));
+        }
+        return out;
     }
 
     const core::Tensor* CaptureMaskSpec::clipMask(const size_t lens, const uint64_t frame) const noexcept {

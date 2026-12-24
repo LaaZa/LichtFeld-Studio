@@ -93,7 +93,10 @@ namespace gsplat_lfs {
             cudaStream_t consumer_stream = nullptr;
             bool has_consumer_stream = false;
 
-            IntersectBufferCache() {
+            void ensure_count_readback() {
+                if (h_n_isects_pinned) {
+                    return;
+                }
 #if CUDART_VERSION >= 11020
                 void* ptr = nullptr;
                 if (cudaMallocHost(&ptr, sizeof(int64_t)) == cudaSuccess) {
@@ -413,6 +416,9 @@ namespace gsplat_lfs {
             }
 
             void begin_call(const size_t n_elements, cudaStream_t stream) {
+                // Cleanup also runs on workers that never render with gsplat.
+                // Allocate readback resources only for a real intersection.
+                ensure_count_readback();
                 ++call_count;
                 if (call_count > 1 && (call_count - 1) % kTrimWindowCalls == 0) {
                     trim_used_in_window = false;
@@ -696,18 +702,19 @@ namespace gsplat_lfs {
                 n_isects_ready_event_recorded = false;
                 destroy_cuda_event(sort_reuse_event, "cudaEventDestroy(gsplat sort cache)");
                 destroy_cuda_event(consumer_done_event, "cudaEventDestroy(gsplat consumer cache)");
-                // Pinned n_isects slot + event stay for the TLS lifetime so a
-                // mid-process release does not break a later forward on this thread.
+                // Explicit cleanup runs before Windows takes the loader lock for TLS teardown.
+                release_count_readback();
                 const bool cub_released = release_gsplat_cub_workspace();
                 const bool color_grad_released = release_gsplat_color_grad_workspace();
+                const bool ray_released = release_gsplat_ray_workspace();
                 return !cum_tiles && !isect_ids_storage && !isect_values_storage &&
                        !sort_ids_storage && !sort_values_storage &&
                        sort_reuse_event == nullptr && consumer_done_event == nullptr &&
-                       cub_released && color_grad_released;
+                       n_isects_ready_event == nullptr && h_n_isects_pinned == nullptr &&
+                       cub_released && color_grad_released && ray_released;
             }
 
-            ~IntersectBufferCache() {
-                release();
+            void release_count_readback() noexcept {
                 destroy_cuda_event(n_isects_ready_event, "cudaEventDestroy(gsplat count cache)");
                 if (h_n_isects_pinned) {
                     if (h_n_isects_is_pinned) {
@@ -718,8 +725,11 @@ namespace gsplat_lfs {
                         delete h_n_isects_pinned;
                     }
                     h_n_isects_pinned = nullptr;
+                    h_n_isects_is_pinned = false;
                 }
             }
+
+            ~IntersectBufferCache() { release(); }
         };
 
         IntersectBufferCache& get_cache() {
@@ -791,7 +801,9 @@ namespace gsplat_lfs {
 
         uint32_t n_tiles = static_cast<uint32_t>(tile_count);
         uint32_t tile_n_bits = static_cast<uint32_t>(floor(log2(n_tiles))) + 1;
-        uint32_t cam_n_bits = static_cast<uint32_t>(floor(log2(C))) + 1;
+        // A single camera needs no key bits: its id is 0, and the sentinel's tile field (n_tiles)
+        // already fits in tile_n_bits.
+        const uint32_t cam_n_bits = C > 1u ? static_cast<uint32_t>(floor(log2(C))) + 1u : 0u;
         if (tile_n_bits + cam_n_bits > 32) {
             bounds_failure("gsplat camera/tile key exceeds 64 bits");
         }

@@ -50,6 +50,16 @@ target_include_directories(lichtfeld_camera_pose_math_tests PRIVATE ${CMAKE_SOUR
 target_link_libraries(lichtfeld_camera_pose_math_tests PRIVATE GTest::gtest_main)
 add_test(NAME lichtfeld.camera_pose_math COMMAND lichtfeld_camera_pose_math_tests)
 set_tests_properties(lichtfeld.camera_pose_math PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
+add_executable(lichtfeld_camera_optics_tests test_camera_optics.cpp)
+target_compile_features(lichtfeld_camera_optics_tests PRIVATE cxx_std_23)
+target_include_directories(lichtfeld_camera_optics_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/rendering/include
+    ${CMAKE_SOURCE_DIR}/src/visualizer
+)
+target_compile_definitions(lichtfeld_camera_optics_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+target_link_libraries(lichtfeld_camera_optics_tests PRIVATE GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.camera_optics COMMAND lichtfeld_camera_optics_tests)
+set_tests_properties(lichtfeld.camera_optics PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
 add_executable(lichtfeld_collision_preview_upload_tests test_collision_preview_upload.cpp)
 target_compile_features(lichtfeld_collision_preview_upload_tests PRIVATE cxx_std_23)
 target_include_directories(lichtfeld_collision_preview_upload_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/visualizer)
@@ -914,6 +924,7 @@ set(TEST_FILES
     test_lazy_direct_storage.cpp
     test_sog_format.cpp
     test_ssog_format.cpp
+    test_lcc2_format.cpp
     test_splat_decimate.cpp
     test_ply_error_taxonomy.cpp
     test_ply_io_throughput.cpp
@@ -1078,6 +1089,7 @@ set(TEST_FILES
     test_point_cloud_selection_overlay.cpp
     test_point_cloud_render_cache_oracle.cpp
     test_viewport_grid.cpp
+    test_camera_effects_pass.cpp
     test_theme_registry.cpp
     test_viewport.cpp
     test_navigation_up_axis.cpp
@@ -1213,6 +1225,7 @@ set(TEST_FILES
     test_histogram_layout.cpp
     test_setting_row_layout.cpp
     test_rmlui_preview_decode.cpp
+    test_training_progress.cpp
     test_training_progress_publisher.cpp
     test_startup_overlay_geometry.cpp
     test_vram_hud_geometry.cpp
@@ -2527,8 +2540,15 @@ endif()
 add_test(NAME ColorVarianceContracts COMMAND color_variance_tests)
 set_tests_properties(ColorVarianceContracts PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp)
+add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp gut_camera_model_cuda.cu)
 target_compile_features(gsplat_tests PRIVATE cxx_std_23)
+set_target_properties(gsplat_tests PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+)
 target_include_directories(gsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(gsplat_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart)
@@ -2565,7 +2585,10 @@ endif()
 
 if(TARGET lfs_slam)
     add_executable(slam_gravity_tests test_slam_gravity.cpp)
-    target_include_directories(slam_gravity_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/slam/include ${PROJECT_SOURCE_DIR}/src/slam)
+    target_include_directories(slam_gravity_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/slam/include
+        ${PROJECT_SOURCE_DIR}/src/slam)
     target_link_libraries(slam_gravity_tests PRIVATE glm::glm GTest::gtest_main)
     target_compile_features(slam_gravity_tests PRIVATE cxx_std_23)
     add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)

@@ -3722,6 +3722,18 @@ namespace lfs::vis {
                 cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                auto aux_bundle = lfs::core::classify_slam_capture_drop({dropped_path});
+                if (aux_bundle.unhandled.empty() && !aux_bundle.has_capture_sources() &&
+                    aux_bundle.has_auxiliary_slam_inputs()) {
+                    cmd::OpenSlamCapture{
+                        .calibration_path = std::move(aux_bundle.calibration_json),
+                        .mask_paths = std::move(aux_bundle.mask_paths)}
+                        .emit();
+                    return;
+                }
+            }
         } else if (paths.size() >= 2) {
             std::vector<std::filesystem::path> dropped_paths;
             dropped_paths.reserve(paths.size());
@@ -3729,6 +3741,16 @@ namespace lfs::vis {
                 dropped_paths.push_back(lfs::core::utf8_to_path(path_str));
 
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
+            if (bundle.unhandled.empty() && !bundle.has_capture_sources() &&
+                bundle.has_auxiliary_slam_inputs() &&
+                (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                 gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                cmd::OpenSlamCapture{
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
+                return;
+            }
             if (bundle.is_clean_slam_drop()) {
                 if (bundle.is_plain_video_only() &&
                     !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
@@ -3786,7 +3808,7 @@ namespace lfs::vis {
             if (ext == ".resume") {
                 cmd::ShowResumeCheckpointPopup{.checkpoint_path = filepath}.emit();
                 continue;
-            } else if (lfs::io::is_ssog_path(filepath)) {
+            } else if (lfs::io::is_ssog_path(filepath) || lfs::io::is_lcc2_path(filepath)) {
                 splat_files.push_back(filepath);
             } else if (ext == ".opf") {
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
@@ -3815,7 +3837,7 @@ namespace lfs::vis {
                 } else {
                     LOG_DEBUG("Ignoring additional dropped environment map: {}", lfs::core::path_to_utf8(filepath));
                 }
-            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
+            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".lcc2" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
                        ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
                 splat_files.push_back(filepath);
             } else if (ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" ||
@@ -4010,15 +4032,25 @@ namespace lfs::vis {
         const float focal_y = std::get<1>(cam_data->get_intrinsics());
         const float height = static_cast<float>(cam_data->image_height());
 
-        // Calculate vertical FOV using the actual focal length
-        const float fov_y_rad = 2.0f * std::atan(height / (2.0f * focal_y));
-        const float fov_y_deg = glm::degrees(fov_y_rad);
-
         const bool is_equirectangular =
             cam_data->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
         // An orthographic camera has no field of view: its focal length is a pixel density.
         const bool is_orthographic_camera =
             cam_data->camera_model_type() == lfs::core::CameraModelType::ORTHO;
+
+        // Calculate vertical FOV using the actual focal length
+        float fov_focal_y = focal_y;
+        float fov_height = height;
+        if (!is_equirectangular && !is_orthographic_camera && cam_data->is_undistort_precomputed()) {
+            // GT comparison shows the undistorted photograph, so the viewport takes the same pinhole.
+            const auto& undistort = cam_data->undistort_params();
+            if (std::isfinite(undistort.dst_fy) && undistort.dst_fy > 0.0f && undistort.dst_height > 0) {
+                fov_focal_y = undistort.dst_fy;
+                fov_height = static_cast<float>(undistort.dst_height);
+            }
+        }
+        const float fov_y_rad = 2.0f * std::atan(fov_height / (2.0f * fov_focal_y));
+        const float fov_y_deg = glm::degrees(fov_y_rad);
 
         const auto focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
         auto render_settings_event = ui::RenderSettingsChanged{};

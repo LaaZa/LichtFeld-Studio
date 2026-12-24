@@ -205,14 +205,30 @@ TEST(SlamScenePublisherTest, SparseGapFillKeepsUncoveredRegionsVisibleAndHidesCo
     s1->map_points = 8;
     s1->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            1.0f, 1.0f, 0.0f,  // covered by region A
-            2.0f, 2.0f, 0.0f,  // covered by region A
-            5.0f, 2.0f, 0.0f,  // covered by region A
-            8.0f, 3.0f, 0.0f,  // covered by region A
-            50.0f, 0.0f, 0.0f, // uncovered region B
-            51.0f, 0.0f, 0.0f, // uncovered region B
-            52.0f, 0.0f, 0.0f, // uncovered region B
-            53.0f, 0.0f, 0.0f, // uncovered region B
+            1.0f,
+            1.0f,
+            0.0f, // covered by region A
+            2.0f,
+            2.0f,
+            0.0f, // covered by region A
+            5.0f,
+            2.0f,
+            0.0f, // covered by region A
+            8.0f,
+            3.0f,
+            0.0f, // covered by region A
+            50.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            51.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            52.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            53.0f,
+            0.0f,
+            0.0f, // uncovered region B
         },
         {8, 3}, lfs::core::Device::CPU);
     s1->colors = lfs::core::Tensor::ones({8, 3}, lfs::core::Device::CPU);
@@ -537,9 +553,15 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
     // (angle ~94.6 deg from +Z, visible to a 200-deg fisheye), and directly behind the rig (-Z, seen by lens 1).
     s->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            0.0f, 0.0f, 2.5f,  // in front of lens 0
-            2.5f, 0.0f, -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
-            0.0f, 0.0f, -2.5f, // directly in front of rear lens 1
+            0.0f,
+            0.0f,
+            2.5f, // in front of lens 0
+            2.5f,
+            0.0f,
+            -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
+            0.0f,
+            0.0f,
+            -2.5f, // directly in front of rear lens 1
         },
         {3, 3}, lfs::core::Device::CPU);
     s->colors = lfs::core::Tensor::from_vector(
@@ -1274,4 +1296,108 @@ TEST(SlamScenePublisherTest, ExplicitCutawayOnSlicesOutdoorAndFinalizedCloudsAnd
             EXPECT_TRUE(std::isfinite(p[i])) << "unexpected NaN after cutaway Off at " << i;
         }
     }
+}
+
+TEST(SlamScenePublisherTest, WarpEpochRescaleHidesStalePreWarpDepthAndRestoresPostWarpSurface) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::RawRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    auto make_cloud = [](float scale, size_t n) {
+        std::vector<float> pts(n * 3);
+        std::vector<float> cols(n * 3, 0.6f);
+        for (size_t i = 0; i < n; ++i) {
+            pts[3 * i + 0] = scale * (float(i % 8) * 0.1f);
+            pts[3 * i + 1] = scale * (float((i / 8) % 8) * 0.1f);
+            pts[3 * i + 2] = scale * (float(i / 64) * 0.1f);
+        }
+        return std::pair{
+            lfs::core::Tensor::from_vector(pts, {n, 3}, lfs::core::Device::CPU),
+            lfs::core::Tensor::from_vector(cols, {n, 3}, lfs::core::Device::CPU),
+        };
+    };
+
+    // 1. Live tracking at warp epoch 0 publishes compatible sparse + depth clouds.
+    auto [sparse_small, sparse_cols] = make_cloud(1.0f, 64);
+    auto [depth_small, depth_cols] = make_cloud(1.0f, 128);
+    auto s1 = makeSnapshot(1, 1, depth_small, 128);
+    s1->running = true;
+    s1->points = sparse_small;
+    s1->colors = sparse_cols;
+    s1->depth_colors = depth_cols;
+    s1->map_version = 10;
+    s1->depth_map_version = 10;
+    s1->map_warp_epoch = 0;
+    s1->depth_warp_epoch = 0;
+    s1->depth_surface_stale = false;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+
+    const auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    EXPECT_TRUE(depth_node->visible);
+
+    // 2. Normal incremental map_version tick (same warp epoch, still running) must NOT flicker/hide depth.
+    auto s2 = makeSnapshot(2, 1, depth_small, 128);
+    s2->running = true;
+    s2->points = sparse_small;
+    s2->colors = sparse_cols;
+    s2->depth_colors = depth_cols;
+    s2->map_version = 11;
+    s2->depth_map_version = 10;
+    s2->map_warp_epoch = 0;
+    s2->depth_warp_epoch = 0;
+    s2->depth_surface_stale = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    EXPECT_TRUE(scene.getNode("Camera Tracking Depth")->visible);
+
+    // 3. Global metric rescaling advances map_warp_epoch to 1 while deferred drain retains epoch-0 depth.
+    //    The tiny pre-rescale depth node must be hidden immediately and full rescaled sparse points shown.
+    auto [sparse_rescaled, sparse_rescaled_cols] = make_cloud(10.0f, 64);
+    auto s3 = makeSnapshot(3, 2, depth_small, 128);
+    s3->running = true;
+    s3->points = sparse_rescaled;
+    s3->colors = sparse_rescaled_cols;
+    s3->depth_colors = depth_cols;
+    s3->map_version = 20;
+    s3->depth_map_version = 10;
+    s3->map_warp_epoch = 1;
+    s3->depth_warp_epoch = 0;
+    s3->depth_surface_stale = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, true));
+    EXPECT_FALSE(scene.getNode("Camera Tracking Depth")->visible);
+    const auto* sparse_node = scene.getNode("Camera Tracking Points");
+    ASSERT_NE(sparse_node, nullptr);
+    EXPECT_TRUE(sparse_node->visible);
+    EXPECT_EQ(sparse_node->gaussian_count, 64u);
+
+    // 4. Fresh post-rescale depth arrives at warp epoch 1 -> Camera Tracking Depth automatically reappears.
+    auto [depth_rescaled, depth_rescaled_cols] = make_cloud(10.0f, 160);
+    auto s4 = makeSnapshot(4, 3, depth_rescaled, 160);
+    s4->running = true;
+    s4->points = sparse_rescaled;
+    s4->colors = sparse_rescaled_cols;
+    s4->depth_colors = depth_rescaled_cols;
+    s4->map_version = 20;
+    s4->depth_map_version = 20;
+    s4->map_warp_epoch = 1;
+    s4->depth_warp_epoch = 1;
+    s4->depth_surface_stale = false;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s4, scene, true));
+    EXPECT_TRUE(scene.getNode("Camera Tracking Depth")->visible);
+    EXPECT_EQ(scene.getNode("Camera Tracking Depth")->gaussian_count, 160u);
+
+    // 5. Finishing (!running) with a stale depth surface hides the stale depth node.
+    auto s5 = makeSnapshot(5, 3, depth_rescaled, 160);
+    s5->running = false;
+    s5->points = sparse_rescaled;
+    s5->colors = sparse_rescaled_cols;
+    s5->depth_colors = depth_rescaled_cols;
+    s5->map_version = 25;
+    s5->depth_map_version = 20;
+    s5->map_warp_epoch = 1;
+    s5->depth_warp_epoch = 1;
+    s5->depth_surface_stale = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s5, scene, true));
+    EXPECT_FALSE(scene.getNode("Camera Tracking Depth")->visible);
 }

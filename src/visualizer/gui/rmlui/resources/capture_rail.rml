@@ -177,12 +177,16 @@
       <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
         <span class="cs-readout cs-mask-readout">{{cov0}}</span>
         <span class="cs-readout cs-mask-readout" data-if="has_second_lens">{{cov1}}</span>
+        <div class="cs-visuals" data-if="has_capture">
+          <span class="cs-section-label" title="@tr:capture.static_camera_masks_hint">@tr:capture.static_camera_masks</span>
+          <div id="cs-camera-masks" class="cs-camera-masks"></div>
+        </div>
         <progress class="cs-step-progress" max="1" data-attr-value="mask_busy_progress" data-if="mask_busy_has_progress"></progress>
         <span class="cs-slam-msg" data-if="mask_busy_text != ''">{{mask_busy_text}}</span>
         <button type="button" class="btn btn--secondary cs-full" data-if="operator_mask_running" data-event-click="cancel_operator_mask">@tr:capture.mask_operator_stop</button>
         <span class="cs-truth">@tr:capture.mask_legend</span>
         <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
-        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || operator_mask_running">@tr:capture.next_slam</button>
+        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
       </div>
     </div>
 
@@ -301,13 +305,13 @@
           <progress class="cs-step-progress cs-export-progress" max="1" data-attr-value="handoff_progress"></progress>
         </div>
         <span class="cs-slam-msg" data-if="!handoff_busy &amp;&amp; handoff_text != ''">{{handoff_text}}</span>
-        <div class="cs-visuals" data-if="can_train">
+        <div class="cs-visuals" data-if="can_train || handoff_busy">
           <label for="cs-dataset-format" class="cs-section-label">@tr:capture.dataset_export_format</label>
-          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format">
+          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format" data-attrif-disabled="!can_train">
             <option value="bin">@tr:capture.dataset_export_binary</option>
             <option value="txt">@tr:capture.dataset_export_text</option>
           </select>
-          <label><input type="checkbox" data-checked="dataset_export_undistort"/> <span>@tr:capture.dataset_export_undistort</span></label>
+          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"/> <span>@tr:capture.dataset_export_undistort</span></label>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
         <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>

@@ -46,15 +46,16 @@ namespace lfs::training {
             for (const auto* tensor : {&background, &image}) {
                 if (!tensor->is_valid() || tensor->is_empty())
                     continue;
+                const uint32_t expected_channels = tensor == &image ? 3u : bg_channels;
                 const size_t expected = tensor == &image
-                                            ? static_cast<size_t>(bg_channels) * pixels
-                                            : static_cast<size_t>(bg_channels);
+                                            ? static_cast<size_t>(expected_channels) * pixels
+                                            : static_cast<size_t>(expected_channels);
                 if (tensor->device() != core::Device::CUDA || tensor->dtype() != core::DataType::Float32 ||
                     !tensor->is_contiguous() || tensor->numel() != expected ||
-                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != bg_channels ||
+                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != expected_channels ||
                                           tensor->shape()[1] != height || tensor->shape()[2] != width)))
                     return invalid_pop(std::format("background must be contiguous CUDA Float32 with {} elements and image layout [{},{},{}] (numel={}, ndim={}, dtype={}, device={})",
-                                                   expected, bg_channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
+                                                   expected, expected_channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
             }
             return {};
         }
@@ -134,9 +135,14 @@ namespace lfs::training {
             ctx.tile_size,
             ctx.channels,
             ctx.camera_model,
-            {}};
+            {},
+            nullptr};
         const auto stream = core::prepare_inputs_for_stream({&scores, &ctx.means, &ctx.quats, &ctx.scales, &ctx.opacities}, ctx.stream ? ctx.stream : core::getCurrentCUDAStream());
         prepare_background(ctx.bg_color, ctx.bg_image, stream);
+        if (ctx.camera_rays_oct_ref) {
+            ctx.camera_rays_oct_ref->prepare_for_stream(stream);
+            inputs.camera_rays_oct = ctx.camera_rays_oct_ref->data();
+        }
         if (!batched) {
             gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
             gsplat_lfs::record_intersect_scratch_use(stream);

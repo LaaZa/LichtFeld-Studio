@@ -27,6 +27,7 @@
 #include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "io/splat_path.hpp"
 #include "io/temporal_export.hpp"
 #include "operation/undo_entry.hpp"
@@ -1315,7 +1316,10 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true, false, &scan));
+        addEnvironmentNode(scan, std::move(environment));
     }
 
     bool SceneManager::canClearScene() const {
@@ -1835,7 +1839,49 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        return attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        auto name = attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result),
+                                          false, core::NULL_NODE, false, &scan);
+        addEnvironmentNode(scan, std::move(environment));
+        return name;
+    }
+
+    void SceneManager::addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment) {
+        const auto* const scan_node = scene_.getNodeByUuid(scan);
+        if (!environment || environment->size() == 0 || !scan_node)
+            return;
+        try {
+            if (auto allocator = makeViewerSplatTensorAllocator();
+                allocator && !lfs::io::splatTensorsRendererReady(*environment)) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*environment, allocator); !migrated)
+                    throw std::runtime_error(migrated.error().format());
+            }
+            const std::string name = makeUniqueNodeName(scene_, scan_node->name + "_env");
+            const size_t gaussian_count = environment->size();
+            core::Uuid uuid;
+            {
+                core::Scene::Transaction txn(scene_);
+                const core::NodeId id = scene_.addSplat(
+                    name, std::make_unique<core::SplatData>(std::move(*environment)), scan_node->parent_id, &uuid);
+                if (id == core::NULL_NODE)
+                    throw std::runtime_error("Failed to add splat node '" + name + "'");
+                scene_.setNodeVisibility(id, false);
+            }
+            state::PLYAdded{
+                .name = name,
+                .uuid = uuid,
+                .node_gaussians = gaussian_count,
+                .total_gaussians = scene_.getTotalGaussianCount(),
+                .is_visible = false,
+                .parent_name = "",
+                .is_group = false,
+                .node_type = static_cast<int>(core::NodeType::SPLAT)}
+                .emit();
+            LOG_INFO("Added environment '{}' ({} gaussians), hidden", name, gaussian_count);
+        } catch (const std::exception& e) {
+            LOG_WARN("Environment not added: {}", e.what());
+        }
     }
 
     size_t SceneManager::consolidateNodeModels() {
@@ -2036,6 +2082,7 @@ namespace lfs::vis {
             colmap_sparse_path_.clear();
             ppisp_path_.clear();
             merged_point_cloud_cache_.reset();
+            cached_camera_groups_ = {};
             if (replacement) {
                 dataset_path_ = std::move(replacement->root);
                 colmap_export_source_ = std::move(replacement->source);
@@ -4545,6 +4592,7 @@ namespace lfs::vis {
                     snap.image_name = cam->image_name();
                     snap.image_path = cam->image_path();
                     snap.mask_path = cam->mask_path();
+                    snap.extra_mask_paths = cam->extra_mask_paths();
                     snap.camera_width = cam->camera_width();
                     snap.camera_height = cam->camera_height();
                     snap.uid = cam->uid();
@@ -4554,6 +4602,10 @@ namespace lfs::vis {
                     snap.has_alpha = cam->has_alpha();
                     snap.has_image = cam->has_image();
                     snap.capture_seconds = cam->capture_seconds();
+                    snap.undistort_precomputed = cam->is_undistort_precomputed();
+                    snap.undistort_prepared = cam->is_undistort_prepared();
+                    if (snap.undistort_precomputed)
+                        snap.undistort_params = cam->undistort_params();
                     backup.cameras.push_back(std::move(snap));
                 }
                 if (loaded_scene.point_cloud) {
@@ -4701,30 +4753,68 @@ namespace lfs::vis {
                     };
                     std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
                     cameras.reserve(backup_to_replay->cameras.size());
+                    lfs::io::UndistortionCache undistortions;
                     for (const auto& snap : backup_to_replay->cameras) {
+                        const auto& undistort = snap.undistort_params;
+                        const bool prepared = snap.undistort_precomputed && snap.undistort_prepared;
+                        // A prepared camera reports its undistorted grid; preparing it again starts from the source lens.
+                        const bool from_source = prepared && undistort.src_width > 0 && undistort.src_height > 0;
                         auto cam = std::make_shared<lfs::core::Camera>(
                             cloneCpuTensor(snap.R),
                             cloneCpuTensor(snap.T),
-                            snap.focal_x,
-                            snap.focal_y,
-                            snap.center_x,
-                            snap.center_y,
+                            from_source ? undistort.src_fx : snap.focal_x,
+                            from_source ? undistort.src_fy : snap.focal_y,
+                            from_source ? undistort.src_cx : snap.center_x,
+                            from_source ? undistort.src_cy : snap.center_y,
                             cloneCpuTensor(snap.radial_distortion),
                             cloneCpuTensor(snap.tangential_distortion),
                             snap.camera_model_type,
                             snap.image_name,
                             snap.image_path,
                             snap.mask_path,
-                            snap.camera_width,
-                            snap.camera_height,
+                            from_source ? undistort.src_width : snap.camera_width,
+                            from_source ? undistort.src_height : snap.camera_height,
                             snap.uid,
                             snap.camera_id,
                             snap.depth_path,
                             snap.normal_path);
+                        if (prepared) {
+                            cam->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
+                            cam->prepare_undistortion();
+                            cam->restore_image_dimensions(cam->camera_width(), cam->camera_height(), false);
+                        } else if (snap.undistort_precomputed) {
+                            cam->adopt_undistortion(undistort);
+                        } else {
+                            undistortions.adopt(*cam);
+                        }
                         cam->set_has_alpha(snap.has_alpha);
                         cam->set_has_image(snap.has_image);
                         cam->set_capture_seconds(snap.capture_seconds);
+                        cam->set_extra_mask_paths(snap.extra_mask_paths);
                         cameras.push_back(std::move(cam));
+                    }
+                    if (!dataset_params.dataset.camera_masks.empty()) {
+                        const auto norm_root =
+                            lfs::io::normalize_absolute_dir_path(lfs::io::resolve_dataset_root(path));
+                        const auto norm_images =
+                            !dataset_params.dataset.images.empty()
+                                ? lfs::io::normalize_absolute_dir_path(
+                                      norm_root / lfs::core::utf8_to_path(dataset_params.dataset.images))
+                                : std::filesystem::path{};
+                        if (auto synced = lfs::io::sync_camera_masks_on_cameras(
+                                cameras, dataset_params.dataset.camera_masks, norm_root, norm_images,
+                                /*check_dimensions=*/true);
+                            !synced) {
+                            const auto error = std::format("Failed to apply camera masks: {}", synced.error().message);
+                            state::DatasetLoadCompleted{
+                                .path = path,
+                                .success = false,
+                                .error = error,
+                                .num_images = 0,
+                                .num_points = 0}
+                                .emit();
+                            return std::unexpected(error);
+                        }
                     }
                     std::shared_ptr<lfs::core::PointCloud> pc_copy;
                     if (backup_to_replay->point_cloud) {
@@ -4936,10 +5026,11 @@ namespace lfs::vis {
         }
         std::string images_folder;
         if (const auto* params = services().paramsOrNull()) {
+            const auto ds = params->copyDatasetConfig();
             if (dataset_path.empty()) {
-                dataset_path = params->getDatasetConfig().data_path;
+                dataset_path = ds.data_path;
             }
-            images_folder = params->getDatasetConfig().images;
+            images_folder = ds.images;
         }
         if (dataset_path.empty()) {
             return 0;
@@ -4971,6 +5062,224 @@ namespace lfs::vis {
             LOG_INFO("Refreshed dataset masks: {} mask(s) bound", associated->masks_bound);
         }
         return associated->masks_bound;
+    }
+
+    namespace {
+        [[nodiscard]] bool isSynchronizedColmapDatasetPath(const std::filesystem::path& path) {
+            if (path.empty())
+                return false;
+            if (lfs::training::is_synchronized_colmap_capture_manifest(path))
+                return true;
+            return lfs::training::is_synchronized_colmap_capture_manifest(
+                path / lfs::training::COLMAP_CAPTURE_TIMESTAMPS);
+        }
+
+        [[nodiscard]] std::pair<std::filesystem::path, std::filesystem::path>
+        resolveCameraMaskLookupRoots(const std::filesystem::path& scene_dataset_path,
+                                     const std::filesystem::path& config_data_path,
+                                     const std::string& images_folder,
+                                     const bool is_temporal) {
+            const bool is_sync_colmap =
+                isSynchronizedColmapDatasetPath(scene_dataset_path) ||
+                isSynchronizedColmapDatasetPath(config_data_path);
+            if (is_temporal && !is_sync_colmap)
+                return {};
+            const auto& effective_path =
+                !scene_dataset_path.empty() ? scene_dataset_path : config_data_path;
+            if (effective_path.empty())
+                return {};
+            const auto norm_root =
+                lfs::io::normalize_absolute_dir_path(lfs::io::resolve_dataset_root(effective_path));
+            const auto norm_images =
+                (!norm_root.empty() && !images_folder.empty())
+                    ? lfs::io::normalize_absolute_dir_path(
+                          norm_root / lfs::core::utf8_to_path(images_folder))
+                    : std::filesystem::path{};
+            return {norm_root, norm_images};
+        }
+    } // namespace
+
+    std::vector<lfs::io::DatasetCameraGroup> SceneManager::getDatasetCameraGroups() const {
+        if (!hasDataset() && !scene_.hasTrainingData())
+            return {};
+        const auto cameras_ptr = scene_.getAllCamerasCached();
+        if (!cameras_ptr || cameras_ptr->empty())
+            return {};
+        const std::uint64_t camera_list_generation = scene_.cameraListGeneration();
+
+        const auto* trainer_mgr = services().trainerOrNull();
+        const bool is_temporal =
+            hasTemporalCapture() ||
+            (trainer_mgr && trainer_mgr->getTrainer() &&
+             trainer_mgr->getTrainer()->isTemporalTraining());
+
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::filesystem::path config_data_path;
+        std::string images_folder;
+        if (const auto* params = services().paramsOrNull()) {
+            const auto ds = params->copyDatasetConfig();
+            config_data_path = ds.data_path;
+            images_folder = ds.images;
+        }
+        const auto [norm_root, norm_images] = resolveCameraMaskLookupRoots(
+            dataset_path, config_data_path, images_folder, is_temporal);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (cached_camera_groups_.valid &&
+                cached_camera_groups_.camera_list_generation == camera_list_generation &&
+                cached_camera_groups_.camera_count == cameras_ptr->size() &&
+                cached_camera_groups_.norm_root == norm_root &&
+                cached_camera_groups_.norm_images == norm_images) {
+                return cached_camera_groups_.groups;
+            }
+        }
+        auto groups = lfs::io::describe_dataset_camera_groups(*cameras_ptr, norm_root, norm_images);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            cached_camera_groups_ = CameraGroupsCache{
+                .camera_list_generation = camera_list_generation,
+                .camera_count = cameras_ptr->size(),
+                .norm_root = norm_root,
+                .norm_images = norm_images,
+                .groups = groups,
+                .valid = true,
+            };
+        }
+        return groups;
+    }
+
+    lfs::Status SceneManager::reconcileCameraMasksForConfigImport(
+        const std::vector<lfs::core::param::CameraMaskSpec>& specs,
+        const std::string& images_folder,
+        const bool tolerate_invalid_specs) {
+        const auto* trainer_mgr = services().trainerOrNull();
+        if (trainer_mgr && !trainer_mgr->isDatasetEditable()) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = "Cannot edit camera masks while training is active or started",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const bool is_temporal =
+            hasTemporalCapture() ||
+            (trainer_mgr && trainer_mgr->getTrainer() &&
+             trainer_mgr->getTrainer()->isTemporalTraining());
+
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::filesystem::path config_data_path;
+        if (const auto* params = services().paramsOrNull())
+            config_data_path = params->copyDatasetConfig().data_path;
+        const auto [norm_root, norm_images] = resolveCameraMaskLookupRoots(
+            dataset_path, config_data_path, images_folder, is_temporal);
+        const auto& effective_dataset_path =
+            !dataset_path.empty() ? dataset_path : config_data_path;
+        const bool is_sync_colmap =
+            isSynchronizedColmapDatasetPath(dataset_path) ||
+            isSynchronizedColmapDatasetPath(config_data_path);
+
+        const auto cameras = scene_.getAllCameras();
+        if (is_temporal && !is_sync_colmap && !specs.empty() && !tolerate_invalid_specs) {
+            std::map<double, std::vector<std::shared_ptr<lfs::core::Camera>>> frames_by_time;
+            for (const auto& cam : cameras) {
+                if (cam && cam->capture_seconds().has_value())
+                    frames_by_time[*cam->capture_seconds()].push_back(cam);
+            }
+            for (const auto& [seconds, frame_cameras] : frames_by_time) {
+                const auto frame_keys = lfs::io::detail::resolve_camera_keys(frame_cameras, {}, {});
+                if (const auto valid = lfs::io::detail::validate_camera_mask_selectors(
+                        specs, frame_keys.present_folders, frame_keys.present_camera_ids,
+                        effective_dataset_path);
+                    !valid) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::IO,
+                        .user_message = std::format("Frame at {:.6g}s: {}", seconds, valid.error().message),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+            }
+        }
+        auto synced = lfs::io::sync_camera_masks_on_cameras(
+            cameras, specs, norm_root, norm_images, /*check_dimensions=*/true,
+            tolerate_invalid_specs);
+        if (!synced) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = synced.error().message,
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (in_memory_dataset_backup_ &&
+                (effective_dataset_path.empty() ||
+                 lfs::io::paths_equivalent_or_lexically_equal(
+                     in_memory_dataset_backup_->staging_root, effective_dataset_path))) {
+                std::unordered_map<int, std::vector<std::filesystem::path>> extras_by_uid;
+                extras_by_uid.reserve(cameras.size());
+                for (const auto& cam : cameras) {
+                    if (cam)
+                        extras_by_uid.emplace(cam->uid(), cam->extra_mask_paths());
+                }
+                for (auto& snap : in_memory_dataset_backup_->cameras) {
+                    if (const auto it = extras_by_uid.find(snap.uid); it != extras_by_uid.end())
+                        snap.extra_mask_paths = it->second;
+                }
+            }
+        }
+
+        const size_t nodes_synced = scene_.syncCameraAssetPaths(true, /*transient=*/false);
+        if (nodes_synced == 0) {
+            scene_.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED,
+                                  /*transient=*/false);
+        }
+        return {};
+    }
+
+    void SceneManager::reconcileAutoMaskModeAfterConfigImport() const {
+        auto* params = services().paramsOrNull();
+        if (!params)
+            return;
+        const bool has_camera_masks = !params->copyDatasetConfig().camera_masks.empty();
+        const auto cameras = scene_.getAllCameras();
+        const bool any_dataset_file_mask = std::ranges::any_of(cameras, [](const auto& cam) {
+            return cam && (!cam->mask_path().empty() || cam->has_in_memory_mask());
+        });
+        const bool any_camera_has_alpha = std::ranges::any_of(cameras, [](const auto& cam) {
+            return cam && cam->has_alpha();
+        });
+        params->syncCameraMaskAutoMode(has_camera_masks, any_dataset_file_mask, any_camera_has_alpha);
+    }
+
+    lfs::Status SceneManager::setDatasetCameraMasks(
+        std::vector<lfs::core::param::CameraMaskSpec> specs,
+        const bool tolerate_invalid_specs) {
+        auto* params = services().paramsOrNull();
+        const std::string images_folder = params ? params->copyDatasetConfig().images : std::string{};
+        if (auto status = reconcileCameraMasksForConfigImport(
+                specs, images_folder, tolerate_invalid_specs);
+            !status) {
+            return status;
+        }
+
+        if (params) {
+            params->setDatasetCameraMasks(std::move(specs));
+            reconcileAutoMaskModeAfterConfigImport();
+            params->markDirty();
+        }
+        scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+        return {};
     }
 
     SceneManager::PreparedTrainingCheckpoint SceneManager::prepareTrainingCheckpoint(
@@ -6414,6 +6723,8 @@ namespace lfs::vis {
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
                 if (lfs::io::is_ssog_path(info.source_path)) {
                     info.source_type = "SSOG";
+                } else if (lfs::io::is_lcc2_path(info.source_path)) {
+                    info.source_type = "LCC2";
                 } else if (ext == ".sog") {
                     info.source_type = "SOG";
                 } else if (ext == ".ply") {

@@ -72,10 +72,12 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <utility>
 #ifdef _WIN32
@@ -167,7 +169,9 @@ namespace lfs::vis {
         }
 
         constexpr double kResizeSettleMinWaitSeconds = 0.001;
-        constexpr double kArenaRetryPollSeconds = 0.004;
+        // Step of the wait loops that poll a parked arena retry. Never a wake of the full frame loop.
+        constexpr double kArenaRetryWaitStepSeconds = 0.001;
+        constexpr std::string_view kArenaReadyWake = "arena_ready";
         // The runtime reports session changes only through polled events.
         constexpr double kVrSessionPollSeconds = 0.01;
 
@@ -2989,8 +2993,6 @@ namespace lfs::vis {
             const double settle_wait = rendering_manager_->secondsUntilViewportResizeSettleReady();
             consider_timeout(std::max(kResizeSettleMinWaitSeconds, settle_wait), "resize_settle");
         }
-        if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry())
-            consider_timeout(kArenaRetryPollSeconds, "arena_retry");
         if (vr_active_)
             consider_timeout(kVrSessionPollSeconds, "vr_session");
         if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
@@ -2999,6 +3001,12 @@ namespace lfs::vis {
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
         const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool poll_arena_retry = !defer_training_preview && rendering_manager_ &&
+                                      rendering_manager_->hasParkedArenaRetry();
+        // The window manager ends a wait early for its own work, such as a due swapchain
+        // resize, without reporting an event. One frame per display interval picks that up.
+        if (poll_arena_retry)
+            consider_timeout(displayFrameInterval(), "arena_retry");
         if (defer_training_preview) {
             consider_timeout(0.1, "training_preparation");
         } else if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
@@ -3045,7 +3053,27 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, flush_wait), "pipeline_cache");
         }
 
-        window_manager_->waitEvents(wait_seconds);
+        if (poll_arena_retry) {
+            // Poll only the arena here. A frame starts once it is ready or another wake is due.
+            const auto wait_started = std::chrono::steady_clock::now();
+            const bool was_closing = window_manager_->shouldClose();
+            double remaining = *wait_seconds;
+            do {
+                window_manager_->waitEvents(std::min(kArenaRetryWaitStepSeconds, remaining));
+                if (window_manager_->frameInput().had_event || hasPendingWork() ||
+                    (!was_closing && window_manager_->shouldClose()))
+                    break;
+                rendering_manager_->pollParkedArenaRetry();
+                if (!rendering_manager_->hasParkedArenaRetry()) {
+                    timeout_source = kArenaReadyWake;
+                    break;
+                }
+                remaining = *wait_seconds -
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_started).count();
+            } while (remaining > 0.0);
+        } else {
+            window_manager_->waitEvents(wait_seconds);
+        }
         last_wake_reason_ = window_manager_->frameInput().had_event ? "event" : "timeout";
         last_wake_timeout_source_ = window_manager_->frameInput().had_event ? "none" : timeout_source;
     }
@@ -3218,11 +3246,26 @@ namespace lfs::vis {
     }
 
     std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request, const int supersampling) {
+        const auto aperture = beginApertureExport(export_request, supersampling, false);
+        if (!aperture)
+            return {};
+        bool rendered = false;
+        try {
+            rendered = renderApertureSample(*aperture, 0);
+        } catch (...) {
+            releaseApertureExport(*aperture);
+            throw;
+        }
+        releaseApertureExport(*aperture);
+        return rendered ? std::make_shared<core::Tensor>(encodeApertureExport(*aperture)) : nullptr;
+    }
+
+    std::unique_ptr<ApertureExport> VisualizerImpl::beginApertureExport(const ExportImageRequest& export_request,
+                                                                        const int supersampling, const bool sample_aperture) {
         if (supersampling < 1 || supersampling > 4)
             throw std::invalid_argument("dof_supersampling must be between 1 and 4");
         const glm::ivec2 size{export_request.width, export_request.height};
-        if (export_request.mode == ExportPostProcessMode::Transparent ||
-            export_request.orthographic_override.value_or(false))
+        if (export_request.mode == ExportPostProcessMode::Transparent)
             return {};
         if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
             !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
@@ -3231,7 +3274,7 @@ namespace lfs::vis {
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
         if (!context ||
-            (supersampling != 1 && !settings.depth_of_field) ||
+            ((supersampling != 1 || sample_aperture) && !settings.depth_of_field) ||
             !RenderingManager::viewportCameraEffectsActive(settings, scene_manager_.get())) {
             return {};
         }
@@ -3248,113 +3291,206 @@ namespace lfs::vis {
             static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth / scale ||
             static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight / scale)
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
-        const glm::ivec2 render_size = size * supersampling;
-        if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
-                                                       static_cast<std::uint32_t>(render_size.y)})) {
-            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
-                                                    render_size.x, render_size.y));
+        const VkExtent2D render_extent{static_cast<std::uint32_t>(size.x) * scale, static_cast<std::uint32_t>(size.y) * scale};
+        const DofSchedule dof_schedule(static_cast<std::uint32_t>(size.y));
+        std::uint64_t dof_scratch_bytes =
+            settings.depth_of_field ? dof_schedule.scratchBytes(static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y))
+                                    : 0;
+        if (sample_aperture) {
+            // The samples rotate through every frame slot, each with its own scratch and scene copy.
+            const std::uint64_t scene_copy_bytes = std::uint64_t{4} * render_extent.width * render_extent.height;
+            dof_scratch_bytes += (context->framesInFlight() - 1) * (dof_scratch_bytes + scene_copy_bytes);
         }
-        if (!context->waitForSubmittedFrames())
-            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
-        offscreen_interop_.reset();
+        if (!context->fitsOffscreenCaptureAttachments(render_extent, dof_scratch_bytes)) {
+            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
+                                                    render_extent.width, render_extent.height));
+        }
 
+        const bool orthographic = export_request.orthographic_override.value_or(settings.orthographic);
+        settings.orthographic = orthographic;
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            settings.ortho_scale = *export_request.ortho_scale_override;
+        }
         if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
             settings.focal_length_mm = export_request.focal_length_mm;
         if (export_request.mode == ExportPostProcessMode::Opaque)
             settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
-        auto viewport = viewport_;
-        viewport.setViewMatrix(export_request.rotation, export_request.translation);
-        viewport.windowSize = render_size;
-        viewport.frameBufferSize = render_size;
+        auto aperture = std::make_unique<ApertureExport>(ApertureExport{
+            .settings = settings,
+            .viewport = viewport_,
+            .size = size,
+            .reference_height = export_request.reference_height});
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            aperture->viewport.ortho_scale_override.reset();
+        }
+        const glm::ivec2 render_size = size * supersampling;
+        aperture->viewport.setViewMatrix(export_request.rotation, export_request.translation);
+        aperture->viewport.windowSize = render_size;
+        aperture->viewport.frameBufferSize = render_size;
+        const int ortho_ref_height =
+            export_request.reference_height > 0 ? export_request.reference_height : render_size.y;
+        const float render_ortho_scale = aperture->viewport.rasterOrthoScale(
+            settings.ortho_scale, render_size.y, static_cast<float>(ortho_ref_height));
+        const float ortho_extent_world =
+            orthographic ? static_cast<float>(render_size.y) / rendering::sanitizeRasterOrthoScale(render_ortho_scale)
+                         : 0.0f;
+        rendering::FrameView view;
+        view.size = render_size;
+        view.focal_length_mm = settings.focal_length_mm;
+        view.orthographic = orthographic;
+        view.ortho_scale = render_ortho_scale;
+        aperture->lens = {.focus_distance = settings.focusDistanceForView(aperture->viewport.getViewMatrix()),
+                          .pupil_radius = orthographic ? settings.depthOfFieldOrthoSlope(ortho_extent_world)
+                                                       : settings.depthOfFieldPupilRadius(),
+                          .intrinsics = view.getCameraIntrinsics(),
+                          .output_scale = static_cast<float>(scale),
+                          .orthographic = orthographic};
+        if (sample_aperture) {
+            const auto& samples = apertureLattice();
+            aperture->samples.assign(samples.begin(), samples.end());
+            if (!orthographic) {
+                constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
+                const float background_radius =
+                    aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
+                if (largest_cell * background_radius > dof_schedule.radius_limit)
+                    LOG_WARN("Depth of field export: the background blur of {:.0f} pixels is too wide to fill evenly", background_radius);
+            }
+        }
+        aperture->revision = rendering_manager_->offscreenRevision(*scene_manager_, render_size.y, aperture->reference_height);
+        return aperture;
+    }
+
+    void VisualizerImpl::requireUnchangedView(const ApertureExport& aperture) const {
+        if (aperture.samples.size() == 1)
+            return; // A single render cannot disagree with another one.
+        if (vr_active_ || !RenderingManager::viewportCameraEffectsActive(aperture.settings, scene_manager_.get()) ||
+            rendering_manager_->offscreenRevision(*scene_manager_, aperture.viewport.windowSize.y, aperture.reference_height) != aperture.revision)
+            throw std::runtime_error("The scene, playback time or viewport size changed during the export");
+    }
+
+    bool VisualizerImpl::renderApertureSample(ApertureExport& aperture, const std::size_t index) {
+        requireUnchangedView(aperture);
+        auto* const context = window_manager_->getVulkanContext();
+        if (!context->waitForSubmittedFrames())
+            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
+        offscreen_interop_.reset();
+
+        const auto& sample = aperture.samples.at(index);
+        const bool several = aperture.samples.size() > 1;
+        const glm::ivec2 render_size = aperture.viewport.windowSize;
+        const auto camera = aperture.lens.apertureCamera(aperture.viewport.getRotationMatrix(), aperture.viewport.getTranslation(), sample.position);
+        auto viewport = aperture.viewport;
+        viewport.setViewMatrix(viewport.getRotationMatrix(), camera.translation);
+        auto lens = aperture.lens;
+        lens.intrinsics = camera.intrinsics;
+        const glm::vec2 ortho_shear = several && lens.orthographic ? camera.ortho_shear : glm::vec2(0.0f);
         RenderingManager::VulkanMeshFrame mesh;
         const RenderingManager::RenderContext request{
             .viewport = viewport,
-            .settings = settings,
+            .settings = aperture.settings,
             .screen_size_px = render_size,
             .scene_manager = scene_manager_.get(),
             .vulkan_context = context,
             .deterministic_export = true,
             .offscreen_capture = true,
             .offscreen_mesh_frame = &mesh,
-            .offscreen_reference_height = export_request.reference_height,
-            .offscreen_render_scale = static_cast<float>(scale)};
+            .offscreen_reference_height = aperture.reference_height,
+            .offscreen_render_scale = lens.output_scale,
+            .intrinsics_override = several && !lens.orthographic ? std::optional(camera.intrinsics) : std::nullopt,
+            .ortho_shear = ortho_shear,
+            .ortho_focus_distance = lens.focus_distance};
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
-        const auto release_retired_resources = [&] {
-            if (frame.command_buffer != VK_NULL_HANDLE)
-                gui_manager_->releaseOffscreenViewportScratch(frame.frame_slot);
-            offscreen_interop_.reset();
-            rendering_manager_->releasePreviewImageResources();
-        };
-        try {
-            const auto output = rendering_manager_->renderVulkanFrame(request);
-            if (output.offscreen_unsupported)
-                return {};
-            if (!output.rendered || output.size != render_size)
-                throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
-            offscreen_interop_ = std::make_unique<ViewportInteropService>();
-            bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
-            offscreen_interop_->prepareFrame(*context, false);
-            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
-                                               static_cast<std::uint32_t>(render_size.y)},
-                                              clear, frame)) {
-                throw std::runtime_error(context->lastError());
-            }
-            if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
-                                                       settings, viewport.getViewMatrix(), scale))
-                throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
-            auto capture = context->captureAndEndActiveFrameRgba();
-            if (!capture)
-                throw std::runtime_error(capture.error());
-            release_retired_resources();
-            if (capture->width != render_size.x || capture->height != render_size.y)
-                throw std::runtime_error("Unexpected offscreen viewport dimensions");
-            auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
-                                           core::Device::CPU, core::DataType::UInt8);
-            auto* dst = rgb.ptr<std::uint8_t>();
-            if (supersampling == 1) {
-                for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
-                    std::memcpy(dst, capture->rgba.data() + i, 3);
-            } else {
-                // Capture bytes are display encoded. Average light, then encode for PNG/JPEG.
-                static const auto linear = [] {
-                    std::array<float, 256> values{};
-                    for (std::size_t i = 0; i < values.size(); ++i)
-                        values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
-                    return values;
-                }();
-                const auto stride = static_cast<std::size_t>(capture->width) * 4;
-                const auto factor = static_cast<std::size_t>(supersampling);
-                const auto inverse_samples = 1.0f / static_cast<float>(factor * factor);
-                for (std::size_t y = 0; y < static_cast<std::size_t>(size.y); ++y) {
-                    for (std::size_t x = 0; x < static_cast<std::size_t>(size.x); ++x) {
-                        const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
-                        std::array<float, 3> sum{};
-                        for (std::size_t row = 0; row < factor; ++row) {
-                            for (std::size_t column = 0; column < factor; ++column) {
-                                const auto* sample = source + row * stride + column * 4;
-                                for (std::size_t channel = 0; channel < sum.size(); ++channel)
-                                    sum[channel] += linear[sample[channel]];
-                            }
-                        }
-                        for (const float channel : sum) {
-                            const float light = std::clamp(channel * inverse_samples, 0.0f, 1.0f);
-                            const float encoded = light <= 0.0031308f
-                                                      ? light * 12.92f
-                                                      : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
-                            *dst++ = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
-                        }
+        const auto output = rendering_manager_->renderVulkanFrame(request);
+        if (output.offscreen_unsupported)
+            return false;
+        if (!output.rendered || output.size != render_size)
+            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+        offscreen_interop_ = std::make_unique<ViewportInteropService>();
+        bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+        offscreen_interop_->prepareFrame(*context, false);
+        if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
+                                           static_cast<std::uint32_t>(render_size.y)},
+                                          clear, frame)) {
+            throw std::runtime_error(context->lastError());
+        }
+        aperture.frame_slots.insert(frame.frame_slot);
+        if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
+                                                   aperture.settings, viewport.getViewMatrix(), lens,
+                                                   sample.half_extent, ortho_shear))
+            throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
+        const auto capture = context->captureAndEndActiveFrameRgba(false, several);
+        if (!capture)
+            throw std::runtime_error(capture.error());
+        if (capture->width != render_size.x || capture->height != render_size.y)
+            throw std::runtime_error("Unexpected offscreen viewport dimensions");
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        if (!several && render_size == aperture.size) {
+            aperture.image = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+            auto* dst = aperture.image.ptr<std::uint8_t>();
+            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                std::memcpy(dst, capture->rgba.data() + i, 3);
+            return true;
+        }
+        // Capture bytes are display encoded. Average light, then encode once for PNG/JPEG.
+        static const auto linear = [] {
+            std::array<float, 256> values{};
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
+            return values;
+        }();
+        aperture.light.resize(width * height, glm::vec3(0.0f));
+        const auto stride = static_cast<std::size_t>(capture->width) * 4;
+        const auto factor = static_cast<std::size_t>(render_size.x) / width;
+        const float weight = sample.weight / static_cast<float>(factor * factor);
+        tbb::parallel_for(std::size_t{0}, height, [&](const std::size_t y) {
+            for (std::size_t x = 0; x < width; ++x) {
+                const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
+                glm::vec3 sum(0.0f);
+                for (std::size_t row = 0; row < factor; ++row) {
+                    for (std::size_t column = 0; column < factor; ++column) {
+                        const auto* pixel = source + row * stride + column * 4;
+                        sum += glm::vec3(linear[pixel[0]], linear[pixel[1]], linear[pixel[2]]);
                     }
                 }
+                aperture.light[y * width + x] += weight * sum;
             }
-            return std::make_shared<core::Tensor>(std::move(rgb));
-        } catch (...) {
-            context->discardOffscreenFrame();
-            if (context->waitForSubmittedFrames())
-                release_retired_resources();
-            throw;
-        }
+        });
+        return true;
+    }
+
+    core::Tensor VisualizerImpl::encodeApertureExport(ApertureExport& aperture) const {
+        requireUnchangedView(aperture);
+        if (aperture.light.empty())
+            return std::move(aperture.image);
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        auto rgb = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+        tbb::parallel_for(std::size_t{0}, height, [&, dst = rgb.ptr<std::uint8_t>()](const std::size_t y) {
+            for (std::size_t i = y * width * 3; i < (y + 1) * width * 3; ++i) {
+                const float light = std::clamp(aperture.light[i / 3][static_cast<int>(i % 3)], 0.0f, 1.0f);
+                const float encoded = light <= 0.0031308f
+                                          ? light * 12.92f
+                                          : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
+                dst[i] = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
+            }
+        });
+        return rgb;
+    }
+
+    void VisualizerImpl::releaseApertureExport(const ApertureExport& aperture) {
+        auto* const context = window_manager_->getVulkanContext();
+        context->discardOffscreenFrame();
+        if (!context->waitForSubmittedFrames())
+            return;
+        for (const auto slot : aperture.frame_slots)
+            gui_manager_->releaseOffscreenViewportScratch(slot);
+        offscreen_interop_.reset();
+        rendering_manager_->releasePreviewImageResources();
     }
 
     bool VisualizerImpl::trainingPreviewDeferred() const {
@@ -3396,21 +3532,33 @@ namespace lfs::vis {
         // Frames no input asked for (GUI animation, Python redraws, training updates) would run far
         // above the display rate when presenting does not block. Wakes without input start at most
         // one display interval after the last presented frame started; requests stay queued for this
-        // frame, and work posted meanwhile is picked up by the next wait.
+        // frame. Posted work and an arena turn granted to a parked retry end the wait: training
+        // blocks on both.
         // Stochastic refinement is finite work, not a periodic animation. Keep
         // polling input between samples, but let available GPU slots advance it.
         const bool refinement_pending = rendering_manager_ &&
                                         rendering_manager_->frameDemandLedger().hasPendingRequest(
                                             FrameReason::StochasticAccumulation);
-        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending) {
+        // The preceding wait may already have been granted the arena turn.
+        const bool arena_ready = last_wake_timeout_source_ == kArenaReadyWake;
+        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending && !arena_ready) {
             const auto ready_at = *last_presented_frame_start_ +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double>(displayFrameInterval()));
-            while (!window_manager_->frameInput().hasUserInput()) {
-                const double remaining =
+            while (!window_manager_->frameInput().hasUserInput() && !window_manager_->shouldClose()) {
+                if (hasPendingWork())
+                    break;
+                double remaining =
                     std::chrono::duration<double>(ready_at - std::chrono::steady_clock::now()).count();
                 if (remaining <= 0.0)
                     break;
+                if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry() &&
+                    !isPreparingTrainingPreview()) {
+                    rendering_manager_->pollParkedArenaRetry();
+                    if (!rendering_manager_->hasParkedArenaRetry())
+                        break;
+                    remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
+                }
                 window_manager_->waitEvents(remaining);
             }
         }
@@ -3717,7 +3865,9 @@ namespace lfs::vis {
             capture_view_rendered = vulkan_frame.rendered;
             if (!vulkan_frame.rendered)
                 viewport_presentations.clear();
-            rendering_manager_->retainVksplatScratch();
+            // Passive training previews must not restart the idle scratch release timer.
+            if (!(is_training && preview_refresh_only))
+                rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
             last_rendered_view_fingerprint_ = current_view_fingerprint;
@@ -4299,10 +4449,12 @@ namespace lfs::vis {
         }
         std::optional<lfs::io::project::ParameterManagerSnapshot>
             parameter_snapshot;
+        std::optional<ParameterManager::CameraMaskAutoState> camera_mask_auto_state;
         bool parameters_dirty = false;
         if (auto* const param_mgr = getParameterManager();
             param_mgr && param_mgr->ensureLoaded()) {
             parameters_dirty = param_mgr->isDirty();
+            camera_mask_auto_state = param_mgr->captureCameraMaskAutoState();
             if (auto captured =
                     param_mgr->capturePendingProjectState();
                 captured) {
@@ -4325,6 +4477,9 @@ namespace lfs::vis {
             param_mgr && parameter_snapshot) {
             param_mgr->installValidatedPendingProjectState(
                 *parameter_snapshot);
+            if (camera_mask_auto_state) {
+                param_mgr->restoreCameraMaskAutoState(*camera_mask_auto_state);
+            }
             if (parameters_dirty) {
                 param_mgr->markDirty();
             }
@@ -5887,11 +6042,31 @@ namespace lfs::vis {
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {
         const bool dataset_editable = !trainer_manager_ || trainer_manager_->isDatasetEditable();
-        auto result = parameter_manager_->importConfigFile(path, dataset_editable, getTrainer() && getTrainer()->isTemporalTraining());
-        if (!result) {
-            state::ConfigLoadFailed{.path = path, .error = std::string(result.error().detail())}.emit();
+        const bool is_temporal = getTrainer() && getTrainer()->isTemporalTraining();
+        auto candidate = parameter_manager_->previewConfigFileImport(path, dataset_editable, is_temporal);
+        if (!candidate) {
+            state::ConfigLoadFailed{.path = path, .error = std::string(candidate.error().detail())}.emit();
             return;
         }
+        if (dataset_editable && scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            if (auto status = scene_manager_->reconcileCameraMasksForConfigImport(
+                    candidate->dataset.camera_masks, candidate->dataset.images);
+                !status) {
+                state::ConfigLoadFailed{.path = path, .error = std::string(status.error().user_message())}.emit();
+                return;
+            }
+        }
+        parameter_manager_->importTrainingParams(
+            *candidate, candidate->overrides.has_optimization_key("mask_mode"));
+        if (scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            scene_manager_->reconcileAutoMaskModeAfterConfigImport();
+        } else {
+            parameter_manager_->syncCameraMaskAutoMode(
+                !candidate->dataset.camera_masks.empty(), false, false);
+        }
+        parameter_manager_->markDirty();
 
         // Bump scene generation so all panels (e.g. training panel) pick up
         // the new parameter values.  Without this, importing a config after a

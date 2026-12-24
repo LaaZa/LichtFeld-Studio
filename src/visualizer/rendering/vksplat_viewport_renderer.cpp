@@ -1914,6 +1914,13 @@ namespace lfs::vis {
             uniforms.fy = intrinsics.focal_y;
             uniforms.cx = intrinsics.center_x;
             uniforms.cy = intrinsics.center_y;
+            if (frame_view.orthographic && (frame_view.ortho_shear.x != 0.0f || frame_view.ortho_shear.y != 0.0f)) {
+                // Data camera space is +X right, +Y down, +Z forward (shifted by eye_setback).
+                uniforms.dist_coeffs[0] = frame_view.ortho_shear.x;
+                uniforms.dist_coeffs[1] = -frame_view.ortho_shear.y;
+                uniforms.dist_coeffs[2] = frame_view.ortho_focus_distance + eye_setback;
+                uniforms.dist_coeffs[3] = 0.0f;
+            }
 
             const glm::mat3 camera_to_world =
                 lfs::rendering::dataCameraToWorldFromVisualizerRotation(frame_view.rotation);
@@ -2247,8 +2254,43 @@ namespace lfs::vis {
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
     }
 
+    void VksplatViewportRenderer::resetPassiveHandoffWait() noexcept {
+        passive_handoff_wait_started_at_ = {};
+        passive_handoff_wait_ms_ = 0.0;
+        passive_handoff_wait_recorded_ = false;
+    }
+
+    void VksplatViewportRenderer::recordPassiveHandoffPoll(
+        const bool ready,
+        const std::chrono::steady_clock::time_point now) noexcept {
+        const bool waiting = passive_handoff_wait_started_at_ != std::chrono::steady_clock::time_point{};
+        if (!ready) {
+            if (!waiting) {
+                passive_handoff_wait_started_at_ = now;
+            }
+            passive_handoff_wait_recorded_ = false;
+            return;
+        }
+        if (waiting) {
+            const double wait_ms = std::clamp(
+                std::chrono::duration<double, std::milli>(now - passive_handoff_wait_started_at_).count(),
+                0.0, 200.0);
+            passive_handoff_wait_ms_ = passive_handoff_wait_ms_ > 0.0
+                                           ? 0.7 * passive_handoff_wait_ms_ + 0.3 * wait_ms
+                                           : wait_ms;
+            passive_handoff_wait_started_at_ = {};
+            passive_handoff_wait_recorded_ = true;
+        } else if (!std::exchange(passive_handoff_wait_recorded_, false)) {
+            passive_handoff_wait_ms_ *= 0.7;
+        }
+    }
+
     void VksplatViewportRenderer::cancelArenaHandoff() {
         handoff_wait_started_at_ = {};
+        // Keep the smoothed wait: idle scratch release cancels handoffs while
+        // training runs, and the preview budget still needs the estimate.
+        passive_handoff_wait_started_at_ = {};
+        passive_handoff_wait_recorded_ = false;
         if (arena_handoff_token_ == 0) {
             return;
         }
@@ -2288,6 +2330,8 @@ namespace lfs::vis {
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
         if (arena_handoff_token_ == 0) {
             handoff_wait_started_at_ = {};
+            passive_handoff_wait_started_at_ = {};
+            passive_handoff_wait_recorded_ = false;
             return false;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -2296,6 +2340,7 @@ namespace lfs::vis {
             // immediately so passive and explicit refreshes never starve.
             arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
             handoff_wait_started_at_ = {};
+            resetPassiveHandoffWait();
         } else {
             if (handoff_wait_started_at_ == std::chrono::steady_clock::time_point{}) {
                 handoff_wait_started_at_ = now;
@@ -2304,9 +2349,16 @@ namespace lfs::vis {
                 // active trainer retains its owed turns.
                 arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
             }
-            (void)is_explicit_edit;
         }
         const bool ready = arena.render_frame_ready(arena_handoff_token_);
+        if (trainer_actively_running) {
+            if (is_explicit_edit) {
+                passive_handoff_wait_started_at_ = {};
+                passive_handoff_wait_recorded_ = false;
+            } else {
+                recordPassiveHandoffPoll(ready, now);
+            }
+        }
         if (ready) {
             handoff_wait_started_at_ = {};
         }
@@ -2569,6 +2621,7 @@ namespace lfs::vis {
         // Arena boundary callbacks take sync_mutex_ before readback_mutex_. Keep
         // cancellation in that same order so reset cannot invert the pair.
         cancelArenaHandoff();
+        resetPassiveHandoffWait();
         clearPendingSharedScratchTimings();
         pending_group_scratch_bytes_ = 0;
         pending_lod_engine_wait_value_ = 0;
@@ -3965,8 +4018,12 @@ namespace lfs::vis {
         shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
 
         // 12.5% headroom keeps sparse chunk regrows infrequent without
-        // over-committing 50% dead tail above the live requirement.
-        const std::size_t slack = required_bytes / 8;
+        // over-committing 50% dead tail above the live requirement. Only the
+        // first allocation adds it, and only while VRAM is not short.
+        const auto* const pressure_arena =
+            shared_scratch_.block ? nullptr : lfs::core::GlobalArenaManager::instance().try_get_arena();
+        const bool under_pressure = pressure_arena && pressure_arena->is_under_memory_pressure();
+        const std::size_t slack = under_pressure ? 0 : required_bytes / 8;
         const std::size_t target_bytes = alignUp(
             std::max(required_bytes + slack, kSharedScratchMinBytes),
             kSharedScratchPageBytes);
@@ -4696,6 +4753,8 @@ namespace lfs::vis {
         cancelArenaHandoff();
         clearPendingSharedScratchTimings();
         if (release_shared) {
+            // No training run shares this scratch any more, or its arena is rebuilt.
+            resetPassiveHandoffWait();
             pending_group_scratch_bytes_ = 0;
         }
         if (shared_scratch_group_) {
@@ -4731,6 +4790,12 @@ namespace lfs::vis {
         releaseIdleReadbackStagingBuffersLocked();
         drainOutputImagePool(false, /*readback_mutex_held=*/true);
         trimOutputImagePoolIdle();
+    }
+
+    void VksplatViewportRenderer::markSharedScratchReclaimEligible() noexcept {
+        if (shared_scratch_.block) {
+            shared_scratch_.viewer_idle_reclaim_eligible.store(true, std::memory_order_release);
+        }
     }
 
     bool VksplatViewportRenderer::prepareSharedScratchForArenaShrink(
@@ -6709,8 +6774,8 @@ namespace lfs::vis {
 
         using AccessScope = VulkanImageBarrierTracker::AccessScope;
         const bool cross_queue_output = context.hasDedicatedComputeQueue();
-        const AccessScope fragment_sample{
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        const AccessScope viewport_sample{
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_READ_BIT,
         };
         const AccessScope external_dependency{};
@@ -6725,7 +6790,7 @@ namespace lfs::vis {
                 context.imageBarriers().imageLayout(image, output.image_generation) !=
                 VK_IMAGE_LAYOUT_UNDEFINED;
             const AccessScope source = has_previous_contents && !cross_queue_output
-                                           ? fragment_sample
+                                           ? viewport_sample
                                            : external_dependency;
             context.imageBarriers().transitionImage(cmd,
                                                     image,
@@ -6738,7 +6803,7 @@ namespace lfs::vis {
         const auto releaseToFragmentSampling = [&](const VkImage image,
                                                    const AccessScope producer) {
             // On the async-compute path the batch's timeline signal and the GUI
-            // submit's FRAGMENT_SHADER wait form the consumer dependency. A
+            // submit's shader-stage wait form the consumer dependency. A
             // fragment destination stage in this compute-family command buffer is
             // both invalid and unable to synchronize the other queue.
             context.imageBarriers().transitionImage(
@@ -6748,7 +6813,7 @@ namespace lfs::vis {
                 VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 producer,
-                cross_queue_output ? external_dependency : fragment_sample);
+                cross_queue_output ? external_dependency : viewport_sample);
         };
 
         const bool has_pixel_state = uniforms.sort_capacity > 0 &&
@@ -9092,6 +9157,9 @@ namespace lfs::vis {
                 resident_depth_wave_capacity_ > 0 ? resident_depth_wave_capacity_ : HIGS_DEPTH_WAVE_INSTANCES);
             if (request.depth_view || request.normal_view || request.require_exact_depth)
                 uniforms.mip_filter |= 2u;
+            if (request.fringe_depth_fallback && !request.frame_view.orthographic &&
+                !request.depth_view && !request.normal_view && !depth_capture_expected_)
+                uniforms.mip_filter |= 16u;
         }
 
         // This pass re-reads the resident sort buffers in shared arena scratch:
@@ -9872,6 +9940,10 @@ namespace lfs::vis {
         // anti-aliasing flag; the raster reads them independently.
         if (request.depth_view || request.normal_view || request.require_exact_depth) {
             uniforms.mip_filter |= 2u;
+        }
+        if (request.fringe_depth_fallback && !request.frame_view.orthographic &&
+            !request.depth_view && !request.normal_view && !depth_capture_expected_) {
+            uniforms.mip_filter |= 16u;
         }
         const bool higs_warmup_frame = prepared.warmup;
         const bool higs_active = prepared.inputs.survivors;
@@ -10835,8 +10907,11 @@ namespace lfs::vis {
         put(LFS_VK_CUSTOM_CENTER_SLOT, glm::vec4(center, 0.0f));
         put(LFS_VK_CUSTOM_CAMERA_POSITION_SLOT, glm::vec4(request.frame_view.translation, 0.0f));
         put(LFS_VK_CUSTOM_INTRINSICS_SLOT, glm::vec4(camera.fx, camera.fy, camera.cx, camera.cy));
-        put(LFS_VK_CUSTOM_DISTORTION_SLOT, glm::vec4(camera.dist_coeffs[0], camera.dist_coeffs[1],
-                                                     camera.dist_coeffs[2], camera.dist_coeffs[3]));
+        put(LFS_VK_CUSTOM_DISTORTION_SLOT,
+            request.frame_view.orthographic
+                ? glm::vec4(0.0f)
+                : glm::vec4(camera.dist_coeffs[0], camera.dist_coeffs[1],
+                            camera.dist_coeffs[2], camera.dist_coeffs[3]));
         // The camera model without the renderer's 3DGUT projection bit.
         put_bits(LFS_VK_CUSTOM_IMAGE_SLOT, camera.camera_width, camera.camera_height,
                  camera.camera_model & ((1u << kVkSplatProjectionModeShift) - 1u), 0u);

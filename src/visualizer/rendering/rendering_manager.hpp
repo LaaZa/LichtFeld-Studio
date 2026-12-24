@@ -129,6 +129,9 @@ namespace lfs::vis {
             VulkanMeshFrame* offscreen_mesh_frame = nullptr;
             int offscreen_reference_height = 0;
             float offscreen_render_scale = 1.0f;
+            std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in offscreen pixels.
+            glm::vec2 ortho_shear{0.0f};
+            float ortho_focus_distance = 0.0f;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
@@ -385,6 +388,25 @@ namespace lfs::vis {
         [[nodiscard]] Result<bool> prepareShaderExport(const ExportLease& lease, const core::SplatData* model = nullptr, const RenderSettings* settings = nullptr);
         // The frame of renderExportImage: its size, and banded splat depth when meshes are on screen.
         [[nodiscard]] ExportFrame exportImageFrame(SceneManager* scene_manager, const ExportImageRequest& request);
+        // Live inputs of an offscreen frame that its copied settings do not freeze.
+        struct OffscreenRevision {
+            std::uint64_t render_generation = 0;
+            std::uint64_t selection_generation = 0;
+            std::uint64_t replacement_epoch = 0;
+            std::uint64_t custom_effect_generation = 0;
+            float scene_time = 0.0f;
+            std::optional<double> temporal_seconds;
+            TemporalSplatPreviewTimes temporal_previews;
+            std::optional<lfs::rendering::GaussianRevealState> reveal;
+            std::optional<shaders::CustomRevealContext> custom_reveal;
+            std::shared_ptr<const std::filesystem::path> environment_map;
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+            float rasterization_scale = 1.0f; // Follows the height of the live view.
+            bool orthographic = false;
+            float ortho_scale = 0.0f;
+            bool operator==(const OffscreenRevision&) const = default;
+        };
+        [[nodiscard]] OffscreenRevision offscreenRevision(const SceneManager& scene_manager, int target_height, int reference_height) const;
         Status selectExportPrograms(std::string_view host);
         template <class Post, class Draw>
         auto drawWithShaders(const ExportLease* lease, Post&& post, Draw&& draw, std::stop_token stop = {}, const std::function<Result<bool>()>& prepare = {}) -> std::invoke_result_t<Draw&>;
@@ -1171,6 +1193,8 @@ namespace lfs::vis {
         };
 
         static constexpr auto CAMERA_METRICS_REFRESH_INTERVAL = std::chrono::milliseconds(500);
+        // Each refresh runs a full trainer forward and SSIM pass, which competes with running training.
+        static constexpr auto CAMERA_METRICS_TRAINING_REFRESH_INTERVAL = std::chrono::milliseconds(2000);
         static constexpr auto GT_COMPARISON_IMAGE_GRACE_PERIOD = std::chrono::milliseconds(300);
         static constexpr auto GT_COMPARISON_IMAGE_RETRY_COOLDOWN = std::chrono::seconds(2);
 
@@ -1325,6 +1349,10 @@ namespace lfs::vis {
         std::atomic<bool> vksplat_terminal_release_pending_{false};
         std::chrono::steady_clock::time_point vksplat_idle_since_{};
         bool vksplat_scratch_released_ = false;
+        // The arena pressure query takes the CUDA driver lock, so idle passes reuse its result.
+        static constexpr auto ARENA_PRESSURE_CHECK_INTERVAL = std::chrono::milliseconds(250);
+        std::chrono::steady_clock::time_point last_arena_pressure_check_{};
+        bool last_arena_under_pressure_ = false;
         VkImage vulkan_external_viewport_image_ = VK_NULL_HANDLE;
         VkImageView vulkan_external_viewport_image_view_ = VK_NULL_HANDLE;
         VkImageLayout vulkan_external_viewport_image_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
