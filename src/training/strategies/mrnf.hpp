@@ -5,6 +5,7 @@
 #pragma once
 
 #include "blob_seeding.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "istrategy.hpp"
@@ -14,11 +15,13 @@
 #include "strategy_utils.hpp"
 #include "support_envelope.hpp"
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 
 namespace lfs::training::sh_value {
     class ShNMutationBatch;
@@ -47,6 +50,7 @@ class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
 class MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+class MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
 class MRNFStrategyTest_EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores_Test;
 class MRNFStrategyTest_GrowAndSplitResetsOptimizerStateForParents_Test;
 class MRNFStrategyTest_SHDegree0KeepsShNEmptyAndFusedAdamUsableAfterGrowth_Test;
@@ -167,6 +171,30 @@ namespace lfs::training {
         void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> fn) override {
             _blob_seed_reject_fn = std::move(fn);
         }
+        void set_coarse_resolution_cap(float cap_fraction) override;
+        // True once the blob seeder has seen what the sampler will show it.
+        [[nodiscard]] bool blob_views_complete() const noexcept;
+        [[nodiscard]] const lfs::core::param::SchedulePolicy& schedule() const noexcept { return _schedule; }
+        // What the schedule makes of the private state at `iter`, read by tests only.
+        struct DebugState {
+            float coarse_resolution_cap;
+            int blob_views_seen;        // full-resolution draws
+            int blob_unique_views_seen; // different views among them
+            bool persistent_growth;
+            int growth_capacity;
+            size_t exchange_quota; // with `live` rows and none freed yet
+        };
+        [[nodiscard]] DebugState debug_state(int iter = 0, size_t live = 0) const {
+            return {.coarse_resolution_cap = _coarse_resolution_cap,
+                    .blob_views_seen = _full_res_blob_views_seen,
+                    .blob_unique_views_seen = static_cast<int>(_full_res_blob_view_uids.size()),
+                    .persistent_growth = persistent_growth(),
+                    .growth_capacity = growth_capacity(iter),
+                    .exchange_quota = exchange_quota(iter, live, 0)};
+        }
+        // MRNF_RETIRE_SHARE x rate x live at iter, tapering linearly from first_iter (the first refine at the
+        // cap) to 0 at stop; 0 before the cap.
+        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live, double rate = 1.0);
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -204,6 +232,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
         friend class ::MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
         friend class ::MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+        friend class ::MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeMarksSplitParentsAndChildrenNewborn_Test;
         friend class ::MRNFStrategyTest_RemoveGaussiansKeepsGrowthExchangeStateAligned_Test;
@@ -237,7 +266,7 @@ namespace lfs::training {
         void soft_delete_rows(const lfs::core::Tensor& indices);
 
         // Growth at the cap (mrnf_growth.cpp).
-        void fold_step_error(int iter);
+        void fold_step_stats_dense(int iter);
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
@@ -288,9 +317,6 @@ namespace lfs::training {
         void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
-        // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
-        // cap) to 0 at stop; 0 before the cap.
-        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
         size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
@@ -367,7 +393,6 @@ namespace lfs::training {
         size_t active_count() const;
         size_t free_count() const;
         size_t trainable_free_count() const;
-        [[nodiscard]] lfs::core::Tensor get_active_indices() const;
         void mark_as_free(const lfs::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
         std::pair<lfs::core::Tensor, int64_t> fill_free_slots_with_data(
@@ -378,13 +403,16 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* precomputed_free_indices = nullptr,
+            size_t* precomputed_free_offset = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr;
         std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
+        lfs::core::param::SchedulePolicy _schedule; // of _params
 
         std::shared_ptr<CameraDataset> _views;
 
@@ -474,6 +502,11 @@ namespace lfs::training {
         double _scale_lr_current = 0.0;
         double _mean_lr_gamma = 1.0;
         double _scale_lr_gamma = 1.0;
+
+        // Set by the trainer during the fast schedule's coarse stage; 1 at full resolution.
+        float _coarse_resolution_cap = 1.0f;
+        int _full_res_blob_views_seen = 0;                // full-resolution draws, repeats included
+        std::unordered_set<int> _full_res_blob_view_uids; // the distinct views among them
     };
 
 } // namespace lfs::training

@@ -44,6 +44,7 @@ namespace lfs::io {
         constexpr size_t DEFAULT_IO_THREADS = 2;
         constexpr size_t DEFAULT_COLD_THREADS = 2;
         constexpr size_t DEFAULT_MAX_CACHE_BYTES = 0;
+        constexpr size_t DEFAULT_MAX_DECODED_CACHE_BYTES = 0;
         constexpr int DEFAULT_JPEG_QUALITY = 95;
         constexpr size_t DEFAULT_MAX_SPILL_BYTES = size_t{16} << 30;
         constexpr std::uintmax_t DEFAULT_MIN_SPILL_FREE_BYTES = std::uintmax_t{20} << 30;
@@ -107,6 +108,13 @@ namespace lfs::io {
         SidecarPolicy mask_policy = SidecarPolicy::WarnAndContinue;
         SidecarPolicy depth_policy = SidecarPolicy::WarnAndContinue;
         SidecarPolicy normal_policy = SidecarPolicy::WarnAndContinue;
+
+        // Maximum host RAM for decoded uint8 CHW frames (0 = auto-sized within the host
+        // RAM cache budget and earlyoom-safe headroom). Set > 0 to enforce an explicit cap.
+        size_t max_decoded_cache_bytes = config::DEFAULT_MAX_DECODED_CACHE_BYTES;
+        // Keep decoded uint8 CHW frames in host RAM, up to the cap, so that later epochs
+        // upload them instead of decoding again.
+        bool enable_decoded_u8_cache = true;
     };
 
     /**
@@ -265,6 +273,15 @@ namespace lfs::io {
             std::uint64_t succeeded_sequences = 0;
             std::uint64_t cancelled_sequences = 0;
             std::uint64_t failed_sequences = 0;
+            // Decoded uint8 CHW host-RAM cache stats
+            size_t decoded_u8_cache_entries = 0;
+            size_t decoded_u8_cache_bytes = 0;
+            size_t decoded_u8_cache_hits = 0;
+            size_t decoded_u8_cache_misses = 0;
+            size_t decoded_u8_cache_evictions = 0;
+            size_t decoded_u8_cache_bypasses = 0;
+            size_t decoded_u8_cache_cap_bytes = 0;
+            size_t gpu_jpeg_batch_decodes = 0;
         };
 
         explicit PipelinedImageLoader(PipelinedLoaderConfig config = {});
@@ -316,6 +333,24 @@ namespace lfs::io {
         [[nodiscard]] std::filesystem::path run_spill_directory() const;
 
     private:
+        // An RGB image in [3, height, width] layout.
+        struct DecodedU8Frame {
+            size_t height = 0;
+            size_t width = 0;
+            std::unique_ptr<uint8_t[]> pixels;
+
+            [[nodiscard]] size_t bytes() const { return 3 * height * width; }
+            [[nodiscard]] lfs::core::TensorShape shape() const { return {3, height, width}; }
+        };
+
+        struct PinnedStagingSlot {
+            void* ptr = nullptr;
+            size_t capacity = 0;
+            CUevent_st* ready_event = nullptr;
+        };
+
+        static constexpr size_t PINNED_STAGING_SLOTS = 2;
+
         struct PrefetchedImage {
             size_t sequence_id;
             std::uint64_t loader_generation = 0;
@@ -323,6 +358,7 @@ namespace lfs::io {
             LoadParams params;
             std::string cache_key;
             std::shared_ptr<std::vector<uint8_t>> jpeg_data;
+            std::shared_ptr<const DecodedU8Frame> decoded_u8;
             std::vector<uint8_t> raw_bytes;
             bool is_cache_hit = false;
             bool is_original_jpeg = false;
@@ -586,7 +622,31 @@ namespace lfs::io {
         CUevent_st* record_sidecar_ready_event(cudaStream_t stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
 
+        [[nodiscard]] HostMemorySnapshot sample_host_memory() const;
         [[nodiscard]] HostMemorySnapshot sample_host_memory_cached() const;
+        [[nodiscard]] bool is_decoded_u8_cache_eligible(const LoadParams& params) const;
+        [[nodiscard]] size_t current_decoded_u8_budget_bytes() const;
+        [[nodiscard]] bool has_decoded_u8_cache_entry(const std::string& cache_key) const;
+        std::shared_ptr<const DecodedU8Frame> get_from_decoded_u8_cache(const std::string& cache_key);
+        std::shared_ptr<const DecodedU8Frame> load_cached_decoded_u8(const std::string& cache_key,
+                                                                     const LoadParams& params);
+        // A full cache keeps the frames it holds. Every view comes up once per epoch, so making room for one frame by
+        // dropping another cannot raise the hit rate, but would cost a copy and an allocation on every miss.
+        [[nodiscard]] bool has_room_for_decoded_u8_frame(size_t frame_bytes) const;
+        bool put_in_decoded_u8_cache(const std::string& cache_key,
+                                     std::shared_ptr<const DecodedU8Frame> frame,
+                                     std::uint64_t expected_generation);
+        size_t trim_decoded_u8_cache_to_bytes(size_t target_bytes, bool count_evictions);
+        void invalidate_decoded_u8_cache_entry(const std::string& cache_key);
+        void capture_decoded_u8_tensor(const std::string& cache_key,
+                                       const LoadParams& params,
+                                       const lfs::core::Tensor& tensor,
+                                       cudaStream_t stream,
+                                       std::uint64_t expected_generation);
+        void* ensure_pinned_staging_slot(PinnedStagingSlot& slot, size_t required_bytes);
+        void release_pinned_staging_slot(PinnedStagingSlot& slot);
+        static void copy_decoded_u8_frame(const DecodedU8Frame& frame, lfs::core::Tensor& output, cudaStream_t stream);
+        static lfs::core::Tensor upload_decoded_u8_frame(const DecodedU8Frame& frame, cudaStream_t stream);
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
@@ -678,6 +738,22 @@ namespace lfs::io {
         std::unordered_map<std::string, JpegCacheEntry> jpeg_cache_;
         mutable std::mutex jpeg_cache_mutex_;
         std::atomic<size_t> jpeg_cache_bytes_{0};
+
+        struct DecodedU8CacheEntry {
+            std::shared_ptr<const DecodedU8Frame> frame;
+            std::list<std::string>::iterator lru_it;
+            size_t size_bytes = 0;
+        };
+        size_t max_decoded_u8_cache_bytes_ = 0;
+        bool decoded_u8_shares_ram_budget_ = true;
+        std::list<std::string> decoded_u8_lru_;
+        std::unordered_map<std::string, DecodedU8CacheEntry> decoded_u8_cache_;
+        mutable std::mutex decoded_u8_cache_mutex_;
+        std::atomic<size_t> decoded_u8_cache_bytes_{0};
+        std::atomic<size_t> decoded_u8_freed_since_trim_{0};
+        std::array<PinnedStagingSlot, PINNED_STAGING_SLOTS> decode_pinned_staging_{};
+        std::atomic<bool> pinned_staging_unavailable_{false};
+
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
         size_t total_physical_ram_bytes_ = 0;
         mutable std::mutex host_mem_mutex_;

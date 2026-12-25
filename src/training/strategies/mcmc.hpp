@@ -40,6 +40,8 @@ namespace lfs::training {
         // IStrategy interface implementation
         void initialize(const lfs::core::param::OptimizationParameters& optimParams) override;
         void post_backward(int iter, RenderOutput& render_output) override;
+        bool fold_step_stats_sparse(
+            int backward_iter, const uint32_t* visible_indices, size_t n_visible, void* stream) override;
         bool is_refining(int iter) const override;
         void step(int iter) override;
         void for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) override;
@@ -73,7 +75,6 @@ namespace lfs::training {
         void restart_mean_lr() override;
 
         // Exposed for testing
-        int add_new_gs_test() { return add_new_gs(); }
         int add_new_gs_with_indices_test(const lfs::core::Tensor& sampled_idxs);
         int relocate_gs_test() { return relocate_gs(); }
 
@@ -81,16 +82,12 @@ namespace lfs::training {
         friend class ::CropDampingStrategyTest_McmcRejectedRowsAreNeverSampledAtZeroScale_Test;
 
         // Helper functions
-        lfs::core::Tensor multinomial_sample(const lfs::core::Tensor& weights, int n, bool replacement = true);
         int relocate_gs();
         int add_new_gs();
         // Appends a copy of each sampled row, then splits each source's
         // opacity and scale over it and its copies.
         void append_relocated_copies(const lfs::core::Tensor& sampled_idxs, const lfs::core::Tensor& ratios);
         void inject_noise();
-        void update_optimizer_for_relocate(const lfs::core::Tensor& sampled_indices,
-                                           const lfs::core::Tensor& dead_indices,
-                                           ParamType param_type);
         lfs::core::Tensor get_sampling_weights() const;
         // What the sampler reads: the error scores, floored at 1e-12 as they
         // are read. Only frozen rows, crop damping or an ROI share make it
@@ -117,6 +114,7 @@ namespace lfs::training {
         lfs::core::Tensor _error_score_max;
         int _error_score_windows = 0;
         int _current_iteration = 0;
+        bool _step_stats_folded_sparse = false;
     };
 
 } // namespace lfs::training

@@ -12,6 +12,7 @@
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
+#include "core/schedule_policy.hpp"
 #include "io/project_path.hpp"
 #include "io/video/video_color.hpp"
 #include "licht_test_support.hpp"
@@ -786,6 +787,92 @@ TEST(ArgumentParserTest, ViewDirectoryIncludesUsdAndPreservesFiltering) {
         ASSERT_TRUE(parsed) << parsed.error();
         EXPECT_EQ((*parsed)->view_paths, expected);
         EXPECT_FALSE((*parsed)->project_path);
+    }
+}
+
+TEST(ArgumentParserTest, GuiViewAcceptsMultipleSpaceSeparatedRepeatedAndBarePaths) {
+    const auto directory = make_test_path("lfs_arg_parser_view_multi");
+    const auto first = std::filesystem::path(directory) / "z_classic.ply";
+    const auto second = std::filesystem::path(directory) / "a_fast.ply";
+    const auto third = std::filesystem::path(directory) / "m_third.sog";
+    const auto project = std::filesystem::path(directory) / "scene.licht";
+    for (const auto& path : {first, second, third, project}) {
+        std::ofstream(path).put('\n');
+    }
+
+    const auto first_text = first.string();
+    const auto second_text = second.string();
+    const auto third_text = third.string();
+    const auto project_text = project.string();
+
+    // Space-separated paths after -v preserve exact argument order and accept trailing flags.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            first_text.c_str(),
+            second_text.c_str(),
+            third_text.c_str(),
+            "--no-splash",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second, third}));
+        EXPECT_FALSE((*parsed)->project_path);
+    }
+
+    // Repeated -v / --view and --view=<path> followed by another path work too.
+    {
+        const auto joined = "--view=" + first_text;
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            joined.c_str(),
+            second_text.c_str(),
+            "-v",
+            third_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second, third}));
+    }
+
+    // Multiple bare positional paths load as view paths.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            first_text.c_str(),
+            second_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second}));
+    }
+
+    // Mixing a .licht project with another view file fails cleanly.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            project_text.c_str(),
+            first_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            first_text.c_str(),
+            project_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
     }
 }
 
@@ -3795,16 +3882,16 @@ TEST(ArgumentParserTest, CalibrationCorrectionIsOnByDefaultAndTurnsOff) {
                                  OptimizationParameters::mcmc_defaults(), OptimizationParameters::igs_plus_defaults()})
         EXPECT_TRUE(defaults.calibration_correction);
     OptimizationParameters defaults;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1000);
     defaults.steps_scaler = .7506f;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 751);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 751);
     // Zero or below means no step scaling, and the correction never starts on the untrained scene.
     for (const float unscaled : {0.f, -1.f}) {
         defaults.steps_scaler = unscaled;
-        EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000) << unscaled;
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1000) << unscaled;
     }
     defaults.steps_scaler = 1e-4f;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1);
 
     const auto data = make_test_path("calibration_args");
     const char* plain[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str()};
@@ -4444,8 +4531,7 @@ TEST(ArgumentParserTest, PpispAutomaticActivationSentinelSurvivesParsing) {
     EXPECT_TRUE(optimization.ppisp_use_controller);
     EXPECT_EQ(optimization.ppisp_controller_activation_step, -1);
     EXPECT_EQ(optimization.iterations, 60'000u);
-    EXPECT_EQ(optimization.resolved_ppisp_controller_activation_step(
-                  optimization.resolved_total_iterations()),
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(optimization).ppisp_controller_start,
               50'000);
 }
 
@@ -4464,7 +4550,7 @@ TEST(ArgumentParserTest, PpispExplicitActivationRemainsAbsolute) {
     std::filesystem::remove(path);
     ASSERT_TRUE(parsed) << parsed.error();
     EXPECT_EQ((*parsed)->optimization.ppisp_controller_activation_step, 1'234);
-    EXPECT_EQ((*parsed)->optimization.resolved_ppisp_controller_activation_step(90'000),
+    EXPECT_EQ(lfs::core::param::SchedulePolicy((*parsed)->optimization).ppisp_controller_start,
               1'234);
 }
 

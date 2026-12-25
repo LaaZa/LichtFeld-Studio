@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/async_task_manager.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/collision.hpp"
 #include "core/data_loading_service.hpp"
 #include "core/error_bus.hpp"
@@ -2063,9 +2064,12 @@ namespace lfs::vis::gui {
                     output_path = lfs::core::param::default_dataset_output_path(cmd.path);
                 }
             }
+            auto* const data_loader = viewer_->getDataLoader();
+            // Only the loader still knows which options the command line set, until the next reset.
+            const auto command_line = data_loader ? data_loader->getParameters().overrides
+                                                  : lfs::core::param::ExplicitTrainingOverrides{};
             if (!viewer_->resetUntitledSessionForReplaceLoad())
                 return;
-            auto* const data_loader = viewer_->getDataLoader();
             if (!data_loader) {
                 LOG_ERROR("LoadFile: no data loader");
                 return;
@@ -2131,7 +2135,7 @@ namespace lfs::vis::gui {
             }
             data_loader->setParameters(params);
             import_state_.apply_auto_crop.store(cmd.apply_auto_crop);
-            startAsyncImport(cmd.path, params, false, cmd.preserve_view);
+            startAsyncImport(cmd.path, params, false, cmd.preserve_view, command_line);
         });
 
         state::DatasetLoadStarted::when([this](const auto& e) {
@@ -3598,7 +3602,8 @@ namespace lfs::vis::gui {
 
     bool AsyncTaskManager::startAsyncImport(const std::filesystem::path& path,
                                             const lfs::core::param::TrainingParameters& params,
-                                            const bool replace_on_commit, const bool preserve_view) {
+                                            const bool replace_on_commit, const bool preserve_view,
+                                            const lfs::core::param::ExplicitTrainingOverrides& command_line) {
         if (isImporting()) {
             LOG_WARN("Import already in progress");
             return false;
@@ -3634,7 +3639,7 @@ namespace lfs::vis::gui {
 
         const auto job = import_state_.job;
         import_state_.thread.emplace(
-            [this, job, path, replace_on_commit](const std::stop_token stop_token) noexcept {
+            [this, job, path, replace_on_commit, command_line](const std::stop_token stop_token) noexcept {
                 jobs_.work(job);
                 const auto record_failure = [this, job](const char* detail) noexcept {
                     try {
@@ -3690,6 +3695,12 @@ namespace lfs::vis::gui {
                     {
                         const std::lock_guard lock(import_state_.mutex);
                         local_params = import_state_.params;
+                    }
+                    if (auto masks = lfs::training::discoverCameraMasks(local_params, command_line, stop_token);
+                        !masks.empty()) {
+                        local_params.dataset.camera_masks = masks;
+                        const std::lock_guard lock(import_state_.mutex);
+                        import_state_.params.dataset.camera_masks = std::move(masks);
                     }
 
                     const auto parse_centralize = [](const std::string& s) {
@@ -5075,8 +5086,11 @@ namespace lfs::vis::gui {
         geometry.center_y = node.camera->center_y();
         geometry.width = static_cast<float>(node.camera->camera_width());
         geometry.height = static_cast<float>(node.camera->camera_height());
-        geometry.model = node.camera->camera_model_type();
+        // An undistorted camera's intrinsics are a pinhole's, whatever lens took its image.
+        geometry.model = core::calibratedCameraModel(
+            node.camera->camera_model_type(), node.camera->is_undistort_prepared());
         if (rotation.size() < 9 || translation.size() < 3 ||
+            !std::isfinite(geometry.focal_x) || !std::isfinite(geometry.focal_y) ||
             geometry.focal_x <= 0.0F || geometry.focal_y <= 0.0F ||
             geometry.width <= 0.0F || geometry.height <= 0.0F) {
             return geometry;
@@ -5094,11 +5108,7 @@ namespace lfs::vis::gui {
         geometry.center = glm::vec3(camera_to_world[3]);
         geometry.forward = glm::normalize(
             glm::vec3(camera_to_world * glm::vec4{0.0F, 0.0F, 1.0F, 0.0F}));
-        geometry.fov = std::max({
-            std::atan(geometry.width / (2.0F * geometry.focal_x)),
-            std::atan(geometry.height / (2.0F * geometry.focal_y)),
-            glm::radians(1.0F),
-        });
+        geometry.fov = core::computeCameraHalfFov(*node.camera);
         geometry.pose_valid =
             std::isfinite(geometry.center.x) && std::isfinite(geometry.center.y) &&
             std::isfinite(geometry.center.z) && std::isfinite(geometry.forward.x) &&
@@ -5109,6 +5119,9 @@ namespace lfs::vis::gui {
     bool AsyncTaskManager::sameCameraSelectionGeometry(
         const CameraSelectionState::CameraGeometry& first,
         const CameraSelectionState::CameraGeometry& second) {
+        // No operation reads an unusable camera, and its NaN values would never compare equal.
+        if (!first.pose_valid && !second.pose_valid)
+            return first.model == second.model;
         if (first.focal_x != second.focal_x || first.focal_y != second.focal_y ||
             first.center_x != second.center_x || first.center_y != second.center_y ||
             first.width != second.width || first.height != second.height ||
@@ -5170,6 +5183,7 @@ namespace lfs::vis::gui {
             options.operation == CameraSelectionOperation::Distinct ||
             options.operation == CameraSelectionOperation::CropBoxVisibility;
         const bool needs_image_path = options.operation == CameraSelectionOperation::Blurry;
+        std::vector<std::shared_ptr<core::Camera>> cameras;
         built->records.reserve(group->children.size());
         if (needs_image_path)
             built->image_paths.reserve(group->children.size());
@@ -5186,8 +5200,12 @@ namespace lfs::vis::gui {
                     built->image_paths.push_back(node->camera->image_path());
                 if (needs_geometry)
                     built->geometries.push_back(snapshotCameraSelectionGeometry(scene, *node));
+                if (options.operation == CameraSelectionOperation::EveryN)
+                    cameras.push_back(node->camera);
             }
         }
+        if (options.operation == CameraSelectionOperation::EveryN)
+            built->camera_keys = manager->cameraGroupKeys(cameras);
         const auto* cropbox = scene.getNodeById(options.cropbox_id);
         if (options.operation == CameraSelectionOperation::CropBoxVisibility) {
             if (!cropbox || !cropbox->cropbox)
@@ -5363,8 +5381,11 @@ namespace lfs::vis::gui {
                     append_candidates(camera_selection::random(
                         candidate_indices.size(), options.percentage, generator));
                 } else if (options.operation == CameraSelectionOperation::EveryN) {
-                    append_candidates(camera_selection::every_n(
-                        candidate_indices.size(), options.every_n, cancelled));
+                    std::vector<std::string> camera_keys;
+                    camera_keys.reserve(candidate_indices.size());
+                    for (const size_t index : candidate_indices)
+                        camera_keys.push_back(snapshot->camera_keys[index]);
+                    append_candidates(camera_selection::every_n_grouped(camera_keys, options.every_n, cancelled));
                 } else if (options.operation == CameraSelectionOperation::Distinct) {
                     selected = camera_selection::distinct_ordered(
                         snapshot->geometries, candidate_indices, options.overlap, cancelled,

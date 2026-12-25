@@ -9,9 +9,11 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_defaults.hpp"
 #include "core/property_display_name.hpp"
+#include "core/schedule_policy.hpp"
 #include "python/python_runtime.hpp"
 #include "training/trainer.hpp"
 #include "visualizer/core/parameter_manager.hpp"
@@ -183,6 +185,8 @@ namespace lfs::python {
 
     std::any resolve_optimization_builtin_default(const PropertyMeta& meta, const OptimizationParameters& active) {
         auto source = OptimizationParameters::defaults_for_strategy(active.strategy);
+        if (meta.id == "training_schedule")
+            return resolve_optimization_default(meta, source);
         if (meta.id != "training_profile" &&
             core::param::canonical_training_profile_name(active.training_profile) ==
                 core::param::kTrainingProfileLidar) {
@@ -191,6 +195,10 @@ namespace lfs::python {
         // Capacity-dependent defaults follow the current capacity, not edited rates.
         if (meta.id != "max_cap")
             source.max_cap = active.max_cap;
+        if (active.fast_schedule) {
+            source.apply_automatic_schedule(core::param::views_for_image_count_scaler(active.image_count_scaler));
+            return resolve_optimization_default(meta, source);
+        }
         // Resetting iterations removes a manual override but retains dataset scaling.
         const float scale = meta.id == "iterations" ? active.image_count_scaler : active.steps_scaler;
         if (std::isfinite(scale) && scale > 0.0f && scale != 1.0f)
@@ -702,6 +710,36 @@ namespace lfs::python {
                 p = std::move(candidate);
             });
         }
+
+        void set_active_training_schedule(const std::string_view schedule) {
+            const auto canonical = core::param::canonical_training_schedule_name(schedule);
+            if (canonical.empty())
+                throw std::invalid_argument("training_schedule must be 'fast' or 'linear'");
+            auto* const pm = get_parameter_manager();
+            if (const auto meta = PropertyRegistry::instance().get_property("optimization", "training_schedule");
+                meta && meta->needs_restart()) {
+                if (const auto* tm = get_trainer_manager()) {
+                    const auto* current_params = pm ? &pm->getActiveParams() : &get_default_params();
+                    const std::any current_val = current_params->training_schedule;
+                    const std::any new_val = std::string(canonical);
+                    if (!tm->canChangeProperty(*meta, current_val, new_val)) {
+                        throw std::invalid_argument(
+                            LOCF("training.reset_before_param_change", core::prop::property_display_name(*meta)));
+                    }
+                }
+            }
+            if (!pm) {
+                modify_params([canonical](auto& p) { p.apply_training_schedule(canonical); });
+                return;
+            }
+            const auto changes = write_tracking_changes(
+                "optimization", pm->getActiveParams(), [&](auto&) { pm->setTrainingSchedule(canonical); });
+            notify_changes("optimization", changes);
+            // A count typed earlier no longer holds the run back from following the views.
+            if (canonical == core::param::kTrainingScheduleFast &&
+                core::param::is_mrnf_strategy(pm->getActiveStrategy()) && get_auto_schedule_static_manual_override())
+                static_cast<void>(clear_auto_schedule_manual_override_and_reconcile());
+        }
     } // namespace
 
     bool PyOptimizationParams::has_params() const {
@@ -815,10 +853,28 @@ namespace lfs::python {
             if (const auto* const manager = get_parameter_manager())
                 manual_temporal_strategy = manager->getActiveStrategy();
         }
+        const bool selects_schedule = !vis::ParameterManager::runInProgress() && !temporal_training_scene();
         modify_params([&](auto& p) {
-            auto candidate = p.scaled_to_iterations(target);
+            // Before a run, a new count scales the classic schedule. The default count brings back the default steps
+            // themselves, because scaling a shorter schedule back up would round them.
+            auto source = p;
+            const bool selects_linear =
+                selects_schedule && target != p.iterations && core::param::is_mrnf_strategy(p.strategy);
+            if (selects_schedule && target != p.iterations) {
+                if (p.fast_schedule) {
+                    source = vis::ParameterManager::classicSchedule(p);
+                } else if (core::param::is_mrnf_strategy(p.strategy)) {
+                    auto defaults = p;
+                    defaults.apply_classic_mrnf_schedule_defaults(p.image_count_scaler);
+                    if (target == defaults.iterations)
+                        source = std::move(defaults);
+                }
+            }
+            auto candidate = source.scaled_to_iterations(target);
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
+            if (selects_linear)
+                candidate.training_schedule = std::string(core::param::kTrainingScheduleLinear);
             if (const auto error = candidate.validate(); !error.empty())
                 throw std::invalid_argument(error);
             if (const auto* tm = get_trainer_manager()) {
@@ -864,6 +920,10 @@ namespace lfs::python {
         }
         if (prop_id == "training_profile") {
             set_active_training_profile(nb::cast<std::string>(value));
+            return;
+        }
+        if (prop_id == "training_schedule") {
+            set_active_training_schedule(nb::cast<std::string>(value));
             return;
         }
 
@@ -1025,6 +1085,11 @@ namespace lfs::python {
 
         if (prop_id == "training_profile") {
             set_active_training_profile(core::param::kTrainingProfileSfm);
+            return;
+        }
+        if (prop_id == "training_schedule") {
+            set_active_training_schedule(
+                OptimizationParameters::defaults_for_strategy(params().strategy).training_schedule);
             return;
         }
 
@@ -1635,10 +1700,15 @@ namespace lfs::python {
             .def(
                 "apply_step_scaling",
                 [](PyOptimizationParams&, float new_scaler) {
-                    modify_params([new_scaler](auto& opt) {
-                        auto candidate = opt;
+                    const bool selects_schedule = !vis::ParameterManager::runInProgress();
+                    modify_params([new_scaler, selects_schedule](auto& opt) {
+                        auto candidate = selects_schedule && opt.fast_schedule
+                                             ? vis::ParameterManager::classicSchedule(opt)
+                                             : opt;
+                        if (selects_schedule && opt.fast_schedule)
+                            candidate.training_schedule = std::string(core::param::kTrainingScheduleLinear);
                         const float clamped = std::max(0.0f, new_scaler);
-                        const float prev = opt.steps_scaler;
+                        const float prev = candidate.steps_scaler;
                         if (clamped > 0.0f) {
                             const float ratio = (prev > 0.0f) ? (clamped / prev) : clamped;
                             candidate.scale_steps(ratio);
@@ -1705,9 +1775,7 @@ namespace lfs::python {
             .def_prop_rw("ppisp_freeze_from_sidecar", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); }, "Freeze PPISP learning and reuse a PPISP sidecar during training")
             .def_prop_rw("ppisp_sidecar_path", [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().ppisp_sidecar_path); }, [](PyOptimizationParams& self, const std::string& v) { self.params().ppisp_sidecar_path = lfs::core::utf8_to_path(v); }, "Path to a PPISP sidecar used for frozen PPISP training")
             .def_prop_rw("ppisp_controller_activation_step", [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; }, [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); }, "Iteration to start controller distillation (negative = default schedule)")
-            .def_prop_ro("resolved_ppisp_activation_step", [](PyOptimizationParams& self) {
-                const auto& params = self.params();
-                return params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()); }, "Resolved controller activation iteration for the current schedule")
+            .def_prop_ro("resolved_ppisp_activation_step", [](PyOptimizationParams& self) { return core::param::SchedulePolicy(self.params()).ppisp_controller_start; }, "Resolved controller activation iteration for the current schedule")
             .def_prop_rw("ppisp_controller_lr", [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; }, [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); }, "Learning rate for PPISP controller")
             .def_prop_rw("ppisp_freeze_gaussians", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); }, "Freeze Gaussians during controller distillation")
             .def_prop_rw("export_sky_shell", [](PyOptimizationParams& self) { return self.params().export_sky_shell; }, [](PyOptimizationParams& self, bool v) { self.set("export_sky_shell", nb::cast(v)); }, "Export the learned skysphere as a separate Gaussian shell")
@@ -1729,6 +1797,8 @@ namespace lfs::python {
             .def_prop_rw("lidar_depth_late_floor", [](PyOptimizationParams& self) { return self.params().lidar_depth_late_floor; }, [](PyOptimizationParams& self, float v) { self.set("lidar_depth_late_floor", nb::cast(v)); }, "Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)")
             .def_prop_rw("training_profile", [](PyOptimizationParams& self) { return self.params().training_profile; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, "Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)")
             .def("apply_training_profile", [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, nb::arg("profile"), "Apply a named training profile ('sfm' or 'lidar')")
+            .def_prop_rw("training_schedule", [](PyOptimizationParams& self) { return self.params().training_schedule; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_schedule(v); }, "Training schedule preset: 'fast' (16k steps, sublinear above 300 images) or 'linear' (classic 30k steps, 10k per 100 images)")
+            .def_prop_ro("supports_training_schedule", [](PyOptimizationParams& self) { return self.params().supports_automatic_schedule() && !temporal_training_scene(); }, "Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data")
             .def_prop_rw("flat_init", [](PyOptimizationParams& self) { return self.params().flat_init; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.flat_init = v; }); }, "Initialize Gaussians as flat surfels aligned to point cloud surface normals")
             .def_prop_rw("flat_init_ratio", [](PyOptimizationParams& self) { return self.params().flat_init_ratio; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_ratio", nb::cast(v)); }, "Initial normal-to-tangent thickness ratio when flat_init is enabled")
             .def_prop_rw("flat_init_tangent_scale", [](PyOptimizationParams& self) { return self.params().flat_init_tangent_scale; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_tangent_scale", nb::cast(v)); }, "Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled")

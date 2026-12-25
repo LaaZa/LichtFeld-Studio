@@ -21,7 +21,10 @@ namespace lfs::training::losses {
      */
     struct PhotometricLoss {
         struct Params {
-            float lambda_dssim; ///< Weight for D-SSIM term (0.0 = pure L1, 1.0 = pure SSIM)
+            float lambda_dssim;                         ///< Weight for D-SSIM term (0.0 = pure L1, 1.0 = pure SSIM)
+            lfs::core::Tensor* error_map_out = nullptr; ///< Optional fused [H, W] error map output
+            bool error_map_square = false;
+            bool error_map_cs = false;
         };
 
         struct Context {
@@ -46,7 +49,6 @@ namespace lfs::training::losses {
         [[nodiscard]] const kernels::LossWorkspaceArena& arena() const { return arena_; }
 
         const kernels::FusedL1SSIMWorkspace& fused_workspace() const { return arena_.fused(); }
-        const kernels::SSIMWorkspace& ssim_workspace() const { return arena_.pure_ssim(); }
 
     private:
         // Shared grow-only storage for mutually-exclusive L1+SSIM workspaces.

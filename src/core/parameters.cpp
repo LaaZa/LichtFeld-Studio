@@ -437,6 +437,13 @@ namespace lfs::core {
                 return parse_overlay_object(text).contains(key);
             }
 
+            // Whether the values hold a step count, a step list or the step factor.
+            bool sets_step_values(const nlohmann::json& json) {
+                const auto given = [&json](const auto& field) { return json.contains(field.name); };
+                return json.contains("steps_scaler") ||
+                       std::ranges::any_of(step_counts, given) || std::ranges::any_of(step_lists, given);
+            }
+
             // Older builds keep both keys as unknown data while rewriting steps_scaler,
             // so the image share is trusted only next to the total it was written with.
             std::optional<float> stored_image_count_scaler(const nlohmann::json& json, const float steps_scaler) {
@@ -467,6 +474,15 @@ namespace lfs::core {
                         LOG_WARN("Invalid training_profile '{}' in override JSON, ignoring", profile);
                     }
                 }
+                if (skip_missing && json.contains("training_schedule") && json.at("training_schedule").is_string()) {
+                    // Sets the steps too, before the values below replace them. A file that lists steps next to "fast"
+                    // means those steps.
+                    const auto canonical =
+                        canonical_training_schedule_name(json.at("training_schedule").get<std::string>());
+                    if (canonical == kTrainingScheduleLinear ||
+                        (canonical == kTrainingScheduleFast && !params.fast_schedule && !sets_step_values(json)))
+                        params.apply_training_schedule(canonical);
+                }
                 if (const auto removed = json.find("background_improvements");
                     removed != json.end() && removed->is_boolean() && removed->get<bool>()) {
                     LOG_WARN("Ignoring background_improvements: the option was removed and MRNF trains with its default profile");
@@ -482,11 +498,21 @@ namespace lfs::core {
                     LOG_WARN("Ignoring oversize_split_fraction: MRNF no longer reserves growth for oversized splats");
                 }
                 read_registered_optimization_properties(json, params, skip_missing);
+                if (json.contains("training_schedule")) {
+                    if (const auto canonical = canonical_training_schedule_name(params.training_schedule);
+                        !canonical.empty()) {
+                        params.training_schedule = std::string(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_schedule '{}' in JSON", params.training_schedule);
+                    }
+                }
                 if (json.contains("bg_mode")) {
                     params.bg_modulation = (params.bg_mode == BackgroundMode::Modulation);
                 }
                 if (const auto image_count_scaler = stored_image_count_scaler(json, params.steps_scaler))
                     params.image_count_scaler = *image_count_scaler;
+                if (const auto marker = json.find("fast_schedule"); marker != json.end())
+                    params.fast_schedule = marker->get<bool>() && is_mrnf_strategy(params.strategy);
 
                 if (json.contains("eval_steps")) {
                     params.eval_steps.clear();
@@ -629,6 +655,8 @@ namespace lfs::core {
         }
 
         namespace {
+            constexpr size_t kScheduleBaseViews = 300;
+
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
                 for (const auto& field : step_counts) {
@@ -653,6 +681,12 @@ namespace lfs::core {
                 fields[field.name] = p.*field.member;
             for (const auto& field : core::param::step_lists)
                 fields[field.name] = p.*field.member;
+            // The automatic schedule also sets two warm-ups that step scaling leaves alone.
+            if (p.fast_schedule) {
+                fields["fast_schedule"] = true;
+                fields["exposure_correction_grid_start_iter"] = p.exposure_correction_grid_start_iter;
+                fields["ppisp_warmup_steps"] = p.ppisp_warmup_steps;
+            }
             return fields;
         }
 
@@ -663,6 +697,16 @@ namespace lfs::core {
                 fields.at(field.name).get_to(p.*field.member);
             for (const auto& field : core::param::step_lists)
                 fields.at(field.name).get_to(p.*field.member);
+            const bool automatic = fields.value("fast_schedule", false);
+            if (automatic) {
+                fields.at("exposure_correction_grid_start_iter").get_to(p.exposure_correction_grid_start_iter);
+                fields.at("ppisp_warmup_steps").get_to(p.ppisp_warmup_steps);
+            } else if (p.fast_schedule) {
+                const auto defaults = OptimizationParameters::defaults_for_strategy(p.strategy);
+                p.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+                p.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            }
+            p.fast_schedule = automatic;
         }
 
         bool valid_temporal_step_source(const std::string_view strategy, const nlohmann::json& fields) {
@@ -689,6 +733,39 @@ namespace lfs::core {
             } catch (const nlohmann::json::exception&) {
                 return false;
             }
+        }
+
+        float image_count_scaler_for_views(const size_t num_train_views) noexcept {
+            return num_train_views <= kScheduleBaseViews
+                       ? 1.0f
+                       : static_cast<float>(num_train_views) / static_cast<float>(kScheduleBaseViews);
+        }
+
+        size_t views_for_image_count_scaler(const float image_count_scaler) noexcept {
+            const double views = static_cast<double>(image_count_scaler) * static_cast<double>(kScheduleBaseViews);
+            if (!std::isfinite(views) || views <= static_cast<double>(kScheduleBaseViews))
+                return kScheduleBaseViews;
+            return static_cast<size_t>(std::llround(std::min(views, 0x1p53)));
+        }
+
+        size_t automatic_mrnf_target_iterations(const size_t num_train_views) noexcept {
+            if (num_train_views <= kScheduleBaseViews)
+                return kAutomaticMrnfBaseIterations;
+            constexpr double quantum = static_cast<double>(kAutomaticMrnfStepQuantum);
+            const double scaler = static_cast<double>(num_train_views) / static_cast<double>(kScheduleBaseViews);
+            const double raw =
+                static_cast<double>(kAutomaticMrnfBaseIterations) * std::pow(scaler, kAutomaticMrnfScaleExponent);
+            const double target = std::round(raw / quantum) * quantum;
+            return static_cast<size_t>(std::min(target, static_cast<double>(std::numeric_limits<int>::max())));
+        }
+
+        size_t fast_schedule_refine_every(const size_t target_iterations) noexcept {
+            const double interval = 125.0 * std::pow(static_cast<double>(target_iterations) / 16000.0, 0.35);
+            return static_cast<size_t>(std::llround(std::clamp(interval, 100.0, 240.0)));
+        }
+
+        bool has_explicit_steps(const ExplicitTrainingOverrides& overrides) {
+            return sets_step_values(parse_overlay_object(overrides.optimization_json));
         }
 
         void OptimizationParameters::scale_steps(const float ratio) {
@@ -737,12 +814,6 @@ namespace lfs::core {
                        : 0.0f;
         }
 
-        int OptimizationParameters::calibration_correction_start_iteration() const {
-            // A scaler of zero or below means no step scaling; the field never starts on the untrained scene.
-            const float scaler = steps_scaler > 0.f ? steps_scaler : 1.f;
-            return std::max(1, static_cast<int>(std::lround(CALIBRATION_CORRECTION_START_ITER * scaler)));
-        }
-
         void OptimizationParameters::apply_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;
@@ -750,7 +821,80 @@ namespace lfs::core {
             scale_steps(steps_scaler);
         }
 
+        bool OptimizationParameters::supports_automatic_schedule() const {
+            return is_mrnf_strategy(strategy) && !gut && !use_lidar_priors && !colors_only &&
+                   canonical_training_profile_name(training_profile) != kTrainingProfileLidar;
+        }
+
+        void OptimizationParameters::apply_automatic_schedule(
+            const size_t num_train_views, const ExplicitTrainingOverrides* const overrides) {
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto given = [overrides](const std::string_view key) {
+                return overrides && overrides->has_optimization_key(key);
+            };
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts) {
+                if (!given(field.name))
+                    this->*field.member = defaults.*field.member;
+            }
+
+            training_schedule = std::string(kTrainingScheduleFast);
+            fast_schedule = true;
+            image_count_scaler = steps_scaler = image_count_scaler_for_views(num_train_views);
+            iterations = automatic_mrnf_target_iterations(num_train_views);
+            const auto share = [this](const double fraction) {
+                return static_cast<size_t>(std::llround(fraction * static_cast<double>(iterations)));
+            };
+            if (!given("stop_refine"))
+                stop_refine = share(0.90);
+            if (!given("grow_until_iter"))
+                grow_until_iter = std::min(share(0.86), stop_refine);
+            if (!given("refine_every"))
+                refine_every = fast_schedule_refine_every(iterations);
+            if (!given("morton_reorder_interval"))
+                morton_reorder_interval = std::clamp<size_t>(share(1.0 / 6.0), 2'500, 10'000);
+            if (!given("eval_steps")) // The first one just before the middle of the run, on a multiple of 500
+                eval_steps = {share(0.45 / 500.0) * 500, iterations};
+            if (!given("save_steps"))
+                save_steps = {iterations};
+            if (!given("exposure_correction_grid_start_iter"))
+                exposure_correction_grid_start_iter = static_cast<int>(std::clamp<size_t>(share(0.033), 300, 1'000));
+            if (!given("ppisp_warmup_steps"))
+                ppisp_warmup_steps = static_cast<int>(std::clamp<size_t>(share(0.030), 200, 500));
+        }
+
+        void OptimizationParameters::apply_classic_mrnf_schedule_defaults(const float image_scaler) {
+            fast_schedule = false;
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts)
+                this->*field.member = defaults.*field.member;
+            for (const auto& field : step_lists)
+                this->*field.member = defaults.*field.member;
+            exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+            ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            image_count_scaler = steps_scaler = image_scaler;
+            if (image_scaler != 1.0f)
+                scale_steps(image_scaler);
+        }
+
+        void OptimizationParameters::apply_training_schedule(const std::string_view schedule) {
+            const auto canonical = canonical_training_schedule_name(schedule);
+            if (canonical.empty())
+                return;
+            training_schedule = std::string(canonical);
+            if (canonical == kTrainingScheduleLinear) {
+                if (fast_schedule)
+                    apply_classic_mrnf_schedule_defaults(image_count_scaler);
+            } else if (supports_automatic_schedule()) {
+                apply_automatic_schedule(views_for_image_count_scaler(image_count_scaler));
+            }
+        }
+
         void OptimizationParameters::freeze_all_but_colors() {
+            fast_schedule = false; // Its short warm-ups would replace the ones set below
             enable_sparsity = false;
             means_lr = means_lr_end = 0.0f;
             scaling_lr = scaling_lr_end = 0.0f;
@@ -814,15 +958,6 @@ namespace lfs::core {
                 grow_fraction = mrnf_grow_fraction_for_capacity(max_cap);
             if (shs_lr < 0.0f)
                 shs_lr = mrnf_shs_lr_for_capacity(max_cap);
-        }
-
-        int OptimizationParameters::resolved_ppisp_controller_activation_step(const int total_iterations) const {
-            if (ppisp_controller_activation_step >= 0)
-                return ppisp_controller_activation_step;
-
-            const float clamped_scaler = std::max(steps_scaler, 1.0f);
-            const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
-            return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
         }
 
         bool is_eval_mask_box(const std::string_view spec) {
@@ -1023,6 +1158,8 @@ namespace lfs::core {
             // Residue not represented by scalar registry properties.
             opt_json["image_count_scaler"] = image_count_scaler;
             opt_json["image_count_scaler_total"] = steps_scaler;
+            if (fast_schedule)
+                opt_json["fast_schedule"] = true;
             opt_json["eval_steps"] = eval_steps;
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
@@ -1283,6 +1420,8 @@ namespace lfs::core {
                 return "depth_loss_mode must be 'ssi', 'ssi-disparity', 'ssi-depth', or 'metric'";
             if (!is_valid_training_profile_name(training_profile))
                 return std::format("training_profile must be 'sfm' or 'lidar' (got '{}')", training_profile);
+            if (!is_valid_training_schedule_name(training_schedule))
+                return std::format("training_schedule must be 'fast' or 'linear' (got '{}')", training_schedule);
             if (!std::isfinite(flat_init_ratio) || flat_init_ratio <= 0.0f || flat_init_ratio > 1.0f)
                 return std::format("flat_init_ratio must be in (0, 1] (got {})", flat_init_ratio);
             if (!std::isfinite(flat_init_tangent_scale) || flat_init_tangent_scale <= 0.0f)
@@ -1331,6 +1470,9 @@ namespace lfs::core {
         }
 
         void TrainingParameters::apply_temporal_defaults() {
+            // Clips train on the classic schedule.
+            if (optimization.fast_schedule)
+                optimization.apply_classic_mrnf_schedule_defaults();
             for (const auto& [id, field] : temporal_calibration_properties()) {
                 if (!overrides.has_optimization_key(id))
                     optimization.*field = false;
@@ -1592,12 +1734,14 @@ namespace lfs::core {
         OptimizationParameters OptimizationParameters::mcmc_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMCMC);
+            p.training_schedule = std::string(kTrainingScheduleLinear);
             return p;
         }
 
         OptimizationParameters OptimizationParameters::mrnf_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMRNF);
+            p.training_schedule = std::string(kTrainingScheduleFast);
             p.use_exposure_correction = true;
             p.refine_every = 200;
             p.start_refine = 0;
@@ -1641,6 +1785,7 @@ namespace lfs::core {
         OptimizationParameters OptimizationParameters::igs_plus_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = "igs+";
+            p.training_schedule = std::string(kTrainingScheduleLinear);
             p.means_lr = 0.000016f;
             p.shs_lr = 0.005f;
             p.scaling_lr = 0.02f;
@@ -1787,6 +1932,11 @@ namespace lfs::core {
         }
 
         namespace {
+            // The schedule behind stored steps that name none.
+            std::string_view stored_steps_schedule(const OptimizationParameters& params) {
+                return params.fast_schedule ? kTrainingScheduleFast : kTrainingScheduleLinear;
+            }
+
             // The strategy's defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
                 OptimizationParameters params;
@@ -1807,6 +1957,9 @@ namespace lfs::core {
                     }
                 }
                 apply_optimization_json_overlay(params, json, false);
+                // Versions up to 0.5.5 store no choice; their steps are linear and stay so.
+                if (!json.contains("training_schedule"))
+                    params.training_schedule = std::string(stored_steps_schedule(params));
                 params.eval_mask = normalize_eval_mask(params.eval_mask);
                 // Legacy GUI saves recorded the image factor in steps_scaler.
                 if (!stored_image_count_scaler(json, params.steps_scaler))
@@ -1825,6 +1978,9 @@ namespace lfs::core {
             // resume and evaluation so older MRNF projects are not silently mutated.
             if (!json.contains("max_elongation_ratio"))
                 params.max_elongation_ratio = 0.0f;
+            // An unknown name must not keep a saved run from opening. Parameter files are rejected by validate().
+            if (!is_valid_training_schedule_name(params.training_schedule))
+                params.training_schedule = std::string(stored_steps_schedule(params));
             return params;
         }
 
@@ -1947,6 +2103,8 @@ namespace lfs::core {
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
                 // Records the keys the file sets, so callers can tell them from defaults.
                 params.overrides.optimization_json = opt_json.dump();
+                if (!opt_json.contains("training_schedule") && sets_step_values(opt_json))
+                    params.optimization.training_schedule = std::string(stored_steps_schedule(params.optimization));
                 if (params.temporal_training)
                     params.apply_temporal_defaults();
 

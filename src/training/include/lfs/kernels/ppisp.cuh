@@ -9,18 +9,11 @@
 
 namespace lfs::training::kernels {
 
-    // Forward pass (CHW layout, matches rasterizer output).
+    // Forward pass (CHW layout, matches rasterizer output) on a full-width row band
+    // [y_offset, y_offset + band_height) of an image with full_height rows; vignetting uses
+    // full-image coordinates so banded output is bit-identical to the full-image pass.
     // Exact same-dtype aliasing (rgb_in.data == rgb_out.data && rgb_in.fp16 == rgb_out.fp16) is supported;
     // mixed-width aliasing and partial buffer overlap are unsupported.
-    void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
-                                  const float* color_params, const float* crf_params, FloatImageView rgb_in,
-                                  MutableFloatImageView rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                  bool clamp_01 = false);
-
-    // Forward pass on a full-width row band [y_offset, y_offset + band_height) of an
-    // image with full_height rows; vignetting uses full-image coordinates so banded
-    // output is bit-identical to the full-image pass.
     void launch_ppisp_forward_chw_region(const float* exposure_params, const float* vignetting_params,
                                          const float* color_params, const float* crf_params, FloatImageView rgb_in,
                                          MutableFloatImageView rgb_out, int band_height, int width, int y_offset,
@@ -28,19 +21,17 @@ namespace lfs::training::kernels {
                                          int frame_idx, cudaStream_t stream = nullptr, bool clamp_01 = false);
 
     // Backward pass (CHW layout). grad_rgb_in may alias grad_rgb_out, or be null when only the
-    // parameter gradients are needed.
+    // parameter gradients are needed. grad_vignetting_params / grad_crf_params may also be null
+    // to skip computing/accumulating camera-level parameter gradients. When add_grad_in is non-null
+    // (and grad_rgb_in is non-null), grad_rgb_in[i] = dL/drgb_in[i] + add_grad_in[i] (fused raw-grad add).
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
                                    const float* color_params, const float* crf_params, FloatImageView rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                   bool restoring_highlight_clamp = false, AppearanceGradientGate gate = {});
-
-    // Adam optimizer update
-    void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
-                                  float lr, float beta1, float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
-                                  cudaStream_t stream = nullptr);
+                                   bool restoring_highlight_clamp = false, AppearanceGradientGate gate = {},
+                                   const float* add_grad_in = nullptr);
 
     struct PPISPAdamGroup {
         float* params = nullptr;
@@ -50,6 +41,7 @@ namespace lfs::training::kernels {
         int n = 0;
         int32_t* sparse_steps = nullptr;
         float lr_scale = 1.0f;
+        float* grad_to_zero = nullptr; // optional: if non-null, zeroed in-register after Adam update
     };
 
     // One launch covering the four PPISP Adam groups. A group with n==0 is skipped.
@@ -111,7 +103,8 @@ namespace lfs::training::kernels {
     void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                       int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
                                       float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
-                                      cudaStream_t stream = nullptr, bool include_center_offset = false);
+                                      cudaStream_t stream = nullptr, bool include_center_offset = false,
+                                      float* grad_to_zero = nullptr);
 
     // Subtract per-vector mean of exposure [N] and colour [N, 8] in one launch.
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames,

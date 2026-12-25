@@ -53,12 +53,20 @@ def test_bundled_locales_define_training_panel_strategy_and_color_keys():
     project_root = Path(__file__).parent.parent.parent
     locale_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
 
-    for locale_path in locale_dir.glob("*.json"):
+    locale_paths = sorted(locale_dir.glob("*.json"))
+    assert len(locale_paths) >= 10
+    for locale_path in locale_paths:
         data = json.loads(locale_path.read_text(encoding="utf-8"))
         assert data["training"]["options.strategy.igs_plus"] == "IGS+"
         assert data["training"]["options.training_profile.sfm"] == "SfM"
         assert data["training"]["options.training_profile.lidar"] == "LiDAR"
         assert data["training_params"]["training_profile"]
+        assert data["training"]["options.training_schedule.fast"]
+        assert data["training"]["options.training_schedule.linear"]
+        assert data["training_params"]["training_schedule"]
+        assert data["training"]["tooltip"]["training_schedule"]
+        assert data["training"]["tooltip.opt.training_schedule.fast"]
+        assert data["training"]["tooltip.opt.training_schedule.linear"]
         assert "refinement.grow_until_iter" in data["training"]
         assert "tooltip.grow_until_iter" in data["training"]
         assert data["training"]["overwrite.btn_save_as_start"]
@@ -3509,6 +3517,157 @@ def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(
     assert profile_pos > strategy_pos
     assert '<option value="sfm"' in rml
     assert '<option value="lidar"' in rml
+
+
+class _ScheduleParams:
+    """Stands in for the C++ parameters, which own the schedule's names and where it applies."""
+
+    supports_training_schedule = True
+    temporal_training = False
+    auto_schedule_locked = True
+
+    def __init__(self, schedule="fast"):
+        self.applied = []
+        self._schedule = schedule
+
+    def has_params(self):
+        return True
+
+    def builtin_default(self, prop):
+        assert prop == "training_schedule"
+        return "fast"
+
+    @property
+    def training_schedule(self):
+        return self._schedule
+
+    @training_schedule.setter
+    def training_schedule(self, schedule):
+        self.applied.append(schedule)
+        self._schedule = schedule
+
+
+def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    params = _ScheduleParams()
+    applied = params.applied
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(module.RuntimeState.trainer_state, "value", "ready")
+    monkeypatch.setattr(module.RuntimeState.iteration, "value", 0)
+    refreshed = []
+    monkeypatch.setattr(panel, "_refresh_strategy_values", lambda: refreshed.append(True))
+    model = _ModelStub()
+    panel._bind_select_props(model, lambda: params, lambda: None)
+    get_schedule, set_schedule = model.bindings["training_schedule"]
+    assert get_schedule() == "fast"
+
+    # Switching to Linear applies the schedule and refreshes the step fields.
+    set_schedule("linear")
+    assert applied == ["linear"]
+    assert get_schedule() == "linear"
+    assert len(refreshed) == 1
+
+    # Re-selecting the active schedule is a no-op.
+    set_schedule("linear")
+    assert applied == ["linear"]
+    assert len(refreshed) == 1
+
+    set_schedule("fast")
+    assert applied == ["linear", "fast"]
+    assert len(refreshed) == 2
+
+    # Switching is blocked once configuration editing is locked (e.g., training active).
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
+    set_schedule("linear")
+    assert applied == ["linear", "fast"]
+    assert params.training_schedule == "fast"
+    assert len(refreshed) == 2
+
+    # Training RML exposes Schedule directly after Profile, hidden where it does not apply.
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    ).read_text(encoding="utf-8")
+    after_profile = rml[rml.index('data-value="training_profile"'):]
+    row = after_profile[after_profile.index('<div class="setting-row"'):]
+    row = row[:row.index("</div>")]
+    assert 'data-value="training_schedule"' in row
+    assert 'data-if="!pv_search_active && show_training_schedule"' in row
+    assert row.index('<option value="fast"') < row.index('<option value="linear"')
+    assert row.count("<option ") == 2
+
+
+def test_training_schedule_row_shows_only_where_both_schedules_apply(training_panel_module):
+    module = training_panel_module
+    params = _ScheduleParams()
+    model = _ModelStub()
+    module.TrainingPanel()._bind_visibility(model, lambda: params, lambda: None)
+    shown = model.bindings["show_training_schedule"][0]
+    assert shown() is True
+    params.supports_training_schedule = False
+    assert shown() is False
+    params.supports_training_schedule = True
+    params.has_params = lambda: False
+    assert shown() is False
+    assert module._supports_training_schedule(None) is False
+
+
+def test_training_schedule_switch_refreshes_step_buffers(training_panel_module, monkeypatch):
+    module = training_panel_module
+
+    class Params(_ParamsStub):
+        @property
+        def training_schedule(self):
+            return "fast" if self.iterations == 16_000 else "linear"
+
+        @training_schedule.setter
+        def training_schedule(self, schedule):
+            self.iterations = {"fast": 16_000, "linear": 30_000}[schedule]
+
+    params = Params()
+    params.training_schedule = "fast"
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+    row = {"id": "iterations", "kind": "number", "is_int": True, "precision": 0,
+           "strategies": (), "name": "iterations", "label_key": "", "tooltip_key": "",
+           "step": 1, "min": 0, "max": 10_000_000, "items": []}
+    binding = module.property_view.SectionBinding(
+        "limits", [row], lambda: params, panel._text_bufs, panel._queue_pv_publish)
+    panel._pv_bindings = (binding,)
+    panel._sync_text_bufs()
+    assert panel._text_bufs[binding.input_key("iterations")] == "16,000"
+
+    panel._handle = _HandleStub()
+    panel._set_training_schedule("linear")
+    assert panel._text_bufs[binding.input_key("iterations")] == "30,000"
+    assert panel._handle.dirty_all_count == 1
+    assert panel._handle.request_update_count >= 1
+
+
+def test_training_schedule_label_reset_applies_the_fast_schedule(training_panel_module, monkeypatch):
+    module = training_panel_module
+    params = _ScheduleParams("linear")
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+
+    assert panel._reset_default("training_schedule") == "fast"
+    assert panel._apply_reset("training_schedule", "fast") is True
+    assert params.applied == ["fast"]
+
+    params.supports_training_schedule = False
+    assert panel._reset_default("training_schedule") is None
+    params.supports_training_schedule = True
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
+    assert panel._apply_reset("training_schedule", "fast") is False
+    assert params.applied == ["fast"]
 
 
 def test_dataloader_seed_panel_binding_stepping_and_locales(

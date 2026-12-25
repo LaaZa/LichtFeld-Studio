@@ -2868,6 +2868,21 @@ class OptimizationParams:
         """Apply a named training profile ('sfm' or 'lidar')"""
 
     @property
+    def training_schedule(self) -> str:
+        """
+        Training schedule preset: 'fast' (16k steps, sublinear above 300 images) or 'linear' (classic 30k steps, 10k per 100 images)
+        """
+
+    @training_schedule.setter
+    def training_schedule(self, arg: str, /) -> None: ...
+
+    @property
+    def supports_training_schedule(self) -> bool:
+        """
+        Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data
+        """
+
+    @property
     def flat_init(self) -> bool:
         """
         Initialize Gaussians as flat surfels aligned to point cloud surface normals

@@ -16,7 +16,7 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/kernels/background_sh.hpp"
-#include "training/kernels/grad_alpha.hpp"
+#include "training/kernels/coarse_downsample.cuh"
 #include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include <algorithm>
@@ -83,6 +83,7 @@ namespace lfs::training {
         fused_adam.blend_peak = fused_extra_gradients.blend_peak;
         fused_adam.mrnf_fold = fused_extra_gradients.mrnf_fold;
         fused_adam.mrnf_noise = fused_extra_gradients.mrnf_noise;
+        fused_adam.elongation = fused_extra_gradients.elongation;
         fused_adam.reg_rendered_only = fused_extra_gradients.reg_rendered_only;
         fused_adam.value_only_geometry_grad = fused_extra_gradients.value_only_geometry_grad;
         fused_adam.beta1 = optimizer_fused.beta1;
@@ -186,57 +187,6 @@ namespace lfs::training {
             return bg_image.is_valid() && !bg_image.is_empty();
         }
 
-        void compose_background_in_place(
-            core::Tensor& image,
-            const core::Tensor& alpha,
-            const core::Tensor& bg_color,
-            const core::Tensor& bg_image,
-            int height,
-            int width,
-            cudaStream_t stream,
-            bool subtract_background) {
-            if (has_background_image(bg_image)) {
-                if (subtract_background) {
-                    kernels::launch_fused_background_unblend_with_image(
-                        image.ptr<float>(),
-                        alpha.ptr<float>(),
-                        bg_image.ptr<float>(),
-                        height,
-                        width,
-                        stream);
-                } else {
-                    kernels::launch_fused_background_blend_with_image(
-                        image.ptr<float>(),
-                        alpha.ptr<float>(),
-                        bg_image.ptr<float>(),
-                        image.ptr<float>(),
-                        height,
-                        width,
-                        stream);
-                }
-                return;
-            }
-
-            if (subtract_background) {
-                kernels::launch_fused_background_unblend(
-                    image.ptr<float>(),
-                    alpha.ptr<float>(),
-                    bg_color.ptr<float>(),
-                    height,
-                    width,
-                    stream);
-            } else {
-                kernels::launch_fused_background_blend(
-                    image.ptr<float>(),
-                    alpha.ptr<float>(),
-                    bg_color.ptr<float>(),
-                    image.ptr<float>(),
-                    height,
-                    width,
-                    stream);
-            }
-        }
-
         // The blend backward derives the background alpha gradient per pixel
         // from grad_image and the background; no [H, W] map is materialized.
         [[nodiscard]] fast_lfs::rasterization::BackgroundAlphaGradient background_alpha_gradient(
@@ -337,7 +287,7 @@ namespace lfs::training {
     namespace {
         // Process-wide results that depend only on a camera calibration. Keys hold bit patterns, so
         // that a hit has exactly the inputs of the computation it replaces.
-        template <size_t KeyWords, class Value>
+        template <size_t KeyWords, class Value, size_t MaxEntries = 4096>
         class CalibrationCache {
         public:
             using Key = std::array<std::uint32_t, KeyWords>;
@@ -350,14 +300,18 @@ namespace lfs::training {
 
             void store(const Key& key, const Value value) {
                 const std::lock_guard lock(mutex_);
-                if (values_.size() >= kMaxEntries && !values_.contains(key))
+                if (values_.size() >= MaxEntries && !values_.contains(key))
                     values_.clear();
                 values_.insert_or_assign(key, value);
             }
 
-        private:
-            static constexpr size_t kMaxEntries = 4096;
+            void clear() noexcept {
+                decltype(values_) dropped; // Destroyed only after unlocking.
+                const std::lock_guard lock(mutex_);
+                dropped.swap(values_);
+            }
 
+        private:
             struct KeyHash {
                 size_t operator()(const Key& key) const noexcept {
                     std::uint64_t hash = 0;
@@ -373,10 +327,11 @@ namespace lfs::training {
             std::unordered_map<Key, Value, KeyHash> values_;
         };
 
-        // Bound non-folding DistortedPerspective lenses (whose physical domain_limit can reach 100,
-        // i.e. 89.4 deg off-axis) to a generous margin around the camera's unprojected sensor perimeter
-        // so grazing splats straddling z = 0 far outside the frustum cannot stretch across the image
-        // with O(1/z^3) gradients. Always uses full camera dimensions so tiled renders stay invariant.
+        // Bound DistortedPerspective lenses to the camera's unprojected sensor perimeter plus a tight
+        // margin so off-screen splats cannot enter the extrapolated OpenCV polynomial blowup zone (where
+        // +k2*r^4 / +k3*r^6 inflates the EWA Jacobian 5-10x and stretches off-screen splats across the
+        // image) or leak across the shorter axis of non-square sensors (e.g. 16:9). Always uses full
+        // camera dimensions so tiled and scaled renders stay invariant.
         NativeLens solve_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
             const auto [fx_f, fy_f, cx_f, cy_f] = camera.get_intrinsics();
             const double fx = fx_f, fy = fy_f, cx = cx_f, cy = cy_f;
@@ -388,11 +343,18 @@ namespace lfs::training {
             for (int i = 0; i < 8; ++i)
                 k[i] = static_cast<double>(lens.distortion[i]);
 
+            auto jacobian_spectral_norm = [](const double xx, const double xy, const double yy) {
+                return 0.5 * (std::abs(xx + yy) + std::hypot(xx - yy, 2.0 * xy));
+            };
+
             constexpr int kEdgeSteps = 16;
             double max_r = 0.0;
+            double max_rd = 0.0;
+            double max_jd = 0.0;
             auto sample = [&](const double px, const double py) -> bool {
                 const double a = (px - cx) / fx;
                 const double b = (py - cy) / fy;
+                max_rd = std::max(max_rd, std::hypot(a, b));
                 const double scale = std::min(1.0, 0.9 * limit / std::max(std::hypot(a, b), 1e-8));
                 double u = a * scale, v = b * scale;
                 double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
@@ -410,6 +372,7 @@ namespace lfs::training {
                         if (!(r2 < limit2))
                             return false;
                         max_r = std::max(max_r, std::sqrt(r2));
+                        max_jd = std::max(max_jd, jacobian_spectral_norm(xx, xy, yy));
                         return true;
                     }
                     const double det = xx * yy - xy * xy;
@@ -440,7 +403,31 @@ namespace lfs::training {
                     return lens;
             }
             if (std::isfinite(max_r) && max_r > 0.0) {
-                const float render_limit = static_cast<float>(std::max(1.5, 1.5 * max_r + 0.5));
+                const double min_r = std::min(limit, max_r * 1.02 + 1e-3);
+                const double upper_r = std::min(limit, 1.15 * max_r + 0.05);
+                const double rd_cap = 1.30 * max_rd;
+                const double jd_cap = std::max(2.0, 2.0 * max_jd);
+                double safe_r = min_r;
+                constexpr int kRadialSteps = 64;
+                constexpr int kAzimuths = 16;
+                constexpr double kTwoPi = 6.28318530717958647692;
+                for (int s = 1; s <= kRadialSteps && upper_r > min_r; ++s) {
+                    const double r = min_r + (upper_r - min_r) * static_cast<double>(s) / static_cast<double>(kRadialSteps);
+                    bool ok = true;
+                    for (int a = 0; a < kAzimuths; ++a) {
+                        const double ang = kTwoPi * static_cast<double>(a) / static_cast<double>(kAzimuths);
+                        double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
+                        if (!core::detail::opencv_lens(k, r * std::cos(ang), r * std::sin(ang), f, g, xx, xy, yy) ||
+                            std::hypot(f, g) > rd_cap || jacobian_spectral_norm(xx, xy, yy) > jd_cap) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok)
+                        break;
+                    safe_r = r;
+                }
+                const float render_limit = static_cast<float>(safe_r);
                 if (render_limit < lens.domain_limit)
                     lens.domain_limit = render_limit;
             }
@@ -449,12 +436,22 @@ namespace lfs::training {
 
         // The render domain depends only on the calibration, so each one is solved once.
         NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
-            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
+            if (lens.kind != ProjectionKind::DistortedPerspective)
                 return lens;
             using Cache = CalibrationCache<15, float>;
             static Cache cache;
 
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            const float w = static_cast<float>(camera.image_width());
+            const float h = static_cast<float>(camera.image_height());
+            // Keep a tight margin around the full sensor (20% of width/height) so border splats render smoothly
+            // without admitting far off-screen splats from the extrapolated OpenCV polynomial or non-square short axis.
+            constexpr float kRenderMargin = 0.20f;
+            lens.render_min_dx = (-kRenderMargin * w - cx) / fx;
+            lens.render_max_dx = ((1.0f + kRenderMargin) * w - cx) / fx;
+            lens.render_min_dy = (-kRenderMargin * h - cy) / fy;
+            lens.render_max_dy = ((1.0f + kRenderMargin) * h - cy) / fy;
+
             Cache::Key key{std::bit_cast<std::uint32_t>(fx), std::bit_cast<std::uint32_t>(fy),
                            std::bit_cast<std::uint32_t>(cx), std::bit_cast<std::uint32_t>(cy),
                            static_cast<std::uint32_t>(camera.image_width()),
@@ -559,18 +556,70 @@ namespace lfs::training {
             core::Device::CUDA, core::DataType::UInt8, support.pixel_validity, 0, stream, "camera.support");
     }
 
+    // Lens validity resampled to a scaled render (UInt8). The key holds every input of the mask, so a refined
+    // calibration misses instead of reading a stale mask, and all cameras of one calibration share an entry.
+    using CoarseValidityCache = CalibrationCache<std::tuple_size_v<FullSupportCache::Key> + 2, core::Tensor, 64>;
+
+    static CoarseValidityCache& coarse_validity_cache() {
+        // Released with the rasterizer caches. Never free GPU memory from static destruction.
+        static auto* const cache = new CoarseValidityCache{};
+        return *cache;
+    }
+
+    static core::Tensor coarse_lens_validity(const core::Camera& camera, const NativeLens& lens, const int height,
+                                             const int width, const cudaStream_t stream) {
+        const auto support_key = native_support_key(camera, lens);
+        CoarseValidityCache::Key key{};
+        std::ranges::copy(support_key, key.begin());
+        key[support_key.size()] = static_cast<std::uint32_t>(width);
+        key[support_key.size() + 1] = static_cast<std::uint32_t>(height);
+
+        auto& cache = coarse_validity_cache();
+        if (const auto cached = cache.find(key)) {
+            cached->sync_to_stream(stream);
+            return *cached;
+        }
+        const core::Tensor validity = native_lens_validity(camera, lens, stream);
+        if (!validity.is_valid())
+            return {};
+        // The reference is box-averaged over the same footprints, so one invalid camera pixel taints the average.
+        // The margin below 1 only absorbs rounding.
+        constexpr float kWholeFootprint = 0.9999f;
+        const core::Tensor whole = kernels::coarse_downsample_mask(validity.to(core::DataType::Float32), height, width, stream)
+                                       .gt(kWholeFootprint);
+        const core::Tensor coarse = whole.to(core::DataType::UInt8);
+        cache.store(key, coarse);
+        return coarse;
+    }
+
     core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
                                         const cudaStream_t stream, const core::DataType dtype) {
         if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
             return {};
+        const bool scaled_render = ctx.full_width > 0 && ctx.full_height > 0 &&
+                                   (ctx.full_width != camera.image_width() || ctx.full_height != camera.image_height());
+        const int full_width = scaled_render ? ctx.full_width : camera.image_width();
+        const int full_height = scaled_render ? ctx.full_height : camera.image_height();
         assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
-        assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
-               ctx.tile_y_offset + ctx.height <= camera.image_height());
-        auto validity = native_lens_validity(camera, ctx.forward_ctx.lens, stream);
+        assert(ctx.tile_x_offset + ctx.width <= full_width && ctx.tile_y_offset + ctx.height <= full_height);
+        core::Tensor validity;
+        if (scaled_render) {
+            validity = coarse_lens_validity(camera, ctx.forward_ctx.lens, full_height, full_width, stream);
+        } else {
+            // Training does not return to a coarse stage once it renders at full size.
+            coarse_validity_cache().clear();
+            if (ctx.camera_support.pixel_validity) {
+                validity = core::Tensor::from_external_owner(
+                    ctx.camera_support.pixel_validity.get(),
+                    {static_cast<size_t>(camera.image_height()), static_cast<size_t>(camera.image_width())},
+                    core::Device::CUDA, core::DataType::UInt8, ctx.camera_support.pixel_validity, 0, stream, "camera.support");
+            } else {
+                validity = native_lens_validity(camera, ctx.forward_ctx.lens, stream);
+            }
+        }
         if (!validity.is_valid())
             return {};
-        if (ctx.tile_x_offset != 0 || ctx.tile_y_offset != 0 ||
-            ctx.width != camera.image_width() || ctx.height != camera.image_height()) {
+        if (ctx.tile_x_offset != 0 || ctx.tile_y_offset != 0 || ctx.width != full_width || ctx.height != full_height) {
             validity = validity
                            .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
                            .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width);
@@ -777,16 +826,42 @@ namespace lfs::training {
         float dilation_scale,
         bool update_screen_share,
         const GsplatTemporalSample* temporal,
-        bool surface_depth) {
+        bool surface_depth,
+        int render_width,
+        int render_height,
+        const bool reserve_color_mean,
+        const bool reserve_edge) {
+        if (render_width < 0 || render_height < 0 || ((render_width > 0) != (render_height > 0))) {
+            return std::unexpected(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = "FastGS render_width and render_height must both be zero or both be positive.",
+                .detail = std::format("render_width={}, render_height={}", render_width, render_height),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+
         // Get camera parameters
-        const int full_width = viewpoint_camera.image_width();
-        const int full_height = viewpoint_camera.image_height();
+        const int cam_width = viewpoint_camera.image_width();
+        const int cam_height = viewpoint_camera.image_height();
+        const bool scaled_render =
+            render_width > 0 && render_height > 0 && (render_width != cam_width || render_height != cam_height);
+        const int full_width = scaled_render ? render_width : cam_width;
+        const int full_height = scaled_render ? render_height : cam_height;
 
         // Determine tile dimensions (tile_width/height=0 means render full image)
         const int width = (tile_width > 0) ? tile_width : full_width;
         const int height = (tile_height > 0) ? tile_height : full_height;
 
         auto [fx, fy, cx, cy] = viewpoint_camera.get_intrinsics();
+        if (scaled_render) {
+            const float sx = static_cast<float>(render_width) / static_cast<float>(cam_width);
+            const float sy = static_cast<float>(render_height) / static_cast<float>(cam_height);
+            fx *= sx;
+            cx *= sx;
+            fy *= sy;
+            cy *= sy;
+        }
 
         // Adjust camera center point for tile rendering
         // When rendering a tile at offset, the principal point shifts
@@ -903,6 +978,7 @@ namespace lfs::training {
         // Call forward_raw with raw pointers (no PyTorch wrappers)
         // Use adjusted cx/cy for tile rendering
         fast_lfs::rasterization::ForwardContext forward_ctx;
+        kernels::CameraSupport support;
         try {
             const float* bg_image_ptr =
                 has_background_image(bg_image) ? bg_image.ptr<float>() : nullptr;
@@ -931,10 +1007,9 @@ namespace lfs::training {
                 shN_ptr = gaussian_model.shN().ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
-            kernels::CameraSupport support;
             fast_lfs::rasterization::NativeLensTiles tiles;
-            // A misaligned crop can straddle four support tiles. Keep all its instances conservatively.
-            if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
+            // A misaligned crop or scaled render can straddle full-res support tiles; keep all instances conservatively.
+            if (!scaled_render && render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
                 tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
                 tile_y_offset <= full_height - height) {
                 const auto key = native_support_key(viewpoint_camera, render_lens);
@@ -993,7 +1068,9 @@ namespace lfs::training {
                 dilation_scale * fastgs_dilation_ablation(),
                 surface_depth,
                 radial_sort,
-                render_lens, tiles);
+                render_lens, tiles,
+                reserve_color_mean,
+                reserve_edge);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(
@@ -1121,6 +1198,8 @@ namespace lfs::training {
         ctx.active_sh_bases = active_sh_bases;
         ctx.width = width;
         ctx.height = height;
+        ctx.full_width = full_width;
+        ctx.full_height = full_height;
         ctx.focal_x = fx;
         ctx.focal_y = fy;
         ctx.center_x = cx_adjusted; // Store adjusted cx for backward
@@ -1134,6 +1213,7 @@ namespace lfs::training {
         ctx.tile_y_offset = tile_y_offset;
         ctx.tile_width = tile_width;
         ctx.tile_height = tile_height;
+        ctx.camera_support = std::move(support);
 
         return std::pair{std::move(render_output), std::move(ctx)};
     }
@@ -1296,7 +1376,7 @@ namespace lfs::training {
         if (deferred && optimizer.geom_last_step_mutable().is_valid()) {
             // The deferred dense step updates every row; settle lazy rotation/sh0
             // coast first and restart tracking from the next fused step.
-            fast_rasterize_flush_lazy_adam(gaussian_model, optimizer, iteration - 1,
+            fast_rasterize_flush_lazy_adam(gaussian_model, optimizer,
                                            fused_extra_gradients.dc_reg_weight,
                                            fused_extra_gradients.sh_rest_reg_weight, stream,
                                            fused_extra_gradients.sh_rest_band_weighted);
@@ -1560,22 +1640,19 @@ namespace lfs::training {
     void fast_rasterize_flush_lazy_adam(
         lfs::core::SplatData& gaussian_model,
         AdamOptimizer& optimizer,
-        const int iteration,
         const float dc_reg_weight,
         const float sh_rest_reg_weight,
         cudaStream_t stream,
         const bool sh_rest_band_weighted) {
-        if (iteration <= 0 || gaussian_model.size() <= 0)
+        if (gaussian_model.size() == 0 || !optimizer.has_unsettled_rows())
             return;
-        auto& lazy_step = optimizer.lazy_last_step_mutable();
-        auto& geom_step = optimizer.geom_last_step_mutable();
-        const bool has_shn = lazy_step.is_valid() && lazy_step.numel() > 0;
-        const bool has_geom = geom_step.is_valid() && geom_step.numel() > 0;
-        if (!has_shn && !has_geom)
+        if (optimizer.has_standalone_lazy_adam()) {
+            optimizer.flush_lazy_adam(stream);
             return;
+        }
 
         const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
-        const auto optimizer_fused = optimizer.prepare_fastgs_fused_adam(iteration, s);
+        const auto optimizer_fused = optimizer.prepare_fastgs_fused_adam(optimizer.fused_step_iteration(), s);
         if (!optimizer_fused.enabled)
             return;
 
@@ -1596,10 +1673,10 @@ namespace lfs::training {
             active_sh_bases,
             sh_layout_bases,
             s);
-        if (lazy_step.is_valid())
-            lazy_step.set_stream(s);
-        if (geom_step.is_valid())
-            geom_step.set_stream(s);
+        for (auto* const last_step : {&optimizer.lazy_last_step_mutable(), &optimizer.geom_last_step_mutable()})
+            if (last_step->is_valid())
+                last_step->set_stream(s);
+        optimizer.mark_rows_settled();
     }
 
     bool release_fast_rasterizer_thread_local_caches() noexcept {
@@ -1609,6 +1686,7 @@ namespace lfs::training {
         fast_rasterizer_thread_caches.normal = {};
         fast_rasterizer_thread_caches.width = -1;
         fast_rasterizer_thread_caches.height = -1;
+        coarse_validity_cache().clear();
         return !fast_rasterizer_thread_caches.image.is_valid() &&
                !fast_rasterizer_thread_caches.alpha.is_valid() &&
                !fast_rasterizer_thread_caches.depth.is_valid() &&
@@ -1617,11 +1695,6 @@ namespace lfs::training {
 
     void release_fast_rasterizer_normal_cache() noexcept {
         fast_rasterizer_thread_caches.normal = {};
-    }
-
-    void release_fastgs_sort_workspace_buffers() noexcept {
-        // Kept for source compatibility; FastGS sort storage is arena-owned.
-        fast_lfs::rasterization::release_sort_workspace_buffers();
     }
 
     namespace {

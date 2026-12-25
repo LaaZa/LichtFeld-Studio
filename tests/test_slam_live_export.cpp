@@ -3087,6 +3087,98 @@ TEST(SlamQualityPolish, ZeroCopyInMemoryHandoffSupplementsSparseBackgroundLandma
     EXPECT_EQ(handoff.point_count, kDense + 4u);
 }
 
+namespace {
+    // Frames selected from a drive of 100 s sampled at 6 fps, with an automatic target of 201 frames.
+    std::vector<double> selectDriveTimes(const std::string& name, const std::function<glm::dvec3(double)>& position) {
+        using namespace lfs::slam;
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / name;
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root);
+        const auto image = root / "frame.jpg";
+        lfs::core::save_image_u8(image, lfs::core::Tensor::full({48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8), 90);
+        const auto video = root / "clip.mp4";
+        std::ofstream(video, std::ios::binary) << "placeholder";
+
+        Snapshot snap;
+        snap.source_video_path = video;
+        snap.image_width = 64;
+        snap.image_height = 48;
+        snap.fx = snap.fy = 32.0;
+        snap.cx = 31.5;
+        snap.cy = 23.5;
+        glm::dvec3 forward(0.0, 0.0, 1.0);
+        for (size_t i = 0; i <= 600; ++i) {
+            const double t = double(i) / 6.0;
+            CameraSample sample;
+            sample.id = uint32_t(i);
+            sample.timestamp = sample.source_local_timestamp = t;
+            sample.source_pts = int64_t(i) * 1000;
+            sample.center = position(t);
+            const glm::dvec3 motion = position(t + 0.01) - sample.center;
+            if (glm::length(motion) > 1e-9)
+                forward = glm::normalize(motion);
+            const glm::dvec3 right = glm::normalize(glm::cross(glm::dvec3(0.0, 1.0, 0.0), forward));
+            sample.rotation = glm::dmat3(right, glm::cross(forward, right), forward);
+            sample.source_image_path = image;
+            sample.image_width = 64;
+            sample.image_height = 48;
+            sample.sharpness = 80.0f;
+            snap.trajectory.push_back(sample);
+            if (i % 12 == 0) {
+                sample.id = uint32_t(snap.cameras.size() + 1);
+                sample.is_slam_keyframe = true;
+                sample.image_path = image;
+                snap.cameras.push_back(sample);
+            }
+        }
+        DatasetFrameSelectionOptions options;
+        options.enabled = true;
+        options.sharp_only = true;
+        options.spatial_select = true;
+        options.target_max_frames = 0;
+        options.default_export_fps = 2.0f;
+        const auto proposal = proposeDatasetKeyframes(snap, options);
+        const std::unordered_set<uint32_t> selected(proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
+        std::vector<double> times;
+        for (const auto& camera : collectDatasetCandidateCameras(snap))
+            if (selected.contains(camera.id))
+                times.push_back(camera.timestamp);
+        std::ranges::sort(times);
+        fs::remove_all(root, ec);
+        return times;
+    }
+} // namespace
+
+TEST(SlamQualityPolish, RepeatedLapsShareTheWholeFrameBudget) {
+    // Four laps over the same ground. Later laps see what the first one saw, which must not leave
+    // half of the frame budget unused.
+    const auto times = selectDriveTimes("lfs_test_select_laps", [](const double t) {
+        const double phi = 2.0 * std::numbers::pi * t / 25.0;
+        return glm::dvec3(60.0 * std::sin(phi) + 0.01 * t, 0.0, 25.0 * (1.0 - std::cos(phi)));
+    });
+    EXPECT_GE(times.size(), 185u);
+    EXPECT_LE(times.size(), 201u);
+    // Every eighth of the oval gets its share, whichever lap the frames come from.
+    for (int part = 0; part < 8; ++part) {
+        const auto in_part = std::ranges::count_if(times, [&](const double t) { return int(std::fmod(t, 25.0) / 3.125) == part; });
+        EXPECT_GE(in_part, 12) << "part " << part;
+    }
+    for (int lap = 0; lap < 4; ++lap)
+        RecordProperty("lap" + std::to_string(lap), int(std::ranges::count_if(times, [&](const double t) { return int(t / 25.0) == lap; })));
+}
+
+TEST(SlamQualityPolish, OneWayDriveSpreadsFramesByDistance) {
+    // Half the time standing still: those views add nothing and must not take part of the budget.
+    const auto times = selectDriveTimes("lfs_test_select_pause", [](const double t) {
+        return glm::dvec3(0.0, 0.0, 4.0 * (std::min(t, 25.0) + std::max(0.0, t - 75.0)));
+    });
+    EXPECT_GE(times.size(), 90u);
+    EXPECT_LE(times.size(), 201u);
+    EXPECT_LE(std::ranges::count_if(times, [](const double t) { return t > 26.0 && t < 74.0; }), 5);
+}
+
 TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTarget) {
     using namespace lfs::slam;
     namespace fs = std::filesystem;
@@ -6304,5 +6396,67 @@ TEST(SlamColmapExport, StaticPerCameraMasksStayAlignedWhenFirstLensFrameMissing)
         const auto name = cam->image_name();
         const int expected_cam_id = (name.find("_lens2.") != std::string::npos) ? 1 : 2;
         EXPECT_EQ(cam->camera_id(), expected_cam_id) << name;
+    }
+}
+
+TEST(SlamColmapExport, ReopenedExportFindsItsCameraMasks) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const lfs::test::licht::TemporaryDirectory temporary("camera-masks-reopened");
+    constexpr int SIZE = 96;
+    const auto rgb = lfs::core::Tensor::full({SIZE, SIZE, 3}, 160, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const std::array lens_masks{buildFisheyeCircleMask(SIZE, SIZE, 48.0, 48.0, 0.40),
+                                buildFisheyeCircleMask(SIZE, SIZE, 48.0, 48.0, 0.35)};
+
+    // Without the first frame of lens 1, COLMAP camera 1 is lens 2.
+    for (const bool first_lens_missing : {false, true}) {
+        SCOPED_TRACE(first_lens_missing ? "first frame of lens 1 missing" : "all frames");
+        const auto root = temporary.path / (first_lens_missing ? "missing" : "complete");
+        fs::create_directories(root);
+        Snapshot state;
+        state.lens_count = 2;
+        state.fisheye = true;
+        state.image_width = state.source_image_width = SIZE;
+        state.image_height = state.source_image_height = SIZE;
+        for (unsigned index = 0; index < 4; ++index) {
+            const unsigned lens = index % 2;
+            CameraSample sample;
+            sample.id = index + 1;
+            sample.pair_index = index / 2;
+            sample.lens_index = lens;
+            sample.source_image_path = root / std::format("raw_{}.jpg", index);
+            sample.image_width = sample.source_image_width = SIZE;
+            sample.image_height = sample.source_image_height = SIZE;
+            sample.colmap_model_id = 5; // OPENCV_FISHEYE
+            sample.colmap_width = sample.colmap_height = SIZE;
+            sample.colmap_params = {32.0 + lens, 32.0 + lens, 48.0, 48.0, 0.02, -0.01, 0.0, 0.0};
+            sample.rotation = glm::dmat3(1.0);
+            sample.center = glm::dvec3(index / 2, lens * 0.05, 0.0);
+            sample.native_valid_mask = lens_masks[lens];
+            if (index > 0 || !first_lens_missing)
+                lfs::core::save_image_u8(sample.source_image_path, rgb, 90);
+            state.cameras.push_back(std::move(sample));
+        }
+
+        const auto out = root / "colmap";
+        std::vector<lfs::core::param::CameraMaskSpec> exported;
+        exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false}, &exported);
+        ASSERT_EQ(exported.size(), 2u);
+        EXPECT_EQ(exported[0].camera, "1");
+        EXPECT_EQ(exported[0].file.filename(), first_lens_missing ? "lens2.png" : "lens1.png");
+
+        const auto manifest = out / "camera_masks" / "camera_masks.json";
+        ASSERT_TRUE(fs::is_regular_file(manifest));
+        EXPECT_EQ(lfs::io::discover_colmap_camera_masks(out), exported);
+        // Exports of older versions have no list.
+        fs::remove(manifest);
+        EXPECT_EQ(lfs::io::discover_colmap_camera_masks(out), exported);
+
+        // Exporting again without masks leaves none of the old ones to be found.
+        for (auto& sample : state.cameras)
+            sample.native_valid_mask = {};
+        exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false}, &exported);
+        EXPECT_TRUE(exported.empty());
+        EXPECT_TRUE(lfs::io::discover_colmap_camera_masks(out).empty());
     }
 }

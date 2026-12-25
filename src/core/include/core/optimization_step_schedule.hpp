@@ -36,4 +36,20 @@ namespace lfs::core::param {
     [[nodiscard]] LFS_CORE_API nlohmann::json capture_step_schedule(const OptimizationParameters& parameters);
     LFS_CORE_API void restore_step_schedule(OptimizationParameters& parameters, const nlohmann::json& fields);
     [[nodiscard]] LFS_CORE_API bool valid_temporal_step_source(std::string_view strategy, const nlohmann::json& fields);
+
+    // The automatic schedule of MRNF, which trains a run whose steps the user left alone.
+    // Up to 300 training views. Above, the run grows slower than the view count, with (views / 300)^kAutomaticMrnfScaleExponent.
+    inline constexpr size_t kAutomaticMrnfBaseIterations = 16000;
+    inline constexpr double kAutomaticMrnfScaleExponent = 0.60;
+    inline constexpr size_t kAutomaticMrnfStepQuantum = 100; // Runs above 300 views end on a multiple of this
+
+    // Step factor of a dataset: 1 up to 300 training views, views / 300 above.
+    [[nodiscard]] LFS_CORE_API float image_count_scaler_for_views(size_t num_train_views) noexcept;
+    // The view count behind a step factor; 300 for every count up to 300.
+    [[nodiscard]] LFS_CORE_API size_t views_for_image_count_scaler(float image_count_scaler) noexcept;
+    [[nodiscard]] LFS_CORE_API size_t automatic_mrnf_target_iterations(size_t num_train_views) noexcept;
+    // Refinement interval of the automatic schedule: 125 steps at 16,000 iterations, growing slower than the run.
+    [[nodiscard]] LFS_CORE_API size_t fast_schedule_refine_every(size_t target_iterations) noexcept;
+    // Whether the command line or a config file sets a step count, a step list or the step factor.
+    [[nodiscard]] LFS_CORE_API bool has_explicit_steps(const ExplicitTrainingOverrides& overrides);
 } // namespace lfs::core::param

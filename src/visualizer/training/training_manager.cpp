@@ -392,9 +392,6 @@ namespace lfs::vis {
             (void)lfs::training::release_gsplat_rasterizer_thread_local_caches();
             (void)gsplat_lfs::release_intersect_thread_local_cache();
             (void)lfs::core::tensor_ops::release_nan_check_thread_buffers();
-            // sort workspaces — explicit release before thread join so
-            // high-water VRAM is not held until TLS dtor races CUDA teardown.
-            lfs::training::release_fastgs_sort_workspace_buffers();
         }
 
         [[nodiscard]] std::uint64_t thread_id_for_logging(const std::thread::id id) noexcept {
@@ -1027,6 +1024,8 @@ namespace lfs::vis {
             return {.outcome = AutoSchedulePolicy::Outcome::Unchanged, .error = {}};
         if (!locked) {
             auto_schedule_policy_.setLocked(false);
+            if (parameters)
+                parameters->useClassicSchedule();
             static_cast<void>(revalidateObsoleteAutoScheduleError());
             if (viewer_)
                 python::bump_scene_generation();
@@ -1037,6 +1036,7 @@ namespace lfs::vis {
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
 
+        parameters->releaseImportedSteps();
         auto result = executeAutoSchedule(
             *parameters,
             autoSchedulePrepareOptions({}, false, resume_manual, true));
@@ -1066,6 +1066,7 @@ namespace lfs::vis {
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
         auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
+        parameters->releaseImportedSteps();
         auto result = executeAutoSchedule(
             *parameters, autoSchedulePrepareOptions({}, false));
         publishAutoScheduleResult(result, false);
@@ -1679,7 +1680,8 @@ namespace lfs::vis {
 
     void TrainerManager::PreparedTrainer::bindParameters() const {
         if (auto* const manager = services().paramsOrNull())
-            manager->bindTrainingDataset(dataset, trainer->getParams().temporal_training, false, default_mask);
+            manager->bindTrainingDataset(dataset, trainer->getParams().temporal_training, false, default_mask,
+                                         default_mask_from_camera_masks);
     }
 
     void TrainerManager::installTrainer(PreparedTrainer prepared) {

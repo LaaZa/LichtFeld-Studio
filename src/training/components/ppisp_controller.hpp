@@ -59,9 +59,6 @@ namespace lfs::training {
             bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
         }
 
-        void adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                         lfs::core::Tensor& exp_avg_sq, lfs::core::Tensor& grad);
-
         // Conv layers (fixed random features, not trained)
         lfs::core::Tensor conv1_w_, conv1_b_;
         lfs::core::Tensor conv2_w_, conv2_b_;
@@ -93,12 +90,9 @@ namespace lfs::training {
         lfs::core::Tensor fc_input_buffer_;
         lfs::core::Tensor cached_flat_;
 
-        // Shared forward buffers (static, only one controller active at a time)
+        // Shared forward buffer (fixed 1x64x5x5 pooled output; convolution intermediates
+        // are allocated per prediction at the exact image size to avoid pinning ~944 MB @ 4K)
         static size_t shared_buf_h_, shared_buf_w_;
-        static lfs::core::Tensor shared_buf_conv1_;
-        static lfs::core::Tensor shared_buf_pool_;
-        static lfs::core::Tensor shared_buf_conv2_;
-        static lfs::core::Tensor shared_buf_conv3_;
         static lfs::core::Tensor shared_buf_pool2_;
 
         // Pre-allocated backward buffers

@@ -46,7 +46,7 @@ namespace lfs::core::args {
 
         // Registry ranges are UI-clamp semantics; CLI acceptance is intentionally wider.
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
-            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; cannot be combined with --steps-scaler"},
+            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; cannot be combined with --steps-scaler; setting it trains MRNF on its classic schedule instead of the automatic one"},
             OptimizationCliBinding{"--strategy", "strategy", String, false, "; legacy aliases: mnrf, lfs"},
             OptimizationCliBinding{"--sh-degree", "sh_degree", Integer},
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", Integer},
@@ -104,6 +104,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", Enum},
             OptimizationCliBinding{"--profile", "training_profile", String},
+            OptimizationCliBinding{"--schedule", "training_schedule", String, false,
+                                   "; fast cannot be combined with --iter or --steps-scaler"},
             OptimizationCliBinding{"--flat-init", "flat_init", Bool},
             OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
             OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
@@ -583,6 +585,10 @@ namespace {
         }
 
         if (lfs::io::is_ssog_path(view_path) || lfs::io::is_lcc2_path(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
             params.view_paths.push_back(view_path);
             return {};
         }
@@ -598,18 +604,24 @@ namespace {
         };
 
         if (lfs::core::native_fs::is_directory(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
+            std::vector<std::filesystem::path> dir_paths;
             for (const auto& entry : lfs::core::native_fs::directory_iterator(view_path)) {
                 if (lfs::core::native_fs::entry_is_regular_file(view_path, entry) && is_supported(entry.path())) {
-                    params.view_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
+                    dir_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
                 }
             }
-            std::ranges::sort(params.view_paths);
+            std::ranges::sort(dir_paths);
 
-            if (params.view_paths.empty()) {
+            if (dir_paths.empty()) {
                 return std::unexpected(std::format(
                     "No supported files found in: {}", lfs::core::path_to_utf8(view_path)));
             }
-            LOG_DEBUG("Found {} view files in directory", params.view_paths.size());
+            params.view_paths.insert(params.view_paths.end(), dir_paths.begin(), dir_paths.end());
+            LOG_DEBUG("Found {} view files in directory", dir_paths.size());
             return {};
         }
 
@@ -624,12 +636,20 @@ namespace {
                 return std::unexpected(
                     lfs::io::project::unpublishedLichtUserMessage(view_path));
             }
+            if (params.project_path || !params.view_paths.empty()) {
+                return std::unexpected(
+                    "ERROR: Only one .licht project can be opened with --view, and it cannot be combined with other view files");
+            }
             params.project_path = view_path;
             return {};
         }
         if (!is_supported(view_path)) {
             return std::unexpected(std::format(
                 "Unsupported file format: {}", lfs::core::path_to_utf8(view_path)));
+        }
+        if (params.project_path) {
+            return std::unexpected(
+                "ERROR: A .licht project cannot be combined with other --view files");
         }
         params.view_paths.push_back(view_path);
         return {};
@@ -807,7 +827,7 @@ namespace {
             ::args::Group mode_group(parser, "MODE SELECTION:");
             ::args::HelpFlag help(mode_group, "help", "Display help menu", {'h', "help"});
             ::args::Flag version(mode_group, "version", "Display version information", {'V', "version"});
-            ::args::ValueFlag<std::string> view_ply(mode_group, "path", "View file(s). Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
+            ::args::ValueFlagList<std::string> view_ply(mode_group, "path", "View file(s). Pass one or more paths (e.g. -v a.ply b.ply) or repeat -v. Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
             ::args::ValueFlag<std::string> resume_checkpoint(mode_group, "checkpoint", "Resume training from a .resume checkpoint or .licht project", {"resume"});
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
@@ -985,7 +1005,7 @@ namespace {
             ::args::Flag no_alpha_as_mask(mask_group, "no_alpha_as_mask", lfs::core::args::optimization_cli_help("--no-alpha-as-mask"), {"no-alpha-as-mask"});
             ::args::ValueFlagList<std::string> camera_masks(
                 mask_group, "[camera:]file",
-                "Apply one static outline mask FILE to every image of CAMERA (camera subfolder, or COLMAP camera ID for flat datasets; omit CAMERA for all images), combined additively (pixel-wise min) with per-frame masks. Repeat per camera or to stack masks; --camera-mask=none clears remembered camera masks",
+                "Apply one static outline mask FILE to every image of CAMERA (camera subfolder, or COLMAP camera ID for flat datasets; omit CAMERA for all images), combined additively (pixel-wise min) with per-frame masks. Repeat per camera or to stack masks; --camera-mask=none clears remembered camera masks and skips the ones a dataset keeps in its camera_masks folder",
                 {"camera-mask"});
             ::args::Flag use_depth_loss(mask_group, "use_depth_loss", lfs::core::args::optimization_cli_help("--use-depth-loss"), {"use-depth-loss"});
             ::args::ValueFlag<float> depth_loss_weight(mask_group, "depth_loss_weight", lfs::core::args::optimization_cli_help("--depth-loss-weight"), {"depth-loss-weight"});
@@ -1005,6 +1025,7 @@ namespace {
             ::args::ValueFlag<float> normal_end_fraction(mask_group, "normal_end_fraction", lfs::core::args::optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
             ::args::ValueFlag<std::string> normal_loss_space(mask_group, "normal_loss_space", lfs::core::args::optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
             ::args::ValueFlag<std::string> training_profile(mask_group, "profile", lfs::core::args::optimization_cli_help("--profile"), {"profile", "training-profile"});
+            ::args::ValueFlag<std::string> training_schedule(mask_group, "schedule", lfs::core::args::optimization_cli_help("--schedule"), {"schedule", "training-schedule"});
             ::args::Flag flat_init(mask_group, "flat_init", lfs::core::args::optimization_cli_help("--flat-init"), {"flat-init"});
             ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::core::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
             ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::core::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
@@ -1474,17 +1495,19 @@ namespace {
                     }));
             }
 
-            // Viewer mode: file or directory. Bare positional paths are rewritten to
-            // -v in parse_args_and_params so they share this branch.
+            // Viewer mode: one or more files or directories. Bare positional paths and
+            // space-separated paths after -v/--view are rewritten to repeated -v in
+            // parse_args_and_params so they share this branch.
             if (view_ply) {
                 if (slam_calibration) {
                     return std::unexpected(std::string(kSlamCalibrationCaptureError));
                 }
-                const auto& view_path_str = ::args::get(view_ply);
-                if (!view_path_str.empty()) {
-                    const auto applied = apply_view_path(params, view_path_str);
-                    if (!applied)
-                        return std::unexpected(applied.error());
+                for (const auto& view_path_str : ::args::get(view_ply)) {
+                    if (!view_path_str.empty()) {
+                        const auto applied = apply_view_path(params, view_path_str);
+                        if (!applied)
+                            return std::unexpected(applied.error());
+                    }
                 }
 
                 if (gut) {
@@ -1805,6 +1828,21 @@ namespace {
                 }
             }
 
+            if (training_schedule) {
+                const auto schedule = ::args::get(training_schedule);
+                const auto canonical = lfs::core::param::canonical_training_schedule_name(schedule);
+                if (schedule.empty() || canonical.empty()) {
+                    return std::unexpected(std::format(
+                        "ERROR: Invalid training schedule '{}'. Valid schedules are: 'fast', 'linear' (aliases: auto, default, classic)",
+                        schedule));
+                }
+                if (canonical == lfs::core::param::kTrainingScheduleFast &&
+                    cli_option_present({"-i", "--iter", "--steps-scaler"})) {
+                    return std::unexpected("--schedule fast cannot be combined with --iter or --steps-scaler; "
+                                           "use --schedule linear or omit --schedule");
+                }
+            }
+
             if (config_file) {
                 params.optimization.config_file = ::args::get(config_file);
                 if (!strategy) {
@@ -2007,6 +2045,7 @@ namespace {
                                         ppisp_holdout_appearance_val = cli_option_present({"--ppisp-holdout-appearance"}) ? std::optional<std::string>(::args::get(ppisp_holdout_appearance)) : std::optional<std::string>(),
                                         normal_loss_space_val = parsed_normal_loss_space,
                                         training_profile_val = cli_option_present({"--profile", "--training-profile"}) ? std::optional<std::string>(::args::get(training_profile)) : std::optional<std::string>(),
+                                        training_schedule_val = cli_option_present({"--schedule", "--training-schedule"}) ? std::optional<std::string>(::args::get(training_schedule)) : std::optional<std::string>(),
                                         flat_init_flag = bool(flat_init),
                                         flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
                                         flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
@@ -2135,6 +2174,17 @@ namespace {
                     opt.apply_training_profile(*training_profile_val);
                 }
 
+                const auto schedule = training_schedule_val
+                                          ? lfs::core::param::canonical_training_schedule_name(*training_schedule_val)
+                                          : std::string_view{};
+                if (schedule == lfs::core::param::kTrainingScheduleLinear || iterations_val || steps_scaler_val) {
+                    // Also over a config file that an automatic run saved.
+                    if (opt.fast_schedule)
+                        opt.apply_classic_mrnf_schedule_defaults();
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
+                } else if (schedule == lfs::core::param::kTrainingScheduleFast) {
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleFast);
+                }
                 if (steps_scaler_val) {
                     opt.steps_scaler = *steps_scaler_val;
                     opt.image_count_scaler = 1.f;
@@ -2150,6 +2200,9 @@ namespace {
                                              morton_reorder_interval_val.has_value() ||
                                              color_variance_warmup_iters_val.has_value() ||
                                              (eval_steps_val && !eval_steps_val->empty());
+                // The other step flags keep the linear steps too.
+                if (!training_schedule_val && params.cli_step_values_set && !opt.fast_schedule)
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
                 note_opt("iterations", iterations_val.has_value());
                 setVal(resize_factor_val, ds.resize_factor);
                 note_ds("resize_factor", resize_factor_explicit);
@@ -2468,6 +2521,7 @@ namespace {
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
                 note_opt("training_profile", training_profile_val.has_value());
+                note_opt("training_schedule", training_schedule_val.has_value());
                 note_opt("flat_init", flat_init_flag);
                 note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
                 note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
@@ -2577,13 +2631,35 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     auto args = convert_args(argc, argv);
 
     if (args.size() >= 2 && !args[1].starts_with('-') &&
-        args[1] != "convert" && args[1] != "mesh2splat" &&
+        args[1] != "convert" && args[1] != "voxelize" && args[1] != "eval" &&
+        args[1] != "batch-train" && args[1] != "mesh2splat" &&
         args[1] != "mesh-to-splat" && args[1] != "preprocess" && args[1] != "mask-video" &&
         args[1] != "compare" && args[1] != "plugin") {
         const std::filesystem::path p = lfs::core::utf8_to_path(args[1]);
         std::error_code ec;
         if (lfs::core::native_fs::exists(p, ec))
             args.insert(args.begin() + 1, "-v");
+    }
+
+    // Allow multiple space-separated paths after -v/--view (e.g. -v a.ply b.ply)
+    // by expanding consecutive non-flag tokens into repeated -v entries.
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        const bool is_view_separate = (arg == "-v" || arg == "--view");
+        const bool is_view_joined =
+            arg.starts_with("--view=") ||
+            (arg.size() > 2 && arg[0] == '-' && arg[1] == 'v');
+        if (!is_view_separate && !is_view_joined)
+            continue;
+        if (is_view_separate) {
+            if (i + 1 >= args.size() || args[i + 1].starts_with('-'))
+                continue;
+            ++i;
+        }
+        while (i + 1 < args.size() && !args[i + 1].starts_with('-')) {
+            args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), "-v");
+            i += 2;
+        }
     }
 
     auto parse_result = parse_arguments(args, *params, create_output_directory, validate_only);

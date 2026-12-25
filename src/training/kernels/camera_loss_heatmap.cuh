@@ -3,18 +3,35 @@
 
 #pragma once
 
+#include "training/camera_outlier_detector.hpp"
+
 #include <cstddef>
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
 
-    void launch_update_camera_loss_heatmap(
-        const float* loss_scalar,
-        int camera_slot,
-        float ema_alpha,
-        float* latest_losses,
-        float* ema_losses,
-        std::size_t slot_count,
+    // The losses of one training view, kept on the GPU. Negative losses: not visited yet.
+    struct CameraLossRecord {
+        float latest_loss = -1.0f;
+        float ema_loss = -1.0f;       // colors the camera frustums
+        CameraLossSample photometric; // without priors and mask penalties, for the outlier detector
+    };
+    static_assert(sizeof(CameraLossRecord) == 20u);
+
+    inline constexpr float CAMERA_LOSS_EMA_ALPHA = 0.2f;
+    inline constexpr float CAMERA_LOSS_FAST_ALPHA = 0.35f;
+    inline constexpr float CAMERA_LOSS_SLOW_ALPHA = 0.08f;
+
+    // Adds one visit to `record`. All losses are device scalars. `image_loss` is null when only the total is known;
+    // `mask_penalty` is the share of `image_loss` that is no photometric loss, or null.
+    void launch_update_camera_loss(
+        const float* total_loss,
+        const float* image_loss,
+        const float* mask_penalty,
+        CameraLossRecord* record,
         cudaStream_t stream);
+
+    // Starts the photometric trends of all views over and keeps the losses of the heatmap.
+    void reset_camera_loss_trends(CameraLossRecord* records, std::size_t count, cudaStream_t stream);
 
 } // namespace lfs::training::kernels

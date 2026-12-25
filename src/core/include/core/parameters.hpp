@@ -63,15 +63,6 @@ namespace lfs::core {
             return "distorted";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalSpace> eval_space_from_string(
-            const std::string_view value) noexcept {
-            if (value == "distorted")
-                return EvalSpace::Distorted;
-            if (value == "undistorted")
-                return EvalSpace::Undistorted;
-            return std::nullopt;
-        }
-
         // Grid the render is quantized to before metrics; Auto follows each reference image's encoding.
         enum class EvalBitDepth {
             Auto,
@@ -118,43 +109,10 @@ namespace lfs::core {
             return "auto";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalBitDepth> eval_bit_depth_from_string(
-            const std::string_view value) noexcept {
-            if (value == "auto")
-                return EvalBitDepth::Auto;
-            if (value == "8")
-                return EvalBitDepth::Eight;
-            if (value == "16")
-                return EvalBitDepth::Sixteen;
-            if (value == "float")
-                return EvalBitDepth::Float;
-            return std::nullopt;
-        }
-
         enum class DensifyErrorMap {
             Ssim,   // full SSIM (luminance × contrast × structure)
             SsimCs, // contrast × structure only (luminance excluded)
         };
-
-        [[nodiscard]] inline constexpr std::string_view densify_error_map_name(
-            const DensifyErrorMap mode) noexcept {
-            switch (mode) {
-            case DensifyErrorMap::Ssim:
-                return "ssim";
-            case DensifyErrorMap::SsimCs:
-                return "ssim_cs";
-            }
-            return "ssim_cs";
-        }
-
-        [[nodiscard]] inline constexpr std::optional<DensifyErrorMap> densify_error_map_from_string(
-            const std::string_view value) noexcept {
-            if (value == "ssim")
-                return DensifyErrorMap::Ssim;
-            if (value == "ssim_cs")
-                return DensifyErrorMap::SsimCs;
-            return std::nullopt;
-        }
 
         enum class NormalLossSpace {
             Auto,
@@ -225,6 +183,23 @@ namespace lfs::core {
             return !canonical_training_profile_name(profile).empty();
         }
 
+        inline constexpr std::string_view kTrainingScheduleFast = "fast";
+        inline constexpr std::string_view kTrainingScheduleLinear = "linear";
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            if (schedule.empty() || schedule == kTrainingScheduleFast || schedule == "default" || schedule == "auto")
+                return kTrainingScheduleFast;
+            if (schedule == kTrainingScheduleLinear || schedule == "classic")
+                return kTrainingScheduleLinear;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            return !canonical_training_schedule_name(schedule).empty();
+        }
+
         [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
             return mode == "metric";
         }
@@ -269,6 +244,8 @@ namespace lfs::core {
                 return lhs_canonical == rhs_canonical;
             return lhs == rhs;
         }
+
+        struct ExplicitTrainingOverrides;
 
         struct LFS_CORE_API OptimizationParameters {
             size_t iterations = 30'000;
@@ -414,10 +391,8 @@ namespace lfs::core {
             bool pose_opt = false;
 
             // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
-            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            // (training/components/calibration_correction.hpp), from SchedulePolicy::calibration_correction_start on.
             bool calibration_correction = true;
-            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
-            [[nodiscard]] int calibration_correction_start_iteration() const;
 
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
@@ -440,6 +415,11 @@ namespace lfs::core {
             bool undistort = false;
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
+            // The schedule the user wants: fast or linear. MRNF with GUT, LiDAR or frozen geometry trains on the linear
+            // steps and keeps the choice for later.
+            std::string training_schedule = std::string(kTrainingScheduleFast);
+            // Records that apply_automatic_schedule() set the steps, so a resumed run trains on the same way. No option.
+            bool fast_schedule = false;
 
             // MRNF strategy specific parameters
             float grow_fraction = 0.07f;
@@ -504,6 +484,16 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Whether the automatic schedule may train these parameters: MRNF without GUT, LiDAR and frozen geometry.
+            [[nodiscard]] bool supports_automatic_schedule() const;
+            // Sets every step of the automatic MRNF schedule for this many training views, except the keys in overrides.
+            // Starts from mrnf_defaults(), so repeated calls give the same steps. Does nothing for other strategies.
+            void apply_automatic_schedule(size_t num_train_views, const ExplicitTrainingOverrides* overrides = nullptr);
+            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset. Keeps training_schedule.
+            void apply_classic_mrnf_schedule_defaults(float image_scaler = 1.0f);
+            // Selects the fast or linear schedule and sets its steps for the current step factor of the dataset.
+            // Ignores unknown names.
+            void apply_training_schedule(std::string_view schedule);
             // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
             // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
             // of the run and fits its grid over the last third. Call once the iteration count is final.
@@ -520,7 +510,6 @@ namespace lfs::core {
             void resolve_mrnf_capacity_defaults();
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
-            [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
             // Reads stored parameters: a key left out takes the strategy's default, except that calibration

@@ -34,8 +34,7 @@ namespace {
     }
 
     size_t fused_bytes(const FusedL1SSIMWorkspace& w) {
-        return tensor_bytes(w.ssim_map) + tensor_bytes(w.dm_dmu1) + tensor_bytes(w.dm_dsigma1_sq) +
-               tensor_bytes(w.dm_dsigma12) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
+        return tensor_bytes(w.ssim_map) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
                tensor_bytes(w.reduction_result);
     }
 
@@ -581,8 +580,9 @@ TEST_F(LossWorkspaceUnionTest, OrdinaryCsMapToggleReleasesAndPreservesBitwisePar
                 return {l.item<float>(), fused_l1_ssim_backward(c, a.fused()).clone()};
             }
             case 1: {
-                auto [l, c] = ssim_forward(img1, gt, a.pure_ssim(), true);
-                return {l.item<float>(), ssim_backward(c, a.pure_ssim(), -1.0f).clone()};
+                auto& ws = a.ensure_pure_ssim(img1.shape().dims());
+                auto [l, c] = ssim_forward(img1, gt, ws, true);
+                return {l.item<float>(), ssim_backward(c, ws, -1.0f).clone()};
             }
             case 2: {
                 auto [l, c] = decoupled_fused_l1_ssim_forward(img1, raw, gt, 0.2f, a.decoupled(), true);

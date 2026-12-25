@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "core/parameters.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "lfs/training/screen_share.cuh"
 #include "optimizer/adam_optimizer.hpp"
@@ -44,6 +45,12 @@ namespace lfs::training {
 
     // Initialize Gaussians (move to GPU, pre-allocate capacity, etc.)
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap = 0);
+
+    // Learning-rate factor of a parameter group: SchedulePolicy::lr_boost for opacity, scale, SH-rest and rotation, 1 for
+    // means and sh0.
+    [[nodiscard]] double fast_group_lr_boost(
+        const lfs::core::param::SchedulePolicy& schedule,
+        ParamType type);
 
     // Create optimizer for splat data
     std::unique_ptr<AdamOptimizer> create_optimizer(

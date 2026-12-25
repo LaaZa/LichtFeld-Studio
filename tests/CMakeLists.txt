@@ -450,7 +450,7 @@ if(BUILD_VISUALIZER_TESTS)
     )
     set_tests_properties(lichtfeld_visualizer_tests PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        TIMEOUT 300
+        TIMEOUT 600
     )
     add_test(NAME lichtfeld.temporal_auto_schedule_gpu COMMAND lichtfeld_visualizer_tests
         --gtest_filter=TemporalAutoScheduleTest.*)
@@ -1134,6 +1134,9 @@ set(TEST_FILES
     test_pipelined_loader.cpp
     test_pipelined_loader_ledger.cpp
     test_pipelined_loader_sidecar_jpeg2k.cpp
+    test_camera_outlier_guard.cpp
+    test_gut_fused_shN.cpp
+    test_mrnf_automatic_schedule.cpp
     test_image_sharpen.cpp
     test_image_input_lut.cpp
     test_operator_return_value.cpp
@@ -1173,6 +1176,7 @@ set(TEST_FILES
     test_bilateral_grid_projection.cpp
     test_bilateral_grid_exposure_chroma.cpp
     test_bilateral_grid_backward_tiled.cpp
+    bilateral_grid_reference.cu
     test_appearance_in_place.cpp
     test_ppisp_projection.cpp
     test_ppisp_cuda_vs_torch.cpp
@@ -1188,6 +1192,7 @@ set(TEST_FILES
     test_mask_rgb_cache.cpp
     test_mask_cache_endpoints.cpp
     test_mask_color_consistency.cpp
+    test_camera_mask_dataset.cpp
     test_camera_mask_threshold.cpp
     test_camera_thumbnail_policy.cpp
     test_apriltag_scene_scale.cpp
@@ -2600,6 +2605,13 @@ if(TARGET lfs_slam)
     target_compile_features(slam_native_engine_tests PRIVATE cxx_std_23)
     add_test(NAME slam_native_engine_tests COMMAND $<TARGET_FILE:slam_native_engine_tests> --gtest_color=no)
     set_tests_properties(slam_native_engine_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cuda" TIMEOUT 120)
+
+    add_executable(slam_recovery_tests test_slam_recovery.cpp)
+    target_include_directories(slam_recovery_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_recovery_tests PRIVATE lfs_slam GTest::gtest_main)
+    target_compile_features(slam_recovery_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_recovery_tests COMMAND $<TARGET_FILE:slam_recovery_tests> --gtest_color=no)
+    set_tests_properties(slam_recovery_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 300)
 
     add_executable(slam_triangulation_matching_tests test_slam_triangulation_matching.cpp)
     target_include_directories(slam_triangulation_matching_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
