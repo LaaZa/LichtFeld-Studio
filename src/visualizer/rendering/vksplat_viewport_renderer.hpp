@@ -203,7 +203,9 @@ namespace lfs::vis {
         [[nodiscard]] cudaExternalSemaphore_t renderCompleteFence() const {
             return render_complete_cuda_.handle();
         }
-        [[nodiscard]] std::uint64_t renderCompleteValue() const { return last_submitted_render_value_; }
+        [[nodiscard]] std::uint64_t renderCompleteValue() const {
+            return last_submitted_render_value_.load(std::memory_order_acquire);
+        }
 
         // Eagerly create the render stream + completion fence so the trainer↔viewer
         // handshake can be installed before the first live frame submits (covers
@@ -237,6 +239,14 @@ namespace lfs::vis {
         // whether the arena can be claimed immediately.
         [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
                                                        bool trainer_actively_running = true);
+        // True when free VRAM headroom comfortably allows keeping private
+        // viewer scratch buffers during live training so orbiting never stalls
+        // behind the shared training rasterizer arena.
+        [[nodiscard]] LFS_VIS_API bool preferPrivateScratchDuringTraining(
+            std::size_t required_bytes = 0) const noexcept;
+        void setForceSharedScratchForTesting(bool force) noexcept {
+            force_shared_scratch_for_testing_ = force;
+        }
         // Smoothed time a passive training preview waits for the arena, during
         // which training starts no new step.
         [[nodiscard]] double passiveHandoffWaitMs() const noexcept { return passive_handoff_wait_ms_; }
@@ -555,7 +565,7 @@ namespace lfs::vis {
         [[nodiscard]] std::size_t acquireRingSlot();
         [[nodiscard]] std::size_t acquireTrainingRingSlot() noexcept {
             const std::size_t slot = training_ring_slot_;
-            training_ring_slot_ = (training_ring_slot_ + 1u) % 2u;
+            training_ring_slot_ = (training_ring_slot_ + 1u) % OutputSlotRing::kFrameRingSize;
             return slot;
         }
         [[nodiscard]] std::size_t latestOutputRingSlot(OutputSlot output_slot) const;
@@ -650,12 +660,12 @@ namespace lfs::vis {
                                                              std::size_t sort_capacity,
                                                              std::size_t image_width,
                                                              std::size_t image_height) const;
-        void bindSharedScratchBuffers(std::size_t num_splats,
-                                      std::size_t visible_capacity,
-                                      bool macro_chain,
-                                      std::size_t sort_capacity,
-                                      std::size_t image_width,
-                                      std::size_t image_height);
+        [[nodiscard]] bool bindSharedScratchBuffers(std::size_t num_splats,
+                                                    std::size_t visible_capacity,
+                                                    bool macro_chain,
+                                                    std::size_t sort_capacity,
+                                                    std::size_t image_width,
+                                                    std::size_t image_height);
         LFS_VIS_API void releasePrivateScratchBuffers();
         void releaseLegacyWarmupBuffers(std::uint64_t retire_value);
         void releaseIdleReadbackStagingBuffersLocked();
@@ -665,8 +675,9 @@ namespace lfs::vis {
         void releaseSharedScratchImportOnly();
         void releaseSharedScratchArena();
         // Called by the training arena after its CUDA/Vulkan release timeline
-        // has drained, before exportable VMM chunks are unmapped.
-        bool prepareSharedScratchForArenaShrink(
+        // has drained, before exportable VMM chunks are unmapped. Caller holds
+        // shared_scratch_.mutex.
+        bool prepareSharedScratchForArenaShrinkLocked(
             const std::shared_ptr<lfs::core::ExportableBlock>& block);
         // evict=true: pool entries destroy on drain instead of free-list reuse.
         void releaseOutputSlot(OutputSlot output_slot, bool evict = false);
@@ -900,7 +911,8 @@ namespace lfs::vis {
         // Last value whose signal operation was accepted by vkQueueSubmit.
         // Failed recording leaves it unchanged, so no consumer waits on an
         // unsignaled candidate.
-        std::uint64_t last_submitted_render_value_ = 0;
+        std::atomic<std::uint64_t> last_submitted_render_value_{0};
+        std::array<std::uint64_t, OutputSlotRing::kFrameRingSize> ring_graphics_consumer_serial_{};
         // When set, render() takes the legacy per-pixel chain so the depth
         // readback captures per-pixel depth (see setDepthCaptureMode).
         bool depth_capture_mode_ = false;
@@ -948,16 +960,18 @@ namespace lfs::vis {
                                                    bool content_changed);
 
         struct SharedScratchArena {
+            mutable std::mutex mutex;
             std::shared_ptr<lfs::core::ExportableBlock> block;
             VulkanContext::ExternalBuffer imported_buffer{};
-            std::size_t bytes = 0;
+            std::atomic<std::size_t> bytes{0};
             // Viewer high-water is measured from offset zero. The trainer arena
             // deliberately reuses that same prefix during its exclusive epoch.
             std::atomic<std::size_t> viewer_high_water_bytes{0};
             // Set by the existing idle-release boundary. While set, the trainer
             // may reclaim the viewer-only prefix; the next viewer ensure clears it.
             std::atomic<bool> viewer_idle_reclaim_eligible{false};
-            std::uint64_t generation = 0;
+            std::atomic<bool> bound{false};
+            std::atomic<std::uint64_t> generation{0};
             bool installed_in_training_arena = false;
         };
         SharedScratchArena shared_scratch_{};
@@ -1007,6 +1021,13 @@ namespace lfs::vis {
         void resetPassiveHandoffWait() noexcept;
         void recordPassiveHandoffPoll(bool ready, std::chrono::steady_clock::time_point now) noexcept;
         bool camera_navigating_ = false;
+        std::atomic<bool> camera_navigating_atomic_{false};
+        bool last_render_used_shared_scratch_ = false;
+        bool force_shared_scratch_for_testing_ = false;
+        std::size_t last_viewer_scratch_bytes_ = 0;
+        mutable std::chrono::steady_clock::time_point last_private_scratch_vram_check_{};
+        mutable std::size_t last_private_scratch_free_bytes_ = 0;
+        mutable bool last_private_scratch_vram_valid_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;
 

@@ -59,6 +59,7 @@
 #include "io/splat_chapter.hpp"
 #include "io/video/video_color.hpp"
 #include "kernels/background_sh.hpp"
+#include "kernels/blob_seeding.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "lfs/kernels/regularization.cuh"
@@ -1502,18 +1503,37 @@ namespace lfs::training {
                             slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{32}));
                     }
                 }
+                const int target_w = static_cast<int>(
+                    std::min<size_t>(width, static_cast<size_t>(std::numeric_limits<int>::max())));
+                const int target_h = static_cast<int>(
+                    std::min<size_t>(height, static_cast<size_t>(std::numeric_limits<int>::max())));
                 if (aux_config.load_depths && cam->has_depth()) {
                     estimate.has_sidecars = true;
+                    const auto depth_prior = cam->depth_prior_size();
                     slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
-                                                                   sizeof(float)));
+                        slot_bytes, lfs::core::saturating_multiply(
+                                        pipelined_prior_pixels(*cam, depth_prior, target_w, target_h),
+                                        sizeof(float)));
+                    estimate.max_downscale_decode_bytes = std::max(
+                        estimate.max_downscale_decode_bytes,
+                        pipelined_prior_downscale_decode_bytes(*cam, depth_prior, target_w, target_h, false));
                 }
                 if (aux_config.load_normals && cam->has_normal()) {
                     estimate.has_sidecars = true;
+                    const auto normal_prior = cam->normal_prior_size();
                     // Cached normal decode retains float HWC input beside float CHW output.
                     slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
-                                                                   size_t{6} * sizeof(float)));
+                        slot_bytes, lfs::core::saturating_multiply(
+                                        pipelined_prior_pixels(*cam, normal_prior, target_w, target_h),
+                                        size_t{6} * sizeof(float)));
+                    auto normal_ext = lfs::core::path_to_utf8(cam->normal_path().extension());
+                    std::ranges::transform(normal_ext, normal_ext.begin(),
+                                           [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const bool float_normal_source = normal_ext == ".tif" || normal_ext == ".tiff";
+                    estimate.max_downscale_decode_bytes = std::max(
+                        estimate.max_downscale_decode_bytes,
+                        pipelined_prior_downscale_decode_bytes(
+                            *cam, normal_prior, target_w, target_h, true, float_normal_source));
                 }
 
                 estimate.max_slot_bytes = std::max(estimate.max_slot_bytes, slot_bytes);
@@ -1682,6 +1702,7 @@ namespace lfs::training {
         pipelined_prior_target_height_ = 0;
         pipelined_depth_own_size_ = false;
         pipelined_normal_own_size_ = false;
+        pipelined_normal_failed_ = false;
         pipelined_prior_step_hint_.reset();
 
         photometric_loss_ = {};
@@ -3225,7 +3246,7 @@ namespace lfs::training {
             user_masks_photometric ? mask_2d : Tensor{},
             roi_weight,
             mode == param::MaskMode::SegmentAndIgnore,
-            user_masks_photometric && (split || normal_terms_on));
+            split || (user_masks_photometric && normal_terms_on));
 
         const Tensor photo_measure = split && user_masks_photometric && face.retained_scale != 1.f ? face.measure * face.retained_scale : face.measure;
         const bool use_censored_clipping = opt_params.use_exposure_correction;
@@ -3408,8 +3429,35 @@ namespace lfs::training {
                                   opt_params, iteration, loss, grad_corrected, raw_residual, photo_measure);
 
         Tensor normal_weight;
-        if (normal_terms_on && (split || user_masks_photometric))
-            normal_weight = split ? base_photometric_weight * photo_measure : base_photometric_weight;
+        if (normal_terms_on) {
+            if (has_user_mask && mode == param::MaskMode::AlphaConsistent) {
+                const Tensor roi_f32 =
+                    has_roi_weight && roi_weight.dtype() != DataType::Float32
+                        ? roi_weight.to(DataType::Float32)
+                        : roi_weight;
+                const Tensor alpha_mask_weight = losses::fuse_photometric_mask_weight(
+                    mask_preprocess_workspace_, mask_2d, roi_f32, /*segment_and_ignore=*/false,
+                    /*require_float=*/true);
+                normal_weight = split ? alpha_mask_weight * photo_measure : alpha_mask_weight;
+            } else if (split || user_masks_photometric) {
+                normal_weight = split ? base_photometric_weight * photo_measure : base_photometric_weight;
+            } else if (has_roi_weight) {
+                normal_weight = roi_weight.dtype() == DataType::Float32
+                                    ? roi_weight
+                                    : roi_weight.to(DataType::Float32);
+            }
+            if (normal_weight.is_valid() && has_user_mask &&
+                (mode == param::MaskMode::Ignore || mode == param::MaskMode::SegmentAndIgnore)) {
+                const int short_side = static_cast<int>(
+                    std::min(normal_weight.shape()[0], normal_weight.shape()[1]));
+                if (short_side >= 128) {
+                    const int halo_radius = std::clamp(short_side / 100, 4, 10);
+                    normal_weight = losses::erode_normal_ignore_halo(
+                        mask_preprocess_workspace_, normal_weight, mask_2d,
+                        mode == param::MaskMode::SegmentAndIgnore, halo_radius);
+                }
+            }
+        }
 
         return MaskLossResult{
             .loss = loss,
@@ -6701,6 +6749,7 @@ namespace lfs::training {
         pipelined_prior_target_height_ = 0;
         pipelined_depth_own_size_ = false;
         pipelined_normal_own_size_ = false;
+        pipelined_normal_failed_ = false;
         pipelined_prior_step_hint_.reset();
         photometric_loss_ = {};
         loss_accumulator_ = {};
@@ -11299,8 +11348,24 @@ namespace lfs::training {
                             if (roi_camera_rays_.stream() != render_stream)
                                 roi_camera_rays_.set_stream(render_stream);
                             const auto& lens = fast_ctx->forward_ctx.lens;
+                            auto lens_params = native_lens_params(*cam, lens);
+                            if (fast_ctx->full_width > 0 && fast_ctx->full_height > 0 &&
+                                cam->image_width() > 0 && cam->image_height() > 0 &&
+                                (fast_ctx->full_width != cam->image_width() ||
+                                 fast_ctx->full_height != cam->image_height())) {
+                                const float sx = static_cast<float>(fast_ctx->full_width) /
+                                                 static_cast<float>(cam->image_width());
+                                const float sy = static_cast<float>(fast_ctx->full_height) /
+                                                 static_cast<float>(cam->image_height());
+                                lens_params.src_fx *= sx;
+                                lens_params.src_fy *= sy;
+                                lens_params.src_cx *= sx;
+                                lens_params.src_cy *= sy;
+                                lens_params.src_width = fast_ctx->full_width;
+                                lens_params.src_height = fast_ctx->full_height;
+                            }
                             lfs::training::launch_lens_rays(roi_camera_rays_.ptr<float>(), nullptr,
-                                                            native_lens_params(*cam, lens), lens.domain_limit,
+                                                            lens_params, lens.domain_limit,
                                                             fast_ctx->tile_x_offset, fast_ctx->tile_y_offset,
                                                             fast_ctx->width, fast_ctx->height, render_stream);
                             fastgs_lens_rays_ready = true;
@@ -12046,35 +12111,24 @@ namespace lfs::training {
                                 gt_image.numel() == static_cast<size_t>(3 * vw * vh);
                             if (seal_mask_t.is_valid() && seal_mask_t.numel() == static_cast<size_t>(vw * vh) &&
                                 gt_ok && vw >= 64 && vh >= 64) {
-                                const auto seal_cpu = seal_mask_t.cpu().contiguous();
-                                const auto alpha_cpu = output.alpha.cpu().contiguous();
-                                lfs::core::Tensor mask_cpu;
-                                const float* mask_f32 = nullptr;
-                                if (use_mask && mask_tile.is_valid() && mask_tile.numel() == static_cast<size_t>(vw * vh)) {
-                                    mask_cpu = mask_tile.to(lfs::core::DataType::Float32).cpu().contiguous();
-                                    mask_f32 = mask_cpu.ptr<float>();
-                                }
-                                const uint8_t* sp = seal_cpu.ptr<uint8_t>();
-                                const float* ap = alpha_cpu.ptr<float>();
                                 constexpr int kPitch = 16;
-                                std::vector<std::pair<int, int>> void_cells;
-                                void_cells.reserve(256);
-                                for (int y = kPitch; y < vh - kPitch; y += kPitch) {
-                                    for (int x = kPitch; x < vw - kPitch; x += kPitch) {
-                                        const size_t idx = static_cast<size_t>(y) * vw + x;
-                                        if (sp[idx] != 255u || ap[idx] >= 0.25f)
-                                            continue;
-                                        if (mask_f32 && mask_f32[idx] < 0.5f)
-                                            continue;
-                                        // Require strictly interior sealed cell (all 4 +/-kPitch neighbors sealed).
-                                        if (sp[idx - kPitch] != 255u || sp[idx + kPitch] != 255u ||
-                                            sp[idx - static_cast<size_t>(kPitch) * vw] != 255u ||
-                                            sp[idx + static_cast<size_t>(kPitch) * vw] != 255u)
-                                            continue;
-                                        void_cells.emplace_back(x, y);
-                                    }
-                                }
+                                const bool mask_is_seg_ignore =
+                                    step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+                                const lfs::core::Tensor active_mask =
+                                    (use_mask && mask_tile.is_valid() &&
+                                     mask_tile.numel() == static_cast<size_t>(vw * vh))
+                                        ? mask_tile
+                                        : lfs::core::Tensor();
+                                const lfs::core::Tensor active_roi =
+                                    (roi_weight.is_valid() && roi_weight.numel() == static_cast<size_t>(vw * vh))
+                                        ? roi_weight
+                                        : lfs::core::Tensor();
+                                const auto void_cells = lfs::training::kernels::blob_seeding::collect_void_seed_cells(
+                                    seal_mask_t, output.alpha, active_mask, active_roi, vw, vh, kPitch,
+                                    mask_is_seg_ignore, lfs::training::kernels::kMaskKeepMin, 8);
                                 if (void_cells.size() >= 8) {
+                                    const auto alpha_cpu = output.alpha.cpu().contiguous();
+                                    const float* ap = alpha_cpu.ptr<float>();
                                     const auto depth_cpu = output.depth.cpu().contiguous();
                                     const auto gt_cpu = gt_image.cpu().contiguous();
                                     lfs::core::Tensor lidar_sd_cpu;
@@ -13376,7 +13430,7 @@ namespace lfs::training {
                                        pipelined_normal_.numel() > 0) {
                                 target_normal = pipelined_normal_;
                                 normal_own_size = pipelined_normal_own_size_;
-                            } else if (normal_prior_usable_ && cam->has_normal()) {
+                            } else if (normal_prior_usable_ && !pipelined_normal_failed_ && cam->has_normal()) {
                                 target_normal = cam->read_normal_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
@@ -15932,34 +15986,41 @@ namespace lfs::training {
             }
             evaluate_solid_bg_hole_sealing();
 
-            if (lidar_priors_active_ && (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals)) {
+            if (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals) {
                 const size_t total_iters = static_cast<size_t>(std::max(1, get_total_iterations()));
-                const size_t prior_end = std::max<size_t>(1, (total_iters * 45) / 100);
                 const float total_f = static_cast<float>(total_iters);
-                const size_t normal_start = static_cast<size_t>(
-                    std::max(0, static_cast<int>(params_.optimization.normal_start_fraction * total_f)));
-                const size_t normal_end =
-                    params_.optimization.normal_end_fraction >= 1.0f
-                        ? 0
-                        : static_cast<size_t>(
-                              std::max(1, static_cast<int>(std::ceil(params_.optimization.normal_end_fraction * total_f))));
                 aux_pipeline_config.prior_initial_iter =
                     static_cast<size_t>(std::max(0, current_iteration_.load()));
-                aux_pipeline_config.depth_stride = static_cast<size_t>(kLidarPriorStride);
-                aux_pipeline_config.depth_end_iter = prior_end;
-                aux_pipeline_config.normal_stride = static_cast<size_t>(kLidarPriorStride);
-                aux_pipeline_config.normal_start_iter = normal_start;
-                aux_pipeline_config.normal_end_iter = normal_end;
-                const size_t n_train_views = train_dataset_ ? train_dataset_->size() : 0;
-                if (n_train_views > 0) {
-                    const double expected_depth_visits =
-                        static_cast<double>(prior_end) /
-                        (static_cast<double>(kLidarPriorStride) * static_cast<double>(n_train_views));
-                    if (expected_depth_visits <= 1.2) {
-                        aux_pipeline_config.skip_sidecar_cache = true;
-                        LOG_INFO("Skipping depth/normal sidecar cache re-encoding "
-                                 "(expected {:.2f} visits/view across {} views)",
-                                 expected_depth_visits, n_train_views);
+                if (aux_pipeline_config.load_normals) {
+                    const size_t normal_start =
+                        params_.optimization.normal_start_fraction >= 1.0f
+                            ? total_iters
+                            : static_cast<size_t>(
+                                  std::max(0, static_cast<int>(params_.optimization.normal_start_fraction * total_f)));
+                    const size_t normal_end =
+                        params_.optimization.normal_end_fraction >= 1.0f
+                            ? 0
+                            : static_cast<size_t>(
+                                  std::max(1, static_cast<int>(std::ceil(params_.optimization.normal_end_fraction * total_f))));
+                    aux_pipeline_config.normal_start_iter = normal_start;
+                    aux_pipeline_config.normal_end_iter = normal_end;
+                }
+                if (lidar_priors_active_) {
+                    const size_t prior_end = std::max<size_t>(1, (total_iters * 45) / 100);
+                    aux_pipeline_config.depth_stride = static_cast<size_t>(kLidarPriorStride);
+                    aux_pipeline_config.depth_end_iter = prior_end;
+                    aux_pipeline_config.normal_stride = static_cast<size_t>(kLidarPriorStride);
+                    const size_t n_train_views = train_dataset_ ? train_dataset_->size() : 0;
+                    if (n_train_views > 0) {
+                        const double expected_depth_visits =
+                            static_cast<double>(prior_end) /
+                            (static_cast<double>(kLidarPriorStride) * static_cast<double>(n_train_views));
+                        if (expected_depth_visits <= 1.2) {
+                            aux_pipeline_config.skip_sidecar_cache = true;
+                            LOG_INFO("Skipping depth/normal sidecar cache re-encoding "
+                                     "(expected {:.2f} visits/view across {} views)",
+                                     expected_depth_visits, n_train_views);
+                        }
                     }
                 }
             }
@@ -16325,6 +16386,7 @@ namespace lfs::training {
                 pipelined_prior_target_height_ = example.prior_target_height;
                 pipelined_depth_own_size_ = example.depth_own_size;
                 pipelined_normal_own_size_ = example.normal_own_size;
+                pipelined_normal_failed_ = example.normal_failed;
                 pipelined_prior_step_hint_ = example.prior_step_hint;
                 if (pipelined_depth_.is_valid()) {
                     pipelined_depth_.set_stream(training_stream_);

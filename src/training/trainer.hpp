@@ -1167,6 +1167,7 @@ namespace lfs::training {
         int pipelined_prior_target_height_ = 0;
         bool pipelined_depth_own_size_ = false;
         bool pipelined_normal_own_size_ = false;
+        bool pipelined_normal_failed_ = false;
         std::optional<bool> pipelined_prior_step_hint_ = std::nullopt;
 
         // Bilateral grid for appearance modeling (optional)
@@ -1547,7 +1548,7 @@ namespace lfs::training {
         // in-place writes behind in-flight reads — GPU-side only, no CPU stall.
         // Lock order: render_mutex_ → stream_sync_mutex_ (leaf; only CUDA
         // record/wait calls under it).
-        static constexpr size_t READER_DONE_RING = 4;
+        static constexpr size_t READER_DONE_RING = 8;
         cudaEvent_t params_ready_event_ = nullptr;
         bool params_ready_recorded_ = false;
         std::uint64_t params_ready_revision_ = 0;

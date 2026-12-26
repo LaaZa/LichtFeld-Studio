@@ -262,6 +262,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.publisher = None
         self.snap: dict[str, Any] = {}
         self.slam_fps: float = 30.0
+        self.slam_no_dense: bool = False
         self.slam_phase = "ready"
         self.slam_stop_future = None
         self.slam_work_directory_override = ""
@@ -353,6 +354,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.frame_sel_sharp_only: bool = True
         self.frame_sel_min_sharpness_pct: float = 80.0
         self.frame_sel_spatial: bool = True
+        self.frame_sel_overlap_only: bool = False
         self.frame_sel_max_overlap_pct: float = 70.0
         self.frame_sel_max_frames: int = 0
         self.frame_sel_export_fps: float = 2.0
@@ -1674,7 +1676,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         for name in (PREVIEW_NODE, PATH_NODE):
             if scene.get_node(name) is not None:
                 scene.remove_node(name)
-        scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t)
+        try:
+            scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t, transient=True)
+        except TypeError:
+            scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t)
         self.preview_point_count = int(pos_t.shape[0])
         if self.odometry is not None and len(self.odometry["positions_dataset"]) >= 2:
             pts = self.odometry["positions_dataset"]
@@ -1682,7 +1687,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             ribbon = lf.capture.build_path_ribbon(pts, rgb, 40000)
             if ribbon is not None:
                 p_t, c_t = ribbon
-                scene.add_point_cloud(PATH_NODE, p_t, c_t)
+                try:
+                    scene.add_point_cloud(PATH_NODE, p_t, c_t, transient=True)
+                except TypeError:
+                    scene.add_point_cloud(PATH_NODE, p_t, c_t)
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             zs = [p[2] for p in pts]
@@ -2572,6 +2580,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             or self.frame_sel_max_frames > 0
             or self.frame_sel_export_fps > 0.0
         )
+        overlap_only = bool(self.frame_sel_spatial and self.frame_sel_overlap_only and self.frame_sel_max_frames == 0)
         return {
             "enabled": enabled,
             "sharp_only": bool(self.frame_sel_sharp_only),
@@ -2579,7 +2588,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             "spatial_select": bool(self.frame_sel_spatial),
             "max_overlap_pct": float(self.frame_sel_max_overlap_pct),
             "target_max_frames": int(max(0, self.frame_sel_max_frames)),
-            "target_export_fps": float(max(0.0, self.frame_sel_export_fps)),
+            "target_export_fps": -1.0 if overlap_only else float(max(0.0, self.frame_sel_export_fps)),
         }
 
     def frame_sel_export_fps_index(self) -> int:
@@ -2600,10 +2609,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def set_frame_sel_export_fps(self, fps: float) -> None:
         val = float(fps)
         clamped = max(0.1, min(30.0, val))
-        if abs(clamped - self.frame_sel_export_fps) < 1e-6 and self.frame_sel_max_frames == 0:
+        if (abs(clamped - self.frame_sel_export_fps) < 1e-6 and self.frame_sel_max_frames == 0
+                and not self.frame_sel_overlap_only):
             return
         self.frame_sel_export_fps = clamped
         self.frame_sel_max_frames = 0
+        self.frame_sel_overlap_only = False
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 
@@ -2637,6 +2648,34 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 
+    def toggle_frame_sel_overlap_only(self) -> None:
+        self.frame_sel_overlap_only = not self.frame_sel_overlap_only
+        if self.frame_sel_overlap_only:
+            self.frame_sel_spatial = True
+            self.frame_sel_max_frames = 0
+        self.refresh_frame_proposal()
+        self.touch(timeline=False)
+
+    def toggle_slam_no_dense(self) -> None:
+        if self.slam_phase not in ("ready", "stopped"):
+            return
+        self.slam_no_dense = not self.slam_no_dense
+        self.touch(timeline=False)
+
+    def step5_cameras_visible(self) -> bool:
+        settings = lf.get_render_settings()
+        if settings is not None and hasattr(settings, "show_camera_frustums"):
+            return bool(settings.show_camera_frustums)
+        return bool(self.visual_opts.get("show_camera_frustum", True))
+
+    def toggle_step5_cameras(self) -> None:
+        next_val = not self.step5_cameras_visible()
+        self.visual_opts["show_camera_frustum"] = next_val
+        settings = lf.get_render_settings()
+        if settings is not None and hasattr(settings, "show_camera_frustums"):
+            settings.show_camera_frustums = next_val
+        self.touch(timeline=False)
+
     def set_frame_sel_min_sharpness_pct(self, pct: float) -> None:
         clamped = float(max(0.0, min(100.0, round(float(pct)))))
         if abs(clamped - self.frame_sel_min_sharpness_pct) < 1e-6:
@@ -2655,9 +2694,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def set_frame_sel_max_frames(self, count: float) -> None:
         clamped = int(max(0, round(float(count))))
-        if clamped == self.frame_sel_max_frames:
+        if clamped == self.frame_sel_max_frames and not (clamped > 0 and self.frame_sel_overlap_only):
             return
         self.frame_sel_max_frames = clamped
+        if clamped > 0:
+            self.frame_sel_overlap_only = False
         self.refresh_frame_proposal()
         self.touch(timeline=False)
 
@@ -4139,10 +4180,16 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return gaps[-1]
 
     def _update_coverage(self) -> None:
+        tracking = getattr(self, "_people_range", None)
+        clip = self._mask_clip(self.frame) if tracking is not None else 0
         for lens in range(min(2, self.lens_count)):
             h, w = self._lens_shape(lens)
             circ = self.circles[lens] if self.mask_presets.get("circle", True) else None
             occ = self.effective_occluder(lens, self.frame)
+            if occ is None and tracking is not None:
+                done_job = tracking.completed.get((clip, lens))
+                if done_job is not None and hasattr(done_job, "preview_mask"):
+                    occ = done_job.preview_mask(self.frame)
             op = self.tracked_overlay_mask_for(lens, self.frame)
             pnt = self.user_paint(lens, self.frame)
             self.coverage[lens] = mk.coverage(h, w, circ, occ, op, pnt)

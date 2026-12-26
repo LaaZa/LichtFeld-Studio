@@ -230,6 +230,7 @@ namespace lfs::vis {
         static std::unique_ptr<Visualizer> create(const ViewerOptions& options = {});
 
         virtual void run() = 0;
+        [[nodiscard]] virtual std::string lastStartupError() const { return {}; }
         virtual void setParameters(const lfs::core::param::TrainingParameters& params) = 0;
         virtual std::expected<void, std::string> loadPLY(const std::filesystem::path& path) = 0;
         virtual std::expected<void, std::string> addSplatFile(const std::filesystem::path& path) = 0;
@@ -285,6 +286,10 @@ namespace lfs::vis {
         projectIsDirty() = 0;
         virtual lfs::Result<bool>
         projectHasPath() = 0;
+        virtual lfs::Result<bool>
+        projectIsBlank() {
+            return false;
+        }
         virtual lfs::Result<ProjectInfo>
         projectGetInfo() = 0;
         virtual void projectMarkSessionChapterCommitted(std::string_view chapter) {

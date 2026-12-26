@@ -19,6 +19,7 @@ add_library(lfs_slam STATIC
     insv_metadata.cpp
     gpmf_metadata.cpp
     osmo_metadata.cpp
+    srt_metadata.cpp
     tersus_mvp_s1.cpp
     vi_mcap.cpp
     vi_metric_align.cpp
@@ -75,6 +76,7 @@ target_link_libraries(lfs_slam_depth_kernels
 
 add_subdirectory(${PROJECT_SOURCE_DIR}/external/popsift ${PROJECT_BINARY_DIR}/external/popsift)
 add_library(lfs_slam_sift_kernels STATIC
+    cuda/klt_se2.cu
     cuda/sift_preprocess.cu
     cuda/sift_match.cu
     cuda/video_preprocess.cu)

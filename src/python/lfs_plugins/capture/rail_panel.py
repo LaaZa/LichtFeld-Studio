@@ -276,6 +276,10 @@ class CaptureRailPanel(Panel):
         b("slam_fps_max", lambda: str(int(round(st().slam_fps_max()))))
         b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} / {int(round(st().slam_fps_max()))} fps")
         b("slam_fps_hint", lambda: lf.ui.tr("capture.slam_fps_hint"))
+        b("show_slam_no_dense", lambda: st().slam_phase in ("ready", "stopped") and st().source_kind not in ("lidar_rig_mcap", "tersus_mcap"))
+        b("slam_no_dense", lambda: bool(getattr(st(), "slam_no_dense", False)))
+        b("slam_no_dense_label", lambda: _tr("capture.slam_fast_sparse", "Fast sparse mode"))
+        b("slam_no_dense_hint", lambda: _tr("capture.slam_fast_sparse_hint", "Skip dense depth reconstruction during SLAM for faster tracking"))
         b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
@@ -295,6 +299,7 @@ class CaptureRailPanel(Panel):
         b("slam_msg", self._slam_msg)
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
         b("mask_audit_text", self._mask_audit_text)
+        b("imu_badge_text", self._imu_badge_text)
         b("pause_label", lambda: lf.ui.tr("slam.resume" if st().snap.get("paused") else "slam.pause"))
         b("pause_icon", lambda: ("../icon/sequencer/play.png" if st().snap.get("paused")
                                  else "../icon/sequencer/pause.png"))
@@ -332,13 +337,18 @@ class CaptureRailPanel(Panel):
         b("result_range", self._result_range)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
         b("fs_spatial", lambda: bool(st().frame_sel_spatial))
+        b("fs_overlap_only", lambda: bool(
+            st().frame_sel_spatial and st().frame_sel_overlap_only and st().frame_sel_max_frames == 0))
+        b("step5_show_cameras", lambda: st().step5_cameras_visible())
+        b("step5_show_cameras_label", lambda: _tr("capture.show_cameras", "Show cameras"))
         model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
                    lambda v: st().set_frame_sel_min_sharpness_pct(float(v)))
         b("fs_min_sharp_text", lambda: f"{int(round(st().frame_sel_min_sharpness_pct))} %")
         model.bind("fs_max_overlap_pct", lambda: st().frame_sel_max_overlap_pct,
                    lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
         b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
-        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5)
+        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5 and not (
+            st().frame_sel_spatial and st().frame_sel_overlap_only and st().frame_sel_max_frames == 0))
         model.bind("fs_export_fps_idx", lambda: float(st().frame_sel_export_fps_index()),
                    lambda v: st().set_frame_sel_export_fps_index(float(v)))
         b("fs_export_fps_text", self._export_fps_text)
@@ -438,6 +448,9 @@ class CaptureRailPanel(Panel):
             "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
+            "toggle_fs_overlap_only": lambda: st().toggle_frame_sel_overlap_only(),
+            "toggle_slam_no_dense": lambda: st().toggle_slam_no_dense(),
+            "toggle_step5_cameras": lambda: st().toggle_step5_cameras(),
             "train": lambda: st().train(choose_destination=True),
             "export_dataset": lambda: st().export_dataset(),
             "open_training_tab": lambda: st().open_training_tab(),
@@ -1158,7 +1171,24 @@ class CaptureRailPanel(Panel):
             return f"{loops} loop{'s' if loops != 1 else ''}" if loops else "—"
         if i == 2:
             rp = float(snap.get("reprojection_median_px", 0.0) or 0.0)
-            return f"{rp:.2f} px" if rp > 0.0 else "…"
+            if rp > 0.0:
+                return f"{rp:.2f} px"
+            if str(snap.get("phase", "")).lower() == "refining":
+                msg = str(snap.get("message") or "").strip().lower()
+                if "trajectory" in msg or "rescal" in msg:
+                    return "Trajectory…"
+                if "high-res" in msg or "high res" in msg:
+                    return "High-res BA…"
+                if "polish" in msg:
+                    return "Global BA polish…"
+                if "rig" in msg and ("calibrat" in msg or re.search(r"\bba\b", msg)):
+                    return "Rig BA…"
+                if "global" in msg or "bundle" in msg or re.search(r"\bba\b", msg):
+                    return "Global BA…"
+                if "covis" in msg or "loop" in msg:
+                    return "Covisibility…"
+                return "Refining…"
+            return "…"
         if i == 3:
             if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
                 dv = int(snap.get("depth_views", 0) or 0)
@@ -1177,17 +1207,34 @@ class CaptureRailPanel(Panel):
             return "0"
         if str(snap.get("phase", "")).lower() in ("opening", "initializing"):
             return str(float(snap.get("startup_progress", 0.0) or 0.0))
+        if str(snap.get("phase", "")).lower() == "refining":
+            msg = str(snap.get("message") or "").lower()
+            if "trajectory" in msg or "rescal" in msg:
+                return "0.900"
+            if "high-res" in msg or "high res" in msg:
+                return "0.750"
+            if "polish" in msg:
+                return "0.600"
+            if "rig" in msg and ("calibrat" in msg or re.search(r"\bba\b", msg)):
+                return "0.550"
+            if "global" in msg or "bundle" in msg or re.search(r"\bba\b", msg):
+                return "0.450"
+            if "covis" in msg or "loop" in msg:
+                return "0.250"
+            return "0.150"
         if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
             dm = str(snap.get("depth_message") or "")
+            # Strip any leading "Stage X/Y · " prefix so the frame counter (e.g. "10 / 100") is parsed.
+            dm_body = re.sub(r"^\s*stage\s+\d+\s*/\s*\d+\s*[·:\-]?\s*", "", dm, flags=re.IGNORECASE)
             frac = None
-            if "/" in dm:
-                parts = dm.split("/")
+            m = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", dm_body)
+            if m:
                 try:
-                    num = float(parts[0].strip().split()[-1])
-                    den = float(parts[1].strip().split()[0])
+                    num = float(m.group(1))
+                    den = float(m.group(2))
                     if den > 0:
                         frac = min(1.0, max(0.0, num / den))
-                except (ValueError, IndexError):
+                except ValueError:
                     frac = None
             dml = dm.lower()
             if "estimating depth" in dml:
@@ -1228,6 +1275,17 @@ class CaptureRailPanel(Panel):
         rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
         inside = int(s.snap.get("masked_keypoints_in_mask", 0) or 0)
         return f"Masks: {rej:,} rejected · {inside} inside"
+
+    @staticmethod
+    def _imu_badge_text() -> str:
+        s = controller_mod.get()
+        snap = s.snap or {}
+        preds = int(snap.get("orientation_predictions", 0) or 0)
+        samples = int(snap.get("orientation_samples", 0) or 0)
+        status = str(snap.get("orientation_status") or "").strip().lower()
+        if preds > 0 or (samples > 0 and status not in ("", "off", "disabled", "none", "unavailable")):
+            return f"IMU: active ({preds:,} predictions)" if preds > 0 else f"IMU: active ({samples:,} samples)"
+        return ""
 
     @staticmethod
     def _sum4() -> str:

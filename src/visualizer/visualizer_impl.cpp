@@ -460,6 +460,7 @@ namespace lfs::vis {
         offscreen_interop_.reset();
         if (rendering_manager_) {
             rendering_manager_->releaseSceneModelResources();
+            rendering_manager_->setShaderService(nullptr);
         }
 
         // Clear event handlers before destroying components to prevent use-after-free
@@ -2345,6 +2346,9 @@ namespace lfs::vis {
                                       : vr_wanted      ? std::optional(vr::OpenXrService::lateJoinHooks())
                                                        : std::nullopt;
                 if (!window_manager_->init(vr_hooks ? &*vr_hooks : nullptr)) {
+                    startup_error_ = window_manager_->lastError().empty()
+                                         ? "Failed to initialize graphics window or Vulkan context."
+                                         : window_manager_->lastError();
                     return false;
                 }
                 if (vr_hooks && !window_manager_->deviceHooksError().empty())
@@ -2494,7 +2498,9 @@ namespace lfs::vis {
             if ((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 || now >= startup_first_present_deadline_)
                 startStartupGpuPreparation();
         }
-        const auto fail_startup = [this] {
+        const auto fail_startup = [this](std::string reason = {}) {
+            if (!reason.empty() && startup_error_.empty())
+                startup_error_ = std::move(reason);
             startup_phase_ = StartupPhase::Failed;
             if (options_.deferred_startup->on_finished)
                 options_.deferred_startup->on_finished(false);
@@ -2523,8 +2529,9 @@ namespace lfs::vis {
             if (!result)
                 return;
             if (!*result) {
-                LOG_ERROR("Failed to load checkpoint: {}", lfs::format_for_developer(result->error()));
-                fail_startup();
+                const std::string detail = lfs::format_for_developer(result->error());
+                LOG_ERROR("Failed to load checkpoint: {}", detail);
+                fail_startup("Failed to load startup checkpoint: " + detail);
                 return;
             }
             clearPendingStartupScenePaths();
@@ -5745,6 +5752,18 @@ namespace lfs::vis {
                 "project.lifecycle");
         }
         return project_lifecycle_->hasSourcePath();
+    }
+
+    lfs::Result<bool>
+    VisualizerImpl::projectIsBlank() {
+        if (!project_lifecycle_) {
+            return visualizerFailure<bool>(
+                lfs::ErrorCode::Unavailable,
+                "Project lifecycle is unavailable.",
+                "The visualizer did not initialize its project lifecycle service",
+                "project.lifecycle");
+        }
+        return project_lifecycle_->isBlankProject();
     }
 
     lfs::Result<void>

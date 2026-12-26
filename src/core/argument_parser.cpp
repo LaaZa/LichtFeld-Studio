@@ -786,7 +786,7 @@ namespace {
                 "LichtFeld Studio: High-performance CUDA implementation of 3D Gaussian Splatting algorithm.\n",
                 "\nSUBCOMMANDS:\n"
                 "convert -- Convert between .ply, .sog, .ssog, .spz, .usd/.usda/.usdc, .html\n"
-                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem)\n"
+                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair, a collision mesh (.obj) or a Voxel Schematic (.schem)\n"
                 "compare -- Score test images against reference images\n"
                 "eval -- Score a finished model or splat file against its images\n"
                 "mesh2splat -- Convert a mesh file to Gaussian splats\n"
@@ -2863,10 +2863,10 @@ namespace {
         "\n"
         "OUTPUTS:\n"
         "  depth/<relative-image>.png   16-bit grayscale depth map\n"
-        "  normals/<relative-image>.png RGB normal map encoded from [-1,1] to [0,65535]\n"
+        "  normals/<relative-image>.jpg Q95 4:4:4 RGB normal map encoded from [-1,1] to [0,255]\n"
         "  Existing outputs are skipped by default for resumable runs.\n"
         "  Use --overwrite to recreate existing outputs.\n"
-        "  PNG compression defaults to level 6; use 0 for fastest/largest files.\n"
+        "  PNG compression defaults to level 1; use 0 for fastest/largest files.\n"
         "  The auto-downloaded default model is SHA-256 verified before use.\n"
         "\n"
         "INFERENCE:\n"
@@ -3481,7 +3481,7 @@ Evaluation options:
         ::args::ValueFlag<int> max_side(parser, "pixels", "Inference longest side, rounded to /14 (default: 518; 0 disables resize)", {"max-side"});
         ::args::ValueFlag<std::int64_t> num_tokens(parser, "tokens", "DA3 dynamic-token input when present (default: 972)", {"num-tokens"});
         ::args::ValueFlag<int> threads(parser, "count", "Host worker threads for image load/encode (default: all available cores)", {"threads"});
-        ::args::ValueFlag<int> png_compression(parser, "level", "PNG compression level 0-9 (default: 6; 0 is fastest/largest)", {"png-compression"});
+        ::args::ValueFlag<int> png_compression(parser, "level", "PNG compression level 0-9 (default: 1; 0 is fastest/largest)", {"png-compression"});
         ::args::ValueFlag<int> bit_depth(parser, "bits", "Output PNG bit depth, 8 or 16 (default: 16; 8-bit depth priors quantize visibly)", {"bit-depth"});
         ::args::Flag overwrite(parser, "overwrite", "Overwrite existing depth/normal files", {'y', "overwrite"});
         ::args::Flag no_download(parser, "no-download", "Fail if the default model is not already cached", {"no-download"});
@@ -3862,13 +3862,13 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
         }
 
         if (arg1 == "voxelize") {
-            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem).",
+            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair, a collision mesh (.obj) or a Voxel Schematic (.schem).",
                                           "Scene-unit distances, squared scene-unit areas. Use --auto for roughly 360 blocks across a schematic.");
             parser.Prog(std::string(argv[0]) + " voxelize");
             ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
             ::args::Positional<std::string> input(parser, "input", "Gaussian splat file or SOG/SSOG folder");
-            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json or .schem");
-            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json or .schem", {'o', "output"});
+            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json, .obj or .schem");
+            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json, .obj or .schem", {'o', "output"});
             VoxelizeMode mode;
             ::args::ValueFlag<std::string> crop(parser, "bounds", "Schematic bounds in source axes xmin,ymin,zmin,xmax,ymax,zmax", {"crop"});
             ::args::Flag white(parser, "white", "Discard weak, unsupported bright haze while retaining solid white surfaces", {"reject-white"});
@@ -3910,8 +3910,8 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
                 };
                 if (crop && !parse_box(::args::get(crop), mode.surface.low, mode.surface.high))
                     return std::unexpected("Bounds require six comma-separated coordinates with minimum below maximum");
-                if (!schematic && !path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
-                    return std::unexpected("Output must end in .voxel.json or .schem");
+                if (!schematic && !lfs::core::has_extension(mode.output_path, ".obj") && !path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
+                    return std::unexpected("Output must end in .voxel.json, .obj or .schem");
                 if (filter && ::args::get(filter) != "cleanup" && ::args::get(filter) != "none")
                     return std::unexpected("--filter supports cleanup or none");
                 mode.settings.cleanup = !filter || ::args::get(filter) == "cleanup";

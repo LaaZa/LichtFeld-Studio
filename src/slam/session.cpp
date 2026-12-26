@@ -154,7 +154,8 @@ namespace lfs::slam {
             to.depth_memory_total_bytes = from.depth_memory_total_bytes + to.depth_memory_keyframe_preview_bytes;
             to.depth_memory_cached_views = from.depth_memory_cached_views;
             to.depth_memory_evicted_views = from.depth_memory_evicted_views;
-            if ((to.gravity_alignment.source != GravitySource::Imu || to.gravity_alignment.stabilized_imu) &&
+            if (to.gravity_alignment.source != GravitySource::Gps &&
+                (to.gravity_alignment.source != GravitySource::Imu || to.gravity_alignment.stabilized_imu) &&
                 from.gravity_alignment.available &&
                 from.gravity_alignment.source == GravitySource::VisualNormals) {
                 to.gravity_alignment = from.gravity_alignment;
@@ -1596,7 +1597,9 @@ namespace lfs::slam {
 
             engine::EngineConfig ecfg;
             ecfg.enable_loop_closure = true;
-            ecfg.deterministic_ordered_mapping = !options.realtime;
+            ecfg.deterministic_ordered_mapping =
+                options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
+            ecfg.allow_load_shedding = options.realtime && !ecfg.deterministic_ordered_mapping;
             ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             ecfg.enable_soft_rig_refinement = !panorama;
             engine::SlamEngine eng(cam_model, ecfg, stop);
@@ -2422,10 +2425,16 @@ namespace lfs::slam {
                 publish(state);
                 const auto ba_begin = Clock::now();
                 state.final_ba_attempted = true;
-                const auto ba_stats = eng.finish([&] {
-                    export_rig_state(true);
-                    publish(state);
-                });
+                const auto ba_stats = eng.finish(
+                    [&] {
+                        export_rig_state(true);
+                        publish(state);
+                    },
+                    {}, {},
+                    [&](const std::string_view stage_msg) {
+                        state.message = std::string(stage_msg);
+                        publish(state);
+                    });
                 state.final_ba_seconds = seconds(ba_begin);
                 state.final_ba_applied = ba_stats.applied;
                 state.final_ba_iterations = ba_stats.iterations;
@@ -3336,7 +3345,7 @@ namespace lfs::slam {
                             queued.decoded_ns = ns();
                             queued.available_ns = source_epoch_ns.load(std::memory_order_relaxed) +
                                                   uint64_t(queued.frame.timestamp * 1e9);
-                            if (options.feature_overlap) {
+                            if (options.feature_overlap && !tracker.shouldSkipEagerPrepare()) {
                                 queued.feature_started_ns = ns();
                                 queued.features = tracker.prepare(queued.frame);
                                 queued.features_ready_ns = ns();
