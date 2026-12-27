@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import math
 import os
 import shutil
@@ -12,14 +13,14 @@ import time
 from concurrent.futures import CancelledError
 from itertools import count
 from tempfile import mkdtemp
-from threading import Event
+from threading import Event, Lock
 from _lfs_path_io import Path, TemporaryDirectory
 from typing import Any
 
 import lichtfeld as lf
 
 from . import preferences as capture_prefs
-from .camera_director import _capture_dataset_location, _work_root
+from .camera_director import _capture_dataset_location, _request_overlay_sync, _work_root, resolve_fit_metric
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -32,6 +33,91 @@ SLAM_BULK_PUBLISH_INTERVAL_S = 2.0
 PREVIEW_NODE = "Capture preview"
 PATH_NODE = "Capture path"
 TRAIN_ITERATIONS = 30000
+
+
+def _is_cancelled_error(exc: BaseException) -> bool:
+    if isinstance(exc, CancelledError):
+        return True
+    lf_cancelled = getattr(lf, "CancelledError", None)
+    return isinstance(lf_cancelled, type) and issubclass(lf_cancelled, BaseException) and isinstance(exc, lf_cancelled)
+
+
+class _HandoffCancel:
+    """Pairs a Python Event, a native std::stop_source, and a publication commit gate."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._event = Event()
+        self._state = "active"  # active | cancelled | committing | committed
+        self.native = None
+        cap = getattr(lf, "capture", None)
+        factory = getattr(cap, "OpenCancellation", None)
+        if callable(factory):
+            try:
+                self.native = factory()
+            except Exception:
+                self.native = None
+
+    def request_cancel(self) -> bool:
+        with self._lock:
+            if self._state in ("committing", "committed"):
+                return False
+            self._state = "cancelled"
+            self._event.set()
+        if self.native is not None:
+            try:
+                self.native.cancel()
+            except Exception:
+                pass
+        return True
+
+    def set(self) -> None:
+        self.request_cancel()
+
+    def begin_commit(self) -> bool:
+        with self._lock:
+            if self._state == "cancelled" or self._event.is_set():
+                return False
+            self._state = "committing"
+            return True
+
+    def mark_committed(self) -> None:
+        with self._lock:
+            if self._state == "committing":
+                self._state = "committed"
+
+    def is_committed(self) -> bool:
+        with self._lock:
+            return self._state in ("committing", "committed")
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    side_effect = getattr(fn, "side_effect", None)
+    probe = side_effect if callable(side_effect) else fn
+    try:
+        sig = inspect.signature(probe)
+    except (TypeError, ValueError):
+        # Built-in / nanobind callables without inspectable Python signatures support the kwarg.
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or (
+            param.name == name
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            return True
+    return False
+
+
+def _call_with_optional_cancel(fn, *args, cancel=None, **kwargs):
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    native = getattr(cancel, "native", None)
+    if native is not None and _supports_kwarg(fn, "cancel"):
+        return fn(*args, cancel=native, **kwargs)
+    return fn(*args, **kwargs)
 
 
 class SlamHandoffMixin:
@@ -56,7 +142,7 @@ class SlamHandoffMixin:
                 and self._people_range is None
                 and not (self._active_range_job is not None and self.operator_mask_needs_run())
                 and not self.operator_mask_running()
-                and self.handoff_phase != "exporting")
+                and self.handoff_phase not in ("exporting", "cancelling"))
 
     def slam_work_directory(self) -> str:
         return self.slam_work_directory_override or capture_prefs.slam_work_directory()
@@ -165,9 +251,11 @@ class SlamHandoffMixin:
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
             "operator_mask": operator_mask_in_slam,
+            "ignore_sky": bool(getattr(self, "slam_ignore_sky", True)),
             "capture_source": self.source,
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
+            "final_sparse_ba_budget_seconds": 120.0,
         }
         if bool(getattr(self, "slam_no_dense", False)):
             start_kwargs["no_dense"] = True
@@ -232,6 +320,8 @@ class SlamHandoffMixin:
             self.publisher.set_color_mode(self.color_mode)
             self.publisher.set_cutaway_mode(self.cutaway_mode)
             self.publisher.set_visual_options(dict(self.visual_opts))
+            if hasattr(self.publisher, "set_camera_color_mode"):
+                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
         except Exception:
             pass
 
@@ -245,6 +335,12 @@ class SlamHandoffMixin:
         self.kf_marks, self.loop_marks, self.last_loops = [], [], 0
         self.loop_arcs = []
         self.fit_trace = []
+        self._worker_histories = {}
+        self._active_worker_key = None
+        self._chase_coord_frame = None
+        self._hovered_legend_bucket = None
+        self._timeline_hover_time = None
+        self._hovered_loop_arc = None
         self.fit_unit = "cm" if self.source_kind in ("lidar_rig_mcap", "tersus_mcap") else "px"
         self.match_images = [None, None]
         self.match_ref_images = [None, None]
@@ -261,6 +357,11 @@ class SlamHandoffMixin:
         self.voxel_unit = None
         self._last_auto_voxel_size = None
         self.chase = None
+        if hasattr(self.camera, "reset_state"):
+            self.camera.reset_state()
+        else:
+            self.camera.user_override = False
+            self.camera.commanded = None
         self.camera.mode = "chase"
         self.stage = 4
         for step in (2, 3):
@@ -317,7 +418,9 @@ class SlamHandoffMixin:
 
     def toggle_visual_option(self, key: str) -> None:
         if key == "cutaway":
-            self.cutaway_mode = "off" if self.cutaway_mode == "on" else "on"
+            self.cutaway_mode = {"auto": "on", "on": "off", "off": "auto"}.get(
+                getattr(self, "cutaway_mode", "auto"), "auto"
+            )
             if self.publisher is not None:
                 try:
                     self.publisher.set_cutaway_mode(self.cutaway_mode)
@@ -396,6 +499,112 @@ class SlamHandoffMixin:
                     settings.voxel_size = auto_voxel
                     self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
+
+    def slam_timeline_clock(self) -> tuple[float, float]:
+        snap = self.snap or {}
+        if snap.get("parallel_submap_active") and int(snap.get("followed_submap_index", -1)) >= 0:
+            dur = float(snap.get("followed_submap_duration", 0.0) or 0.0)
+            ts = float(snap.get("followed_submap_timestamp", 0.0) or 0.0)
+            if dur > 0.0:
+                return ts, dur
+        ts = float(snap.get("timestamp", 0.0) or 0.0) if self.session is not None else 0.0
+        dur = float(snap.get("duration", self.duration) or self.duration or 0.0)
+        return ts, dur
+
+    def should_show_recenter_pill(self) -> bool:
+        return (
+            bool(self.capture_path)
+            and self.handoff_phase not in ("loading", "settling", "handed_off")
+            and self.slam_phase in ("starting", "running", "finishing", "done")
+            and self.publisher is not None
+            and bool(getattr(self.publisher, "name", ""))
+            and bool(getattr(self.camera, "user_override", False))
+        )
+
+    def recenter_camera(self) -> None:
+        if not self.capture_path or self.publisher is None or not getattr(self.publisher, "name", ""):
+            return
+        if hasattr(self.camera, "clear_user_override"):
+            self.camera.clear_user_override()
+        else:
+            self.camera.user_override = False
+            self.camera.commanded = None
+        if self.slam_phase in ("starting", "running", "finishing"):
+            cur = self.camera._current() if hasattr(self.camera, "_current") else None
+            pose = self.publisher.viewport_state() if hasattr(self.publisher, "viewport_state") else None
+            now = time.monotonic()
+            center = tuple(float(v) for v in pose["center"]) if pose and "center" in pose else None
+            raw_fwd = tuple(float(v) for v in pose["forward"]) if pose and "forward" in pose else None
+            horiz_fwd = None
+            if raw_fwd is not None:
+                n = math.hypot(raw_fwd[0], raw_fwd[2])
+                horiz_fwd = (raw_fwd[0] / n, 0.0, raw_fwd[2] / n) if n > 1e-6 else (0.0, 0.0, 1.0)
+            self.chase = dict(
+                eye=cur[0] if cur is not None else None,
+                target=cur[1] if cur is not None else None,
+                center=center,
+                fwd=horiz_fwd,
+                last=now,
+                t0=now,
+                sway_scale=0.0,
+            )
+            self.camera.mode = "chase"
+            self.camera.commanded = None
+            snap = self.snap or {}
+            self._chase_coord_frame = (
+                bool(snap.get("parallel_submap_active", False)),
+                int(snap.get("followed_submap_index", -1)),
+            )
+        elif self.slam_phase == "done":
+            b = self.final_bounds if self.final_bounds is not None else self.slam_bounds()
+            if b is not None:
+                self.frame_bounds(
+                    b,
+                    azimuth=self._current_azimuth(),
+                    elevation=46.0,
+                    fill=0.82,
+                    duration=1.4,
+                    orbit=True,
+                    deg_per_s=2.5,
+                    force=True,
+                )
+        self.touch()
+
+    def _switch_worker_history(self, new_key: int | None) -> None:
+        if not hasattr(self, "_worker_histories"):
+            self._worker_histories = {}
+        if not hasattr(self, "_active_worker_key"):
+            self._active_worker_key = None
+        if new_key == self._active_worker_key:
+            return
+        if self._active_worker_key is not None:
+            self._worker_histories[self._active_worker_key] = {
+                "kf_marks": list(self.kf_marks),
+                "loop_marks": list(self.loop_marks),
+                "loop_arcs": list(self.loop_arcs),
+                "fit_trace": list(self.fit_trace),
+                "last_loops": int(self.last_loops),
+            }
+        saved = self._worker_histories.get(new_key) if new_key is not None else None
+        if saved is not None:
+            self.kf_marks = list(saved["kf_marks"])
+            self.loop_marks = list(saved["loop_marks"])
+            self.loop_arcs = list(saved["loop_arcs"])
+            self.fit_trace = list(saved["fit_trace"])
+            self.last_loops = int(saved["last_loops"])
+        else:
+            self.kf_marks = []
+            self.loop_marks = []
+            self.loop_arcs = []
+            self.fit_trace = []
+            self.last_loops = 0
+        self._active_worker_key = new_key
+        if hasattr(self, "set_timeline_hover_time"):
+            self.set_timeline_hover_time(None)
+        if hasattr(self, "set_hovered_loop_arc"):
+            self.set_hovered_loop_arc(None)
+        self.range_rev += 1
+        self.lanes_rev += 1
 
     def _poll_slam(self) -> bool:
         if self.session is None:
@@ -478,6 +687,11 @@ class SlamHandoffMixin:
         if state is not None:
             if self.slam_phase == "starting" and phase_str == "tracking":
                 self.slam_phase = "running"
+            parallel = bool(state.get("parallel_submap_active", False))
+            worker_idx = int(state.get("followed_submap_index", -1)) if parallel else None
+            worker_key = worker_idx if (parallel and worker_idx is not None and worker_idx >= 0) else None
+            self._switch_worker_history(worker_key)
+
             lens_in = state.get("lens_inliers") or ()
             lens_fe = state.get("lens_features") or ()
             for l_idx in range(2):
@@ -485,11 +699,16 @@ class SlamHandoffMixin:
                 fea = int(lens_fe[l_idx]) if l_idx < len(lens_fe) else 0
                 if inl > 0 or fea > 0:
                     self.match_counts[l_idx] = (inl, fea)
-            ts = float(state.get("timestamp", 0.0) or 0.0)
+            ts = (
+                float(state.get("followed_submap_timestamp", 0.0) or 0.0)
+                if worker_key is not None
+                else float(state.get("timestamp", 0.0) or 0.0)
+            )
             kf = int(state.get("keyframes", 0) or 0)
             if phase_str == "tracking" and (not self.kf_marks or kf != self.kf_marks[-1][1]):
-                self.kf_marks.append((ts, kf))
-                self.range_rev += 1
+                if not self.kf_marks or ts >= self.kf_marks[-1][0] - 1e-3:
+                    self.kf_marks.append((ts, kf))
+                    self.range_rev += 1
             lidar_m = float(state.get("lidar_rmse_m", 0.0) or 0.0)
             reproj_px = float(state.get("reprojection_median_px", 0.0) or state.get("rmse", 0.0) or 0.0)
             proc_ms = float(state.get("processing_ms", 0.0) or 0.0)
@@ -500,15 +719,23 @@ class SlamHandoffMixin:
                 elif reproj_px > 0.0:
                     self.fit_unit = "px"
                     self.fit_trace.append((ts, reproj_px, proc_ms))
-            raw_arcs = state.get("loop_arcs")
-            if raw_arcs is not None and len(raw_arcs) != len(self.loop_arcs):
-                self.loop_arcs = [(float(a), float(b)) for a, b in raw_arcs]
-                self.range_rev += 1
-            loops = int(state.get("loop_closures", 0) or 0)
+            raw_arcs = state.get("followed_submap_loop_arcs") if worker_key is not None else state.get("loop_arcs")
+            if raw_arcs is not None:
+                parsed_arcs = [(float(a), float(b)) for a, b in raw_arcs]
+                if parsed_arcs != self.loop_arcs:
+                    self.loop_arcs = parsed_arcs
+                    self.range_rev += 1
+            loops = (
+                int(state.get("followed_submap_loop_closures", 0) or 0)
+                if worker_key is not None
+                else int(state.get("loop_closures", 0) or 0)
+            )
             if loops > self.last_loops and phase_str in ("tracking", "loop_closure"):
                 self.loop_marks.extend([ts] * (loops - self.last_loops))
                 self.last_loops = loops
                 self.range_rev += 1
+            elif loops < self.last_loops:
+                self.last_loops = loops
             if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase in ("starting", "running"):
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
@@ -536,6 +763,8 @@ class SlamHandoffMixin:
             return
         ids_arg = None if selected_ids is None else [int(x) for x in selected_ids]
         try:
+            if hasattr(self.publisher, "set_camera_color_mode"):
+                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
             sync_fn(self.session, ids_arg)
         except Exception:
             return
@@ -543,7 +772,10 @@ class SlamHandoffMixin:
         if settings is not None:
             if not getattr(self, "_step5_frustums_applied", False):
                 self._step5_frustums_applied = True
-                if hasattr(settings, "show_camera_frustums") and self.visual_opts.get("show_camera_frustum", True):
+                if hasattr(settings, "show_camera_frustums") and (
+                    self.visual_opts.get("show_overlays", True)
+                    and self.visual_opts.get("show_camera_frustum", True)
+                ):
                     settings.show_camera_frustums = True
                 # Auto-scale frustums from scene spacing/extent when still at our tiny live-SLAM default.
                 if hasattr(settings, "camera_frustum_scale") and abs(float(settings.camera_frustum_scale) - 0.045) < 0.01:
@@ -613,6 +845,18 @@ class SlamHandoffMixin:
                 self.samples = list(self.session.keyframe_samples())
             except Exception:
                 self.samples = []
+            paths = state.get("source_video_paths") or ()
+            if (len(paths) > 1 and self.samples and self.source_kind == "video"
+                    and not self.calibration_info.get("cameras") and not self._excluded_clips
+                    and self.capture_range.is_default(self.duration)):
+                # Auto-ordering can change the indices relative to the original clip list.
+                raw_indices = [sample.get("source_video_index") for sample in self.samples]
+                if all(isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(paths)
+                       for idx in raw_indices):
+                    covered = set(raw_indices)
+                    state["clips_without_keyframes"] = [
+                        path for i, path in enumerate(paths) if i not in covered
+                    ]
             self.refresh_frame_proposal()
         elif phase_str == "stopped" or startup_failed:
             self.slam_phase = "stopped"
@@ -627,6 +871,7 @@ class SlamHandoffMixin:
             self.slam_phase = "error"
             self.status[4] = "error"
             self.error = str(state.get("error") or state.get("message") or "")
+        _request_overlay_sync()
         self.touch()
 
     def _update_slam_camera(self) -> None:
@@ -637,20 +882,95 @@ class SlamHandoffMixin:
             return
         if "scene_scale_unit" in pose:
             self._apply_slam_render_settings(pose["scene_scale_unit"])
+        if hasattr(self.camera, "check_user_override") and self.camera.check_user_override():
+            return
+        if getattr(self.camera, "user_override", False):
+            return
         if self.camera.mode != "chase":
             return
         if self.camera.commanded is not None and self.camera.user_moved():
-            self.camera.mode = "idle"
+            if hasattr(self.camera, "mark_user_override"):
+                self.camera.mark_user_override()
+            else:
+                self.camera.mode = "idle"
             return
+
         from .. import slam_panel as sp
+
         now = time.monotonic()
+        snap = self.snap or {}
+        coord_frame = (
+            bool(snap.get("parallel_submap_active", False)),
+            int(snap.get("followed_submap_index", -1)),
+        )
+        prev_frame = getattr(self, "_chase_coord_frame", None)
+        frame_changed = prev_frame is not None and coord_frame != prev_frame
+        self._chase_coord_frame = coord_frame
+
+        center = tuple(float(v) for v in pose["center"])
+        raw_fwd = tuple(float(v) for v in pose["forward"])
+        horiz_fwd = sp._normalize_vec3((raw_fwd[0], 0.0, raw_fwd[2]), fallback=(0.0, 0.0, 1.0))
+        unit = max(0.25, float(pose.get("scene_scale_unit", 1.0)))
+
+        if frame_changed and self.chase is not None:
+            # Independent local submaps have unrelated coordinate origins; reset chase smoothing
+            # immediately while preserving the user's relative viewing angle (no wild fly-throughs).
+            cur_az = math.radians(self._current_azimuth())
+            cur_elev = math.radians(self._current_elevation())
+            dist = unit * (7.2 if pose.get("ceiling_cutaway_active", False) else 4.6)
+            target = (center[0] + horiz_fwd[0] * unit * 1.4, center[1] - 0.20 * unit, center[2] + horiz_fwd[2] * unit * 1.4)
+            eye = (
+                target[0] + dist * math.cos(cur_elev) * math.sin(cur_az),
+                target[1] + dist * math.sin(cur_elev),
+                target[2] + dist * math.cos(cur_elev) * math.cos(cur_az),
+            )
+            self.chase = dict(eye=eye, target=target, center=center, fwd=horiz_fwd, last=now, t0=now, sway_scale=0.0)
+            self.camera._set(eye, target)
+            return
+
         if self.chase is None:
-            self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now)
+            self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now, sway_scale=0.0)
         c = self.chase
         dt = 0.016 if c["last"] is None else max(0.001, min(0.25, now - c["last"]))
         c["last"] = now
+
+        # Smoothly attenuate procedural lateral sway on sharp turns, tracking instability, or stationary segments.
+        eff_state = (
+            str(snap.get("followed_submap_state") or "")
+            if snap.get("parallel_submap_active")
+            else str(snap.get("state") or "")
+        )
+        _, _, _, fit_high = resolve_fit_metric(snap)
+        unstable = (
+            eff_state == "Lost"
+            or bool(snap.get("live_camera_is_ghost", False))
+            or fit_high
+        )
+        if unstable or c["center"] is None:
+            target_sway = 0.0
+        else:
+            step_dist = math.dist(center, c["center"])
+            move_rate = step_dist / max(unit * max(dt, 0.04), 1e-3)
+            move_gate = min(1.0, max(0.0, move_rate / 0.16))
+            if c["fwd"] is not None:
+                turn_cos = max(-1.0, min(1.0, horiz_fwd[0] * c["fwd"][0] + horiz_fwd[2] * c["fwd"][2]))
+                turn_gate = min(1.0, max(0.0, (turn_cos - 0.82) / 0.16))
+            else:
+                turn_gate = 1.0
+            target_sway = move_gate * turn_gate
+        sway_alpha = 1.0 - math.exp(-dt / 0.65)
+        c["sway_scale"] = (1.0 - sway_alpha) * float(c.get("sway_scale", 0.0)) + sway_alpha * target_sway
+
         eye, target, _up, c["center"], c["fwd"] = sp._chase_34_view(
-            c["eye"], c["target"], c["center"], c["fwd"], pose, dt, now - c["t0"]
+            c["eye"],
+            c["target"],
+            c["center"],
+            c["fwd"],
+            pose,
+            dt,
+            now - c["t0"],
+            tracking_unstable=unstable,
+            sway_scale=c["sway_scale"],
         )
         c["eye"], c["target"] = eye, target
         self.camera._set(eye, target)
@@ -693,7 +1013,9 @@ class SlamHandoffMixin:
         self._sync_timeline_dock(force=True)
         b = self.slam_bounds()
         self.final_bounds = b
-        if b is not None:
+        if hasattr(self.camera, "check_user_override"):
+            self.camera.check_user_override()
+        if b is not None and not getattr(self.camera, "user_override", False):
             self.frame_bounds(
                 b,
                 azimuth=self._current_azimuth(),
@@ -706,11 +1028,24 @@ class SlamHandoffMixin:
         self.touch()
 
     def _current_azimuth(self) -> float:
-        cam = lf.get_camera()
+        getter = getattr(lf, "get_camera", None)
+        cam = getter() if callable(getter) else None
         if cam is None:
             return 215.0
         e, t = cam.eye, cam.target
         return math.degrees(math.atan2(e[0] - t[0], e[2] - t[2]))
+
+    def _current_elevation(self) -> float:
+        getter = getattr(lf, "get_camera", None)
+        cam = getter() if callable(getter) else None
+        if cam is None:
+            return 34.0
+        e, t = cam.eye, cam.target
+        horiz = math.hypot(e[0] - t[0], e[2] - t[2])
+        if horiz < 1e-5:
+            return 34.0
+        elev = math.degrees(math.atan2(e[1] - t[1], horiz))
+        return max(26.0, min(44.0, elev))
 
     def timeline_is_visible(self) -> bool:
         if not self.timeline_visible:
@@ -768,18 +1103,8 @@ class SlamHandoffMixin:
         self.touch()
 
     def fit_chip(self) -> tuple[str, str]:
-        s = self.snap
-        if not s:
-            return ("Fit", "—")
-        reproj = float(s.get("reprojection_median_px", 0.0) or 0.0)
-        if s.get("final_ba_applied") and reproj > 0.0:
-            return ("Reprojection", f"{reproj:.2f} px")
-        lidar_m = float(s.get("lidar_rmse_m", 0.0) or 0.0)
-        if lidar_m > 0.0:
-            return ("LiDAR fit", f"{100.0 * lidar_m:.1f} cm")
-        if reproj > 0.0:
-            return ("Reprojection", f"{reproj:.2f} px")
-        return ("Fit", "—")
+        label, _val, text, _high = resolve_fit_metric(self.snap)
+        return (label, text)
 
     # ------------------------------------------------------------------ Stage 5: Regular Trainer Handoff
     def _configure_training_params_for_handoff(self, has_masks: bool | None) -> None:
@@ -940,7 +1265,15 @@ class SlamHandoffMixin:
             kwargs = {"progress": progress} if progress is not None else {}
             if output_transform is not None:
                 kwargs["output_transform"] = output_transform
-            session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
+            try:
+                _call_with_optional_cancel(
+                    session.export_colmap, str(staging), 4_000_000, frame_sel,
+                    binary=binary, undistort=undistort, cancel=cancel, **kwargs,
+                )
+            except Exception as exc:
+                if _is_cancelled_error(exc) or (cancel is not None and cancel.is_set()):
+                    raise CancelledError()
+                raise
 
         return SlamHandoffMixin._stage_dataset(
             requested, write, cancel=cancel, allow_work_root=allow_work_root,
@@ -1023,8 +1356,12 @@ class SlamHandoffMixin:
             validate(requested)
         if authorize is not None:
             authorize()
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
+        if cancel is not None:
+            if hasattr(cancel, "begin_commit"):
+                if not cancel.begin_commit():
+                    raise CancelledError()
+            elif cancel.is_set():
+                raise CancelledError()
         if overwrite and requested.exists():
             if not requested.is_dir():
                 raise FileExistsError(f"Output path exists and is not a directory: {requested}")
@@ -1039,15 +1376,13 @@ class SlamHandoffMixin:
                         existing_entry.rename(backup / name)
                         replaced.append(name)
                 for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError()
                     dest = requested / entry.name
                     if os.path.lexists(dest):
                         dest.rename(backup / entry.name)
                         replaced.append(entry.name)
                     entry.rename(dest)
                     moved_new.append(entry.name)
-            except (OSError, CancelledError):
+            except OSError:
                 restore_error: OSError | None = None
                 for name in reversed(moved_new):
                     try:
@@ -1065,10 +1400,10 @@ class SlamHandoffMixin:
                     raise OSError(lf.ui.tr("capture.export_restore_failed").format(path=backup)) from restore_error
                 SlamHandoffMixin._clean_export_backup(backup)
                 raise
+            if cancel is not None and hasattr(cancel, "mark_committed"):
+                cancel.mark_committed()
             return str(requested), backup
         for index in count(1):
-            if cancel is not None and cancel.is_set():
-                raise CancelledError()
             target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
             if index != 1:
                 if validate is not None:
@@ -1084,12 +1419,12 @@ class SlamHandoffMixin:
             try:
                 # Expose the sparse model only after all of its assets are present.
                 for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError()
                     entry.rename(target / entry.name)
-            except (OSError, CancelledError):
+            except OSError:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
+            if cancel is not None and hasattr(cancel, "mark_committed"):
+                cancel.mark_committed()
             return str(target), None
 
     def _dataset_output_transform(self):
@@ -1101,12 +1436,14 @@ class SlamHandoffMixin:
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False,
         output_transform,
     ) -> None:
-        cancel = Event()
+        cancel = _HandoffCancel()
         progress_state = [None]
         session = self.session
         extra_sources = self._protected_source_paths()
 
         def report(phase, completed, total):
+            if cancel.is_set():
+                return
             progress_state[0] = (phase, completed, total)
             try:
                 lf.ui.request_redraw()
@@ -1127,24 +1464,34 @@ class SlamHandoffMixin:
                     if output_transform is not None:
                         kwargs["output_transform"] = output_transform
                     export_with_masks = getattr(session, "_export_colmap_with_masks", None)
-                    if callable(export_with_masks):
-                        _out_path, raw_masks = export_with_masks(
-                            str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs
+                    try:
+                        if callable(export_with_masks):
+                            _out_path, raw_masks = _call_with_optional_cancel(
+                                export_with_masks,
+                                str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort,
+                                cancel=cancel, **kwargs,
+                            )
+                            rel_masks: list[tuple[str, str]] = []
+                            for item in raw_masks or ():
+                                cam_sel = str(item.get("camera", "") or "")
+                                mask_file = str(item.get("file", "") or "")
+                                if not mask_file:
+                                    continue
+                                try:
+                                    rel_file = os.path.relpath(mask_file, str(staging))
+                                except ValueError:
+                                    rel_file = mask_file
+                                rel_masks.append((cam_sel, rel_file))
+                            return rel_masks
+                        _call_with_optional_cancel(
+                            session.export_colmap, str(staging), 4_000_000, frame_sel,
+                            binary=binary, undistort=undistort, cancel=cancel, **kwargs,
                         )
-                        rel_masks: list[tuple[str, str]] = []
-                        for item in raw_masks or ():
-                            cam_sel = str(item.get("camera", "") or "")
-                            mask_file = str(item.get("file", "") or "")
-                            if not mask_file:
-                                continue
-                            try:
-                                rel_file = os.path.relpath(mask_file, str(staging))
-                            except ValueError:
-                                rel_file = mask_file
-                            rel_masks.append((cam_sel, rel_file))
-                        return rel_masks
-                    session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
-                    return []
+                        return []
+                    except Exception as exc:
+                        if _is_cancelled_error(exc) or cancel.is_set():
+                            raise CancelledError()
+                        raise
 
                 destination, temp, rel_camera_masks = self._prepare_dataset(
                     target, write, cancel=cancel, allow_work_root=allow_work_root,
@@ -1168,15 +1515,19 @@ class SlamHandoffMixin:
         self.touch()
 
     @staticmethod
-    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None):
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         if output_transform is not None:
-            return prepare(frame_sel, scene_generation, progress=progress, output_transform=output_transform)
-        if progress is not None:
-            try:
-                return prepare(frame_sel, scene_generation, progress=progress)
-            except TypeError:
-                pass
-        return prepare(frame_sel, scene_generation)
+            return _call_with_optional_cancel(
+                prepare, frame_sel, scene_generation, progress=progress,
+                output_transform=output_transform, cancel=cancel,
+            )
+        if progress is not None and _supports_kwarg(prepare, "progress"):
+            return _call_with_optional_cancel(
+                prepare, frame_sel, scene_generation, progress=progress, cancel=cancel,
+            )
+        return _call_with_optional_cancel(prepare, frame_sel, scene_generation, cancel=cancel)
 
     @staticmethod
     def _next_available_path(requested: Path) -> Path:
@@ -1246,11 +1597,13 @@ class SlamHandoffMixin:
         self, session, prepare, frame_sel, scene_generation, *, target: Path | None, overwrite: bool,
     ) -> None:
         progress_state = [None]
-        cancel = Event() if target is not None else None
+        cancel = _HandoffCancel()
         output_transform = self._dataset_output_transform()
         transform_kwargs = {"output_transform": output_transform} if output_transform is not None else {}
 
         def report(phase, completed, total):
+            if cancel.is_set():
+                return
             progress_state[0] = (phase, completed, total)
             try:
                 lf.ui.request_redraw()
@@ -1258,12 +1611,36 @@ class SlamHandoffMixin:
                 pass
 
         def run():
+            if cancel.is_set():
+                raise CancelledError()
             if target is None:
-                return self._run_prepare_handoff(prepare, frame_sel, scene_generation, report, output_transform), None
+                try:
+                    apply_dataset = self._run_prepare_handoff(
+                        prepare, frame_sel, scene_generation, report, output_transform, cancel=cancel,
+                    )
+                except Exception as exc:
+                    if _is_cancelled_error(exc) or cancel.is_set():
+                        raise CancelledError()
+                    raise
+                if cancel.is_set():
+                    raise CancelledError()
+                return apply_dataset, None
             extra_sources = self._protected_source_paths()
+
+            def write_persistent(staging):
+                try:
+                    return _call_with_optional_cancel(
+                        prepare, frame_sel, scene_generation, progress=report,
+                        staging_dir=str(staging), cancel=cancel, **transform_kwargs,
+                    )
+                except Exception as exc:
+                    if _is_cancelled_error(exc) or cancel.is_set():
+                        raise CancelledError()
+                    raise
+
             destination, temp, apply_dataset = self._prepare_dataset(
                 target,
-                lambda staging: prepare(frame_sel, scene_generation, progress=report, staging_dir=str(staging), **transform_kwargs),
+                write_persistent,
                 cancel=cancel, exact_path=True, overwrite=overwrite,
                 validate=lambda path: self._validate_destination(session, path, extra_sources),
             )
@@ -1308,6 +1685,82 @@ class SlamHandoffMixin:
         except Exception:
             pass
 
+    def can_cancel_handoff(self) -> bool:
+        if self.handoff_phase not in ("exporting", "loading"):
+            return False
+        future = self.handoff_future if self.handoff_phase == "loading" else self.export_future
+        if future is None or future.done():
+            return False
+        cancel = getattr(self, "dataset_export_cancel", None)
+        if cancel is not None and hasattr(cancel, "is_committed") and cancel.is_committed():
+            return False
+        return True
+
+    def cancel_handoff(self) -> None:
+        if not self.can_cancel_handoff():
+            return
+        cancel = self.dataset_export_cancel
+        if cancel is not None:
+            if hasattr(cancel, "request_cancel"):
+                if not cancel.request_cancel():
+                    self.touch()
+                    return
+            else:
+                cancel.set()
+        self.error = ""
+        self.handoff_phase = "cancelling"
+        self.status[5] = "running"
+        future = self.handoff_future if self.handoff_future is not None else self.export_future
+        if future is not None and future.cancel():
+            self._finish_handoff_cancel()
+            return
+        self.touch()
+
+    @staticmethod
+    def _dispose_apply_dataset(apply_dataset) -> None:
+        if apply_dataset is None:
+            return
+        if type(apply_dataset).__module__ == "nanobind":
+            try:
+                apply_dataset(discard=True)
+            except Exception:
+                pass
+            return
+        try:
+            sig = inspect.signature(apply_dataset)
+        except (TypeError, ValueError):
+            return
+        param = sig.parameters.get("discard")
+        if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            try:
+                apply_dataset(discard=True)
+            except Exception:
+                pass
+
+    def _finish_handoff_cancel(self) -> None:
+        self.handoff_future = None
+        self.export_future = None
+        self.dataset_export_cancel = None
+        self.dataset_export_only = False
+        self.dataset_export_progress = self._shown_export_progress = None
+        self._export_phase_timing = None
+        self._export_has_undistort = False
+        self._handoff_frame_selection = None
+        self._handoff_output_transform = None
+        self._handoff_destination = None
+        self._handoff_scene_generation = None
+        self._handoff_session = None
+        self._handoff_save_exported_dir = False
+        self._handoff_load_epoch = None
+        self._handoff_load_target = None
+        self._handoff_had_scene_cameras = False
+        self._handoff_exported_camera_masks = []
+        self.handoff_phase = self.status[5] = "ready"
+        self.touch()
+
     def _handoff_scene_stale(self) -> bool:
         session_changed = self._handoff_session is not None and self.session is not self._handoff_session
         if getattr(self, "_handoff_load_target", None) is not None:
@@ -1319,7 +1772,7 @@ class SlamHandoffMixin:
         future = getattr(self, "handoff_future", None)
         if future is not None:
             self.handoff_future = None
-            if not future.cancel() and getattr(self, "_handoff_destination", None) is not None:
+            if not future.cancel():
                 future.add_done_callback(self._discard_prepared_handoff)
         export_future = getattr(self, "export_future", None)
         if export_future is not None:
@@ -1330,7 +1783,9 @@ class SlamHandoffMixin:
     def _discard_prepared_handoff(self, future) -> None:
         if future.cancelled() or future.exception() is not None:
             return
-        _, publication = future.result()
+        apply_dataset, publication = future.result()
+        if apply_dataset is not None:
+            self._schedule_handoff_cleanup(self._dispose_apply_dataset, apply_dataset)
         if publication is not None:
             self._schedule_handoff_cleanup(publication[1].cleanup)
 
@@ -1353,24 +1808,20 @@ class SlamHandoffMixin:
             self.dataset_export_cancel.set()
             self.dataset_export_cancel = None
         self._cancel_pending_handoff()
-        self.export_future = None
-        self.dataset_export_progress = self._shown_export_progress = None
-        self._export_phase_timing = None
-        self._export_has_undistort = False
-        self._handoff_frame_selection = None
-        self._handoff_output_transform = None
-        self._handoff_destination = None
-        self._handoff_scene_generation = None
-        self._handoff_session = None
-        self._handoff_save_exported_dir = False
-        self._handoff_load_epoch = None
-        self._handoff_load_target = None
-        self._handoff_had_scene_cameras = False
-        self._handoff_exported_camera_masks = []
-        self.handoff_phase = self.status[5] = "ready"
-        self.touch()
+        self._finish_handoff_cancel()
 
     def _poll_handoff(self) -> None:
+        if self.handoff_phase == "cancelling":
+            hfut = getattr(self, "handoff_future", None)
+            efut = getattr(self, "export_future", None)
+            if (hfut is not None and not hfut.done()) or (efut is not None and not efut.done()):
+                return
+            if hfut is not None:
+                self._discard_prepared_handoff(hfut)
+            if efut is not None and not getattr(self, "dataset_export_only", False):
+                self._discard_prepared_export(efut)
+            self._finish_handoff_cancel()
+            return
         if self._handoff_scene_stale():
             self._discard_stale_handoff()
             return
@@ -1404,8 +1855,15 @@ class SlamHandoffMixin:
             self.dataset_export_progress = self._shown_export_progress = None
             self._export_phase_timing = None
             saved_path = None
+            apply_dataset = None
             try:
                 apply_dataset, publication = future.result()
+                if cancel is not None and cancel.is_set() and not (
+                    hasattr(cancel, "is_committed") and cancel.is_committed()
+                ):
+                    if publication is not None:
+                        self._schedule_handoff_cleanup(publication[1].cleanup)
+                    raise CancelledError()
                 if publication is not None:
                     destination, temp, overwrite, extra_sources = publication
 
@@ -1425,22 +1883,28 @@ class SlamHandoffMixin:
                     self.exported_dataset_dir = saved_path
                     if backup is not None:
                         self._schedule_handoff_cleanup(self._clean_export_backup, backup)
+                if saved_path is None and cancel is not None and cancel.is_set():
+                    raise CancelledError()
                 self._configure_training_params_for_handoff(has_masks=None)
-                result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
+                apply_fn, apply_dataset = apply_dataset, None
+                result = apply_fn(saved_path) if saved_path is not None else apply_fn()
                 if saved_path is not None and result is None:
                     raise CancelledError()
-            except CancelledError:
-                self._discard_stale_handoff()
-                if saved_path is not None:
-                    self.exported_dataset_dir = saved_path
-                return
             except Exception as exc:
+                if apply_dataset is not None:
+                    self._schedule_handoff_cleanup(self._dispose_apply_dataset, apply_dataset)
+                if _is_cancelled_error(exc):
+                    self._discard_stale_handoff()
+                    if saved_path is not None:
+                        self.exported_dataset_dir = saved_path
+                    return
                 # Invalid placement is rejected during native preparation. A disk
                 # retry cannot repair it, but a failure during scene apply may still
                 # be recoverable through the existing fallback.
                 invalid_placement = (output_transform is not None and isinstance(exc, ValueError)
                                      and future.exception() is exc)
                 if persistent or invalid_placement:
+                    self.dataset_export_only = False
                     self._handoff_scene_generation = None
                     self._handoff_session = None
                     self.handoff_phase = self.status[5] = "error"
@@ -1494,6 +1958,7 @@ class SlamHandoffMixin:
             try:
                 raw_result = fut.result()
                 if self.dataset_export_only:
+                    self.dataset_export_only = False
                     self.exported_dataset_dir = str(raw_result)
                     self.handoff_phase = "ready"
                     self.status[5] = "done"
@@ -1551,12 +2016,13 @@ class SlamHandoffMixin:
                 self.handoff_phase = "loading"
                 self.handoff_t = time.monotonic()
                 self.touch()
-            except CancelledError:
-                self._discard_stale_handoff()
-                if saved_path is not None:
-                    self.exported_dataset_dir = saved_path
-                return
             except Exception as error:
+                if _is_cancelled_error(error):
+                    self._discard_stale_handoff()
+                    if saved_path is not None:
+                        self.exported_dataset_dir = saved_path
+                    return
+                self.dataset_export_only = False
                 self._handoff_scene_generation = None
                 self._handoff_session = None
                 self._handoff_save_exported_dir = False
@@ -1651,6 +2117,7 @@ class SlamHandoffMixin:
         self.handoff_counts["disabled"] = 0
         self.handoff_phase = "settling"
         self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
+        _request_overlay_sync()
         self.touch()
 
     @staticmethod
@@ -1693,9 +2160,13 @@ class SlamHandoffMixin:
                 settings.background_color = (0.038, 0.056, 0.088)
             self._configure_lens_params_for_handoff()
             self._set_iteration_budget()
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
             lb = self.loaded_bounds()
             b = lb if lb is not None else self.final_bounds
-            if b is not None:
+            st["framed_bounds"] = b
+            if b is not None and not getattr(cam, "user_override", False):
                 self._frame_overview(b)
             self.open_training_tab()
             st["framed_at"] = now
@@ -1704,14 +2175,26 @@ class SlamHandoffMixin:
             self.touch()
         elif not st["rechecked"] and now - st["framed_at"] > 2.5:
             st["rechecked"] = True
-            if self.camera.mode == "idle":
+            cam = getattr(self, "camera", None)
+            if cam is not None and hasattr(cam, "check_user_override"):
+                cam.check_user_override()
+            if cam is not None and getattr(cam, "mode", None) == "idle" and not getattr(cam, "user_override", False):
                 lb = self.loaded_bounds()
                 b = lb if lb is not None else self.final_bounds
-                if b is not None:
+                if b is not None and b != st.get("framed_bounds"):
                     self._frame_overview(b)
 
     def _frame_overview(self, bounds) -> None:
-        self.frame_bounds(bounds, azimuth=220.0, elevation=28.0, fill=1.3, duration=1.8, orbit=False)
+        if getattr(self.camera, "user_override", False):
+            return
+        self.frame_bounds(
+            bounds,
+            azimuth=self._current_azimuth(),
+            elevation=self._current_elevation(),
+            fill=1.3,
+            duration=1.8,
+            orbit=False,
+        )
 
     def _set_iteration_budget(self) -> None:
         params = lf.optimization_params()

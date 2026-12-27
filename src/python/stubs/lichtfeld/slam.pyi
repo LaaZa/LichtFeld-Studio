@@ -1,5 +1,6 @@
 """Native calibrated camera tracking"""
 
+import lichtfeld.capture
 from collections.abc import Callable, Mapping, Sequence
 from typing import overload
 
@@ -39,7 +40,7 @@ def classify_capture_drop(paths: Sequence[str]) -> dict:
 class Session:
     def __init__(self) -> None: ...
 
-    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = False, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = True, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 972, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2, parallel_submap_workers: int = 0, auto_order_clips: bool = True, auto_dynamic_mask: bool = False, work_directory: str = '', packed_fisheye_layout: str = '', reverse_packed_lenses: bool = False, assume_equirectangular: bool = False, capture_source: lichtfeld.capture.CaptureSource | None = None, operator_mask: bool = True, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> None: ...
+    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = False, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = True, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 85.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 972, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2, parallel_submap_workers: int = 0, auto_order_clips: bool = True, auto_dynamic_mask: bool = False, work_directory: str = '', packed_fisheye_layout: str = '', reverse_packed_lenses: bool = False, assume_equirectangular: bool = False, capture_source: lichtfeld.capture.CaptureSource | None = None, operator_mask: bool = True, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, ignore_sky: bool = True) -> None: ...
 
     def gravity_alignment(self) -> dict: ...
 
@@ -47,17 +48,25 @@ class Session:
 
     def stop(self) -> None: ...
 
+    def set_followed_submap(self, chunk_index: int = -1) -> None:
+        """
+        Select which submap worker (-1 = auto) streams live 3D map and preview during parallel tracking.
+        """
+
+    @property
+    def followed_submap(self) -> int: ...
+
     def propose_keyframes(self, sharp_only: bool = True, min_sharpness_ratio: float = 0.800000011920929, spatial_select: bool = True, max_overlap_pct: float = 70.0, target_max_frames: int = 0, default_export_fps: float = 2.0, target_export_fps: float = 0.0, use_tracked_trajectory: bool = True) -> dict:
         """
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation using target_export_fps (or default_export_fps) without an artificial frame cap.
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, progress: Callable | None = None, output_transform: Sequence[float] | None = None) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, progress: Callable | None = None, output_transform: Sequence[float] | None = None, cancel: lichtfeld.capture.OpenCancellation | None = None) -> str:
         """
-        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
+        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, progress(phase, completed, total), and cooperative cancellation via capture.OpenCancellation. Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None, *, output_transform: Sequence[float] | None = None) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None, *, output_transform: Sequence[float] | None = None, cancel: lichtfeld.capture.OpenCancellation | None = None) -> dict:
         """
         Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
@@ -124,6 +133,16 @@ class ScenePublisher:
     def cutaway_mode(self) -> str: ...
 
     def ceiling_cutaway_active(self) -> bool: ...
+
+    def set_camera_color_mode(self, mode: str) -> None: ...
+
+    def camera_color_mode(self) -> str: ...
+
+    def set_timeline_hover_time(self, timestamp: float | None = None) -> None: ...
+
+    def set_hovered_loop_arc(self, arc: tuple[float, float] | None = None) -> None: ...
+
+    def set_hovered_legend_bucket(self, bucket: int | None = None) -> None: ...
 
     def visual_options(self) -> dict: ...
 

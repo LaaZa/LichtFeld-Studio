@@ -59,8 +59,26 @@ namespace lfs::slam {
         Tracker(const Tracker&) = delete;
         Tracker& operator=(const Tracker&) = delete;
 
+        struct KltDiagnostics {
+            bool enabled = false;
+            bool clip_disabled = false;
+            size_t cooldown_remaining = 0;
+            size_t consecutive_failures = 0;
+            size_t failed_probes = 0;
+            size_t clip_accepted = 0;
+            size_t frames_total = 0;
+            size_t sift_frames_total = 0;
+            size_t fail_seed = 0;
+            size_t fail_low_track = 0;
+            size_t fail_pose = 0;
+            size_t fail_kf_due = 0;
+            size_t fail_warp = 0;
+        };
+
         std::shared_ptr<PreparedSlamFeatures> prepare(const VideoFrame& frame);
         [[nodiscard]] bool shouldSkipEagerPrepare() const;
+        [[nodiscard]] bool isTrackingConfidently() const;
+        [[nodiscard]] KltDiagnostics kltDiagnostics() const;
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr,
                              double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr,
                              uint8_t rig_body_index = 0);
@@ -71,7 +89,8 @@ namespace lfs::slam {
                     const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera = {});
 
         rig::RigTrackingState process(const rig::RigFrontendFrame& frame, Snapshot& state,
-                                      const rig::CrossLensSiftMatches* cross_lens_matches = nullptr);
+                                      const rig::CrossLensSiftMatches* cross_lens_matches = nullptr,
+                                      const std::array<core::Tensor, 2>* lens_rgb = nullptr);
         rig::MapSnapshot rigMap(bool bulk = true, bool include_depth_provenance = true, bool incremental = false) const;
         void publishSnapshot(Snapshot& state, bool force_bulk = false);
         engine::SlamMap& map();

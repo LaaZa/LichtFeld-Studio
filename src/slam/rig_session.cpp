@@ -1004,6 +1004,46 @@ namespace lfs::slam {
                 gravity.source = "Visual-inertial MCAP calibrated accelerometer";
             }
         }
+        static void appendOsmoGravitySamples(GravityEstimator& gravity,
+                                             const RecordingMetadata& meta,
+                                             const rig::RigFrontendOptions& rig,
+                                             const double time_offset) {
+            if (!meta.dji_osmo_telemetry || !meta.dji_osmo_telemetry->usableImu())
+                return;
+            const auto& tel = *meta.dji_osmo_telemetry;
+            const bool plus_x = (tel.schema == "dvtm_OQ102.proto");
+            Eigen::Matrix3d R_s0_imu;
+            if (plus_x) {
+                R_s0_imu << 0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    1.0, 0.0, 0.0;
+            } else {
+                R_s0_imu << 0.0, -1.0, 0.0,
+                    0.0, 0.0, 1.0,
+                    -1.0, 0.0, 0.0;
+            }
+            size_t stream0_cam = 0;
+            if (rig.cameras[0].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index >= 0 &&
+                rig.cameras[1].video_stream_index < rig.cameras[0].video_stream_index) {
+                stream0_cam = 1;
+            }
+            const Eigen::Matrix3d R_c0_i =
+                rig.cameras[0].R_sr * rig.cameras[stream0_cam].R_sr.transpose() * R_s0_imu;
+            const size_t stride = std::max<size_t>(1, tel.imu.size() / 20000);
+            for (size_t i = 0; i < tel.imu.size(); i += stride) {
+                const auto& s = tel.imu[i];
+                const Eigen::Vector3d a_imu(s.accel_mps2[0], s.accel_mps2[1], s.accel_mps2[2]);
+                const Eigen::Vector3d down_c0 = -(R_c0_i * a_imu);
+                if (down_c0.allFinite()) {
+                    gravity.down_camera.emplace(
+                        s.time_s + time_offset,
+                        glm::dvec3(down_c0.x(), down_c0.y(), down_c0.z()));
+                }
+            }
+            if (!gravity.down_camera.empty())
+                gravity.source = "DJI Osmo 360 calibrated accelerometer";
+        }
         Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token,
              const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
             if (options.capture_masks && !options.capture_masks->isFrozen())
@@ -1326,6 +1366,14 @@ namespace lfs::slam {
                 remapped->swapped_dual_lens_spans = std::move(swapped_spans);
                 remapped->markFrozen();
                 options.capture_masks = std::move(remapped);
+            }
+
+            for (const auto& entry : clip_entries) {
+                if (entry.metadata && entry.metadata->dji_osmo_telemetry &&
+                    entry.body_index < bodies.size()) {
+                    appendOsmoGravitySamples(gravity, *entry.metadata, bodies[entry.body_index].cameras,
+                                             entry.start_offset);
+                }
             }
 
             if (!self_calibrate_mode && !options.realtime && options.operator_mask)
@@ -2829,24 +2877,46 @@ namespace lfs::slam {
         ++p.prepared_pairs;
         return true;
     }
+    namespace {
+        template <typename BodyT>
+        void extractRigFeaturesAndStereo(const BodyT& body,
+                                         const RigVideoFrame& src_frame,
+                                         const std::stop_token& stop,
+                                         const bool defer_stereo_while_tracking,
+                                         PreparedRigFrame& prepared,
+                                         FrameTiming& timing,
+                                         const bool on_decode_worker) {
+            timing.feature_started_ns = now_ns();
+            prepared.features = body.frontend->extract(src_frame, stop);
+            // Cross-lens stereo matching is only physically meaningful when the two lenses
+            // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
+            // While confidently tracking, skip frontend stereo matching on non-keyframes;
+            // SlamEngine computes exact stereo matches lazily inside insertKeyframe().
+            const Eigen::Vector3d origin0 = -body.cameras.cameras[0].R_sr.transpose() * body.cameras.cameras[0].t_sr;
+            const Eigen::Vector3d origin1 = -body.cameras.cameras[1].R_sr.transpose() * body.cameras.cameras[1].t_sr;
+            if (!defer_stereo_while_tracking && body.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
+                const auto match_begin = Clock::now();
+                prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
+                timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
+                prepared.cross_lens_matches_ready = true;
+            } else {
+                prepared.cross_lens_matches = {};
+                prepared.cross_lens_matches_ready = false;
+                timing.cross_lens_match_ms = 0;
+            }
+            timing.features_ready_ns = now_ns();
+            timing.feature_on_decode_worker = on_decode_worker;
+            prepared.features_prepared = true;
+        }
+    } // namespace
+
     void RigTrackingPipeline::extractFeatures(PreparedRigFrame& prepared) {
         auto& p = *impl_;
         const auto& body = p.bodies[prepared.rig_body_index];
-        prepared.timing.feature_started_ns = now_ns();
-        prepared.features = body.frontend->extract(prepared.frame, p.stop);
-        // Cross-lens stereo matching is only physically meaningful when the two lenses
-        // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
-        const Eigen::Vector3d origin0 = -body.cameras.cameras[0].R_sr.transpose() * body.cameras.cameras[0].t_sr;
-        const Eigen::Vector3d origin1 = -body.cameras.cameras[1].R_sr.transpose() * body.cameras.cameras[1].t_sr;
-        if (body.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
-            const auto match_begin = Clock::now();
-            prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
-            prepared.timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
-            prepared.cross_lens_matches_ready = true;
-        }
-        prepared.timing.features_ready_ns = now_ns();
-        prepared.timing.feature_on_decode_worker = true;
-        prepared.features_prepared = true;
+        const bool defer_stereo =
+            !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
+        extractRigFeaturesAndStereo(body, prepared.frame, p.stop, defer_stereo,
+                                    prepared, prepared.timing, /*on_decode_worker=*/true);
     }
     bool RigTrackingPipeline::prepareNext(PreparedRigFrame& prepared) {
         if (!decodeNext(prepared))
@@ -2917,14 +2987,21 @@ namespace lfs::slam {
         }
         const auto processing_begin = Clock::now();
         if (!prepared.features_prepared) {
-            timing.feature_started_ns = now_ns();
-            prepared.features = body.frontend->extract(p.frame, p.stop);
-            timing.features_ready_ns = now_ns();
+            const bool defer_stereo =
+                !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
+            extractRigFeaturesAndStereo(body, p.frame, p.stop, defer_stereo,
+                                        prepared, timing, /*on_decode_worker=*/false);
         }
         const auto& features = prepared.features;
         const auto tracking_begin = Clock::now();
         timing.tracking_started_ns = now_ns();
-        p.tracked = p.tracker->process(features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr);
+        const std::array<core::Tensor, 2> sky_lens_rgb{
+            p.frame.cameras[0].preview_rgb.is_valid() ? p.frame.cameras[0].preview_rgb : p.frame.cameras[0].rgb,
+            p.frame.cameras[1].preview_rgb.is_valid() ? p.frame.cameras[1].preview_rgb : p.frame.cameras[1].rgb,
+        };
+        p.tracked = p.tracker->process(
+            features, state, prepared.cross_lens_matches_ready ? &prepared.cross_lens_matches : nullptr,
+            &sky_lens_rgb);
         state.tracking_ms = elapsed(tracking_begin) * 1000;
         state.feature_ms = features.total_seconds * 1000 + timing.cross_lens_match_ms;
         ++state.frames;

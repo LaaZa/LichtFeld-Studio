@@ -7,11 +7,14 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
 #include "slam/session.hpp"
+#include "visualizer/rendering/camera_frustum_style.hpp"
 #include "visualizer/scene/slam_scene_publisher.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -388,13 +391,13 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
     publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
 
-    auto s = makeSnapshot(
-        1, 1,
-        lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 0.2f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CUDA),
-        2);
+    const auto dense_storage = lfs::core::Tensor::from_vector(
+        {0.0f, 0.0f, 2.0f, 0.2f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CUDA);
+    const auto dense_col_storage = lfs::core::Tensor::from_vector(
+        {0.5f, 0.2f, 0.1f, 0.5f, 0.2f, 0.1f}, {2, 3}, lfs::core::Device::CUDA);
+    auto s = makeSnapshot(1, 1, makeNativeDensePrefix(dense_storage, 2), 2);
     s->running = true;
-    s->depth_colors = lfs::core::Tensor::from_vector({0.5f, 0.2f, 0.1f, 0.5f, 0.2f, 0.1f}, {2, 3},
-                                                     lfs::core::Device::CUDA);
+    s->depth_colors = makeNativeDensePrefix(dense_col_storage, 2);
     s->depth_normals = lfs::core::Tensor::from_vector({0.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f}, {2, 3},
                                                       lfs::core::Device::CUDA);
     s->points = lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CPU);
@@ -405,7 +408,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     cam0.center = {0.0, 0.0, 0.0};
     lfs::slam::CameraSample cam1;
     cam1.id = UINT32_MAX;
-    cam1.center = {0.0, 0.0, 0.5};
+    cam1.center = {0.0, 0.0, 1.75};
     s->trajectory = {cam0, cam1};
     s->cameras = {cam1};
 
@@ -1545,4 +1548,1293 @@ TEST(SlamScenePublisherTest, SetTransientToggleAfterPublishNotifiesDocumentChang
     publisher.setTransient(true);
     EXPECT_EQ(document_changes, 2);
     EXPECT_TRUE(root->transient);
+}
+
+TEST(SlamScenePublisherTest, MergeTransitionRemovesObsoleteLiveCameraNode) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    const auto pts = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+
+    // 1. Live followed parallel submap snapshot carries a live camera (UINT32_MAX).
+    auto live_snap = makeSnapshot(1, 1, pts, 4);
+    live_snap->running = true;
+    live_snap->parallel_submap_active = true;
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.lens_index = 0;
+    live_cam.center = glm::dvec3(0.25, 0.0, 0.0);
+    live_snap->cameras.push_back(live_cam);
+    ASSERT_NO_THROW(publisher.publishSnapshot(live_snap, scene, false));
+    ASSERT_NE(scene.getNode("Live camera lens 1"), nullptr);
+
+    // 2. Merged unified snapshot removes the live camera sample -> obsolete live camera node MUST be removed.
+    auto merged_snap = makeSnapshot(2, 2, pts, 4);
+    merged_snap->running = false;
+    merged_snap->parallel_submap_active = false;
+    merged_snap->map_warp_epoch = 2;
+    lfs::slam::CameraSample kf_cam;
+    kf_cam.id = 1;
+    kf_cam.is_slam_keyframe = true;
+    kf_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    merged_snap->cameras.push_back(kf_cam);
+    ASSERT_NO_THROW(publisher.publishSnapshot(merged_snap, scene, false));
+    EXPECT_EQ(scene.getNode("Live camera lens 1"), nullptr);
+}
+
+TEST(SlamScenePublisherTest, CornerPreservingTrajectoryDecimationPreservesEndpointsAndTurnsWithinBudget) {
+    // Construct a 2000-vertex path with two long straight legs meeting at a sharp 90-degree corner
+    // at index 1000, plus a forced segment break at index 1500.
+    constexpr size_t kCount = 2000;
+    constexpr size_t kCornerIdx = 1000;
+    constexpr size_t kBreakIdx = 1500;
+    constexpr size_t kBudget = 900;
+
+    std::vector<glm::vec3> pts(kCount);
+    std::vector<uint8_t> forced(kCount, 0);
+    for (size_t i = 0; i <= kCornerIdx; ++i)
+        pts[i] = {static_cast<float>(i) * 0.05f, 0.0f, 0.0f};
+    for (size_t i = kCornerIdx + 1; i < kCount; ++i)
+        pts[i] = {static_cast<float>(kCornerIdx) * 0.05f, 0.0f, static_cast<float>(i - kCornerIdx) * 0.05f};
+    forced[kBreakIdx - 1] = 1;
+    forced[kBreakIdx] = 1;
+
+    const auto kept = lfs::vis::decimateSlamTrajectoryIndices(pts, forced, kBudget);
+    ASSERT_FALSE(kept.empty());
+    EXPECT_LE(kept.size(), kBudget);
+    EXPECT_EQ(kept.front(), 0u);
+    EXPECT_EQ(kept.back(), kCount - 1);
+    EXPECT_TRUE(std::is_sorted(kept.begin(), kept.end()));
+    EXPECT_NE(std::find(kept.begin(), kept.end(), kCornerIdx), kept.end());
+    EXPECT_NE(std::find(kept.begin(), kept.end(), kBreakIdx - 1), kept.end());
+    EXPECT_NE(std::find(kept.begin(), kept.end(), kBreakIdx), kept.end());
+}
+
+TEST(SlamScenePublisherTest, SparseSupportWeightingModulatesWeakPointsAndFallsBackCleanly) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->map_points = 2;
+    s1->points = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 1.f, 1.f, 0.f, 1.f}, {2, 3}, lfs::core::Device::CPU);
+    s1->colors = lfs::core::Tensor::from_vector(
+        std::vector<float>{1.f, 1.f, 1.f, 1.f, 1.f, 1.f}, {2, 3}, lfs::core::Device::CPU);
+    // Point 0: weakly supported (2 tracks, 0.5 deg parallax); Point 1: strongly supported (10 tracks, 12 deg parallax).
+    s1->point_track_lengths = lfs::core::Tensor::from_vector(
+        std::vector<int32_t>{2, 10}, {2}, lfs::core::Device::CPU);
+    s1->point_parallax_deg = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.5f, 12.0f}, {2}, lfs::core::Device::CPU);
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+    const auto* pts_node = scene.getNode("Camera Tracking Points");
+    ASSERT_NE(pts_node, nullptr);
+    ASSERT_NE(pts_node->point_cloud, nullptr);
+    const auto cols = pts_node->point_cloud->colors.cpu().contiguous();
+    const float* c = cols.ptr<float>();
+    EXPECT_LT(c[0], 0.55f); // Weakly supported point is faint
+    EXPECT_GT(c[3], 0.95f); // Strongly supported point is solid
+    EXPECT_LT(c[0], c[3]);
+
+    // Mismatched / absent support arrays fall back cleanly to full brightness.
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->map_points = 2;
+    s2->points = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f}, {2, 3}, lfs::core::Device::CPU);
+    s2->colors = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.8f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f}, {2, 3}, lfs::core::Device::CPU);
+    s2->point_track_lengths = lfs::core::Tensor::from_vector(
+        std::vector<int32_t>{2}, {1}, lfs::core::Device::CPU); // Intentional length mismatch
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    const auto cols2 = pts_node->point_cloud->colors.cpu().contiguous();
+    EXPECT_NEAR(cols2.ptr<float>()[0], 0.8f, 1e-4f);
+    EXPECT_NEAR(cols2.ptr<float>()[3], 0.8f, 1e-4f);
+}
+
+TEST(SlamScenePublisherTest, LoopClosureDimsDenseCloudWhileRunningAndHidesWhenFinalized) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::RawRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    auto make_vivid_cloud = [](size_t n) {
+        std::vector<float> pts(n * 3);
+        std::vector<float> cols(n * 3);
+        for (size_t i = 0; i < n; ++i) {
+            pts[3 * i + 0] = float(i % 8) * 0.2f;
+            pts[3 * i + 1] = float((i / 8) % 8) * 0.2f;
+            pts[3 * i + 2] = float(i / 64) * 0.2f;
+            cols[3 * i + 0] = 0.90f;
+            cols[3 * i + 1] = 0.20f;
+            cols[3 * i + 2] = 0.10f;
+        }
+        return std::pair{
+            lfs::core::Tensor::from_vector(pts, {n, 3}, lfs::core::Device::CPU),
+            lfs::core::Tensor::from_vector(cols, {n, 3}, lfs::core::Device::CPU),
+        };
+    };
+
+    auto [sparse_pts, sparse_cols] = make_vivid_cloud(64);
+    auto [depth_pts, depth_cols] = make_vivid_cloud(128);
+    auto s1 = makeSnapshot(1, 1, depth_pts, 128);
+    s1->running = true;
+    s1->points = sparse_pts;
+    s1->colors = sparse_cols;
+    s1->depth_colors = depth_cols;
+    s1->map_warp_epoch = 0;
+    s1->depth_warp_epoch = 0;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+
+    const auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    EXPECT_TRUE(depth_node->visible);
+
+    // Loop closure warps the map at compatible scale while running -> MUST stay visible and dim/desaturate in one shot!
+    auto s2 = makeSnapshot(2, 1, depth_pts, 128);
+    s2->running = true;
+    s2->points = sparse_pts;
+    s2->colors = sparse_cols;
+    s2->depth_colors = depth_cols;
+    s2->map_warp_epoch = 1;
+    s2->depth_warp_epoch = 0;
+    s2->depth_surface_stale = true;
+    s2->loop_closures = 1;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    EXPECT_TRUE(depth_node->visible);
+    const auto dimmed_cols = depth_node->point_cloud->colors.cpu().contiguous();
+    const float* dc = dimmed_cols.ptr<float>();
+    // Saturated red (0.90, 0.20, 0.10) becomes desaturated and dimmed (r - b shrinks sharply, r drops).
+    EXPECT_LT(dc[0], 0.70f);
+    EXPECT_LT(dc[0] - dc[2], 0.35f);
+    const uint64_t rev_after_one_shot = depth_node->point_cloud->render_cache_revision;
+
+    // Subsequent snapshot at same warp epoch must NOT re-run a dim pass / re-upload the cloud.
+    auto s2b = makeSnapshot(3, 1, depth_pts, 128);
+    s2b->running = true;
+    s2b->points = sparse_pts;
+    s2b->colors = sparse_cols;
+    s2b->depth_colors = depth_cols;
+    s2b->map_warp_epoch = 1;
+    s2b->depth_warp_epoch = 0;
+    s2b->depth_surface_stale = true;
+    s2b->loop_closures = 1;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2b, scene, true));
+    EXPECT_EQ(depth_node->point_cloud->render_cache_revision, rev_after_one_shot);
+
+    // Final completion (!running) with stale depth still hides the stale depth node.
+    auto s3 = makeSnapshot(4, 1, depth_pts, 128);
+    s3->running = false;
+    s3->points = sparse_pts;
+    s3->colors = sparse_cols;
+    s3->depth_colors = depth_cols;
+    s3->map_warp_epoch = 1;
+    s3->depth_warp_epoch = 0;
+    s3->depth_surface_stale = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, true));
+    EXPECT_FALSE(depth_node->visible);
+}
+
+TEST(SlamScenePublisherTest, PairedLoopClosureEndpointsResolveCoalesceBurstsAndReplayOnTimelineHover) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->running = true;
+    s1->trajectory = {
+        make_pose(1, 0.0, 0.0),
+        make_pose(2, 2.0, 2.0),
+        make_pose(3, 4.0, 4.0),
+        make_pose(4, 6.0, 6.0),
+    };
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+    EXPECT_TRUE(lfs::vis::getSlamLiveOverlayData(scene).loop_cues.empty());
+
+    // Emit a burst of 4 verified loop arcs -> must resolve paired endpoints and coalesce within cap (<= 3).
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->running = true;
+    s2->trajectory = s1->trajectory;
+    s2->loop_closures = 4;
+    s2->loop_arcs = {{0.0, 6.0}, {0.1, 6.0}, {1.0, 5.0}, {2.0, 4.0}};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_FALSE(ov.loop_cues.empty());
+    EXPECT_LE(ov.loop_cues.size(), 3u);
+    EXPECT_TRUE(ov.loop_cues.front().has_paired_endpoints);
+    EXPECT_GT(glm::length(ov.loop_cues.front().current_pos - ov.loop_cues.front().earlier_pos), 0.5f);
+
+    // Timeline hover on a loop arc adds a persistent hover cue; clearing removes it.
+    publisher.setHoveredLoopArc(std::pair<double, double>{0.0, 4.0});
+    const auto ov_hover = lfs::vis::getSlamLiveOverlayData(scene);
+    const bool has_persistent = std::ranges::any_of(ov_hover.loop_cues, [](const auto& cue) {
+        return cue.persistent_hover && cue.has_paired_endpoints;
+    });
+    EXPECT_TRUE(has_persistent);
+
+    publisher.setHoveredLoopArc(std::nullopt);
+    const auto ov_cleared = lfs::vis::getSlamLiveOverlayData(scene);
+    const bool still_persistent = std::ranges::any_of(ov_cleared.loop_cues, [](const auto& cue) {
+        return cue.persistent_hover;
+    });
+    EXPECT_FALSE(still_persistent);
+}
+
+TEST(SlamScenePublisherTest, EvidenceDrivenLandmarksAndRaysPreferTrackedAssociationsAndCapCount) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto s = makeSnapshot(1, 0, {}, 0);
+    s->running = true;
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.lens_index = 0;
+    live_cam.center = {0.0, 0.0, 0.0};
+    live_cam.rotation = glm::dmat3(1.0);
+    s->cameras = {live_cam};
+
+    // Provide 40 real tracked associations spread around the optical axis with varying support.
+    for (uint32_t i = 0; i < 40; ++i) {
+        const float ang = static_cast<float>(i) * 0.157f;
+        s->active_tracked_landmarks.push_back({
+            .id = 100 + i,
+            .position = {std::cos(ang) * 0.8f, std::sin(ang) * 0.5f, 3.0f},
+            .lens_index = 0,
+            .track_length = static_cast<uint16_t>(2 + (i % 8)),
+            .parallax_deg = 0.5f + static_cast<float>(i % 10),
+        });
+    }
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, false));
+
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_EQ(ov.active_landmarks.size(), 40u);
+    // Sighting rays must be reduced to 8-12 (10) stable rays backed by tracked associations.
+    EXPECT_GE(ov.sighting_rays.size(), 8u);
+    EXPECT_LE(ov.sighting_rays.size(), 12u);
+    for (const auto& ray : ov.sighting_rays) {
+        EXPECT_TRUE(ray.tracked_association);
+        EXPECT_GE(ray.support, 0.0f);
+        EXPECT_LE(ray.support, 1.0f);
+    }
+}
+
+TEST(SlamScenePublisherTest, ParallelFollowedStateGhostCameraPoseEaseResetAndTroubleMemory) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_parallel_snap = [&](uint64_t rev, int submap_idx, const std::string& followed_state,
+                                  bool ghost, double cam_x, double reproj_px) {
+        auto s = makeSnapshot(rev, 0, {}, 0);
+        s->running = true;
+        s->state = "Tracking"; // Overall session stays Tracking
+        s->parallel_submap_active = true;
+        s->followed_submap_index = submap_idx;
+        s->followed_submap_state = followed_state;
+        s->live_camera_is_ghost = ghost;
+        s->reprojection_median_px = reproj_px;
+
+        lfs::slam::CameraSample live_cam;
+        live_cam.id = UINT32_MAX;
+        live_cam.lens_index = 0;
+        live_cam.center = {cam_x, 0.0, 0.0};
+        live_cam.rotation = glm::dmat3(1.0);
+        s->cameras = {live_cam};
+
+        lfs::slam::CameraSample p0, p1;
+        p0.id = 1;
+        p0.timestamp = 0.0;
+        p0.center = {cam_x - 1.0, 0.0, 0.0};
+        p0.source_video_index = static_cast<uint32_t>(std::max(0, submap_idx));
+        p1.id = 2;
+        p1.timestamp = 1.0;
+        p1.center = {cam_x, 0.0, 0.0};
+        p1.source_video_index = static_cast<uint32_t>(std::max(0, submap_idx));
+        s->trajectory = {p0, p1};
+        return s;
+    };
+
+    // 1. Submap 0 healthy at x = 1.0 -> camera snaps to x = 1.0, no trouble flags.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_parallel_snap(1, 0, "Tracking", false, 1.0, 0.9), scene, false));
+    auto ov1 = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov1.tracking_lost);
+    EXPECT_FALSE(ov1.live_camera_ghost);
+    ASSERT_EQ(ov1.trajectory_vertex_trouble.size(), 1u);
+    EXPECT_EQ(ov1.trajectory_vertex_trouble[0][0], 0u);
+
+    // 2. Same submap 0 temporarily loses tracking with ghost pose + high reproj -> ghost flag & trouble memory activate.
+    auto s2 = make_parallel_snap(2, 0, "Lost", true, 2.0, 3.5);
+    lfs::slam::CameraSample p2;
+    p2.id = 3;
+    p2.timestamp = 2.0;
+    p2.center = {2.0, 0.0, 0.0};
+    p2.source_video_index = 0;
+    s2->trajectory.push_back(p2);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    auto ov2 = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov2.tracking_lost);
+    EXPECT_TRUE(ov2.live_camera_ghost);
+    // Pose easing stays anchored at old x=1.0 on arrival (before tickVisuals eases it toward 2.0).
+    const auto* cam_node = scene.getNode("Live camera lens 1");
+    ASSERT_NE(cam_node, nullptr);
+    EXPECT_NEAR(scene.getWorldTransform(cam_node->id)[3][0], 1.0f, 0.1f);
+    // Newly tracked pose under high fit error remembers trouble while earlier healthy poses stay calm.
+    bool saw_trouble = false;
+    for (const auto& seg_flags : ov2.trajectory_vertex_trouble) {
+        for (const uint8_t f : seg_flags)
+            saw_trouble = saw_trouble || (f != 0);
+    }
+    EXPECT_TRUE(saw_trouble);
+
+    // 3. Switching to independent submap 1 at x = 50.0 MUST reset pose easing immediately (snap to 50.0, no fly-through!).
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_parallel_snap(3, 1, "Tracking", false, 50.0, 0.8), scene, false));
+    EXPECT_NEAR(scene.getWorldTransform(cam_node->id)[3][0], 50.0f, 1e-3f);
+    auto ov3 = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov3.tracking_lost);
+    EXPECT_FALSE(ov3.live_camera_ghost);
+}
+
+TEST(SlamScenePublisherTest, TimelineHoverAndLegendBucketHoverUpdateOverlayAndFrustumStyles) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setCameraColorMode(lfs::vis::SlamCameraColorMode::ByClip);
+
+    auto s = makeSnapshot(1, 0, {}, 0);
+    s->running = false;
+    lfs::slam::CameraSample c0, c1;
+    c0.id = 10;
+    c0.timestamp = 0.0;
+    c0.center = {0.0, 0.0, 0.0};
+    c0.source_video_index = 0;
+    c1.id = 11;
+    c1.timestamp = 2.0;
+    c1.center = {4.0, 0.0, 0.0};
+    c1.source_video_index = 1;
+    s->cameras = {c0, c1};
+    s->trajectory = {c0, c1};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, false));
+    ASSERT_EQ(publisher.syncProposedCameras(s, scene), 2u);
+
+    // Timeline hover at t = 1.0 resolves a marker point on the trajectory.
+    publisher.setTimelineHoverTime(1.0);
+    const auto ov_t = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov_t.timeline_hover_point.has_value());
+    publisher.setTimelineHoverTime(std::nullopt);
+    EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).timeline_hover_point.has_value());
+
+    // Legend hover on clip 0 emphasizes clip 0 frustum and dims clip 1 frustum.
+    publisher.setHoveredLegendBucket(0);
+    EXPECT_EQ(lfs::vis::getSlamLiveOverlayData(scene).hovered_legend_bucket, std::optional<int>{0});
+    const auto* cam0_node = scene.getNode("Dataset camera 000010 lens 1");
+    const auto* cam1_node = scene.getNode("Dataset camera 000011 lens 1");
+    ASSERT_NE(cam0_node, nullptr);
+    ASSERT_NE(cam1_node, nullptr);
+    const auto st0 = lfs::vis::cameraFrustumStyle(*cam0_node->camera);
+    const auto st1 = lfs::vis::cameraFrustumStyle(*cam1_node->camera);
+    ASSERT_TRUE(st0.color.has_value());
+    ASSERT_TRUE(st1.color.has_value());
+    EXPECT_GT(st0.scale, st1.scale);
+    EXPECT_GT(st0.color->a, st1.color->a);
+
+    publisher.setHoveredLegendBucket(std::nullopt);
+    EXPECT_FLOAT_EQ(lfs::vis::cameraFrustumStyle(*cam1_node->camera).color->a, 1.0f);
+}
+
+TEST(SlamScenePublisherTest, TrajectoryDecimationCacheReusedAcrossTicksAndHover) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto s = makeSnapshot(1, 0, {}, 0);
+    s->running = true;
+    s->trajectory.reserve(1200);
+    for (uint32_t i = 0; i < 1200; ++i) {
+        lfs::slam::CameraSample p;
+        p.id = i + 1;
+        p.timestamp = static_cast<double>(i) * 0.05;
+        p.center = {static_cast<double>(i) * 0.02, 0.0, std::sin(static_cast<double>(i) * 0.05)};
+        s->trajectory.push_back(p);
+    }
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, false));
+    const uint64_t builds_after_publish = publisher.renderCacheStats().trajectory_decimation_builds;
+    EXPECT_EQ(builds_after_publish, 1u);
+
+    // Interactive hover updates and visual ticks must reuse the cached decimation with zero rebuilds.
+    publisher.setTimelineHoverTime(12.3);
+    publisher.setHoveredLoopArc(std::pair<double, double>{1.0, 20.0});
+    publisher.setHoveredLegendBucket(0);
+    publisher.tickVisuals();
+    publisher.setTimelineHoverTime(std::nullopt);
+    publisher.setHoveredLoopArc(std::nullopt);
+    publisher.setHoveredLegendBucket(std::nullopt);
+    EXPECT_EQ(publisher.renderCacheStats().trajectory_decimation_builds, builds_after_publish);
+}
+
+TEST(SlamScenePublisherTest, HiddenDepthSuspendsWaveWithZeroIdleRedrawsAndNonNativeSkipsWaveLoop) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    // 1. Non-native full replacement computes display buffers once synchronously without a 30 Hz wave loop.
+    std::vector<float> pts(120 * 3, 0.0f);
+    std::vector<float> cols(120 * 3, 0.6f);
+    for (size_t i = 0; i < 120; ++i)
+        pts[3 * i + 2] = 1.0f + static_cast<float>(i) * 0.02f;
+    auto non_native_pts = lfs::core::Tensor::from_vector(pts, {120, 3}, lfs::core::Device::CPU);
+    auto non_native_cols = lfs::core::Tensor::from_vector(cols, {120, 3}, lfs::core::Device::CPU);
+    auto s_non_native = makeSnapshot(1, 1, non_native_pts, 120);
+    s_non_native->depth_colors = non_native_cols;
+    s_non_native->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_non_native, scene, true));
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    // 2. Native dense cloud activates bounded color-only wave; hiding depth suspends with zero idle redraws.
+    auto storage = lfs::core::Tensor::from_vector(pts, {120, 3}, lfs::core::Device::CUDA);
+    auto col_storage = lfs::core::Tensor::from_vector(cols, {120, 3}, lfs::core::Device::CUDA);
+    auto native_pts = makeNativeDensePrefix(storage, 120);
+    auto native_cols = makeNativeDensePrefix(col_storage, 120);
+    auto s_native = makeSnapshot(2, 2, native_pts, 120);
+    s_native->depth_revision = 2;
+    s_native->depth_colors = native_cols;
+    s_native->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_native, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    const uint64_t pos_rev_before = depth_node->point_cloud->effectivePositionsRevision();
+    EXPECT_TRUE(publisher.tickVisuals());
+    EXPECT_EQ(depth_node->point_cloud->effectivePositionsRevision(), pos_rev_before);
+
+    // Hiding depth must expire/suspend the wave immediately (returning false -> zero idle redraws).
+    scene.setNodeVisibility(depth_node->name, false);
+    EXPECT_FALSE(publisher.tickVisuals());
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    // Showing depth again settles in ONE color-only pass without touching positions_revision or spinning.
+    scene.setNodeVisibility(depth_node->name, true);
+    EXPECT_FALSE(publisher.tickVisuals());
+    EXPECT_EQ(depth_node->point_cloud->effectivePositionsRevision(), pos_rev_before);
+}
+
+TEST(SlamScenePublisherTest, LoopClosurePrefixGlideSurvivesPoseAppend) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->running = true;
+    s1->trajectory = {make_pose(1, 0.0, 0.0), make_pose(2, 1.0, 1.0), make_pose(3, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+
+    // Loop closure shifts poses 1..3 by +1.0 m -> starts 0.65 s glide from old positions.
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->running = true;
+    s2->trajectory = {make_pose(1, 0.0, 1.0), make_pose(2, 1.0, 2.0), make_pose(3, 2.0, 3.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    EXPECT_TRUE(publisher.tickVisuals());
+
+    // Appending pose 4 during the glide must NOT snap prefix poses 1..3 directly to final targets.
+    auto s3 = makeSnapshot(3, 0, {}, 0);
+    s3->running = true;
+    s3->trajectory = {
+        make_pose(1, 0.0, 1.0), make_pose(2, 1.0, 2.0), make_pose(3, 2.0, 3.0), make_pose(4, 3.0, 4.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, false));
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_FALSE(ov.trajectory_segments.empty());
+    ASSERT_GE(ov.trajectory_segments.front().size(), 4u);
+    EXPECT_LT(ov.trajectory_segments.front()[0].x, 0.95f);         // Prefix still gliding from 0.0 -> 1.0
+    EXPECT_NEAR(ov.trajectory_segments.front()[3].x, 4.0f, 1e-3f); // Newly appended tail sits at 4.0
+}
+
+TEST(SlamScenePublisherTest, PerWorkerTroubleMemoryIsFrontierOnlyAndPreservedAcrossSwitches) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, uint32_t vid, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.source_video_index = vid;
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    // 1. Worker 0 tracks poses 1 & 2 healthy, then appends pose 3 with NaN reproj + high RMSE (3.2 px).
+    auto w0_a = makeSnapshot(1, 0, {}, 0);
+    w0_a->running = true;
+    w0_a->parallel_submap_active = true;
+    w0_a->followed_submap_index = 0;
+    w0_a->followed_submap_state = "Tracking";
+    w0_a->trajectory = {make_pose(1, 0, 0.0, 0.0), make_pose(2, 0, 1.0, 1.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_a, scene, false));
+
+    auto w0_b = makeSnapshot(2, 0, {}, 0);
+    w0_b->running = true;
+    w0_b->parallel_submap_active = true;
+    w0_b->followed_submap_index = 0;
+    w0_b->followed_submap_state = "Tracking";
+    w0_b->reprojection_median_px = std::numeric_limits<double>::quiet_NaN();
+    w0_b->rmse = 3.2;
+    w0_b->trajectory = {make_pose(1, 0, 0.0, 0.0), make_pose(2, 0, 1.0, 1.0), make_pose(3, 0, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_b, scene, false));
+    auto ov0 = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_FALSE(ov0.trajectory_vertex_trouble.empty());
+    EXPECT_EQ(ov0.trajectory_vertex_trouble.front().front(), 0u);
+    EXPECT_EQ(ov0.trajectory_vertex_trouble.back().back(), 1u);
+
+    // 2. Switch to Worker 1 during a Lost frame -> unseen historical poses MUST stay neutral (never painted amber).
+    auto w1 = makeSnapshot(3, 0, {}, 0);
+    w1->running = true;
+    w1->parallel_submap_active = true;
+    w1->followed_submap_index = 1;
+    w1->followed_submap_state = "Lost";
+    w1->live_camera_is_ghost = true;
+    w1->trajectory = {
+        make_pose(10, 1, 0.0, 10.0), make_pose(11, 1, 1.0, 11.0), make_pose(12, 1, 2.0, 12.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w1, scene, false));
+    auto ov1 = lfs::vis::getSlamLiveOverlayData(scene);
+    for (const auto& seg_flags : ov1.trajectory_vertex_trouble) {
+        for (const uint8_t f : seg_flags)
+            EXPECT_EQ(f, 0u);
+    }
+
+    // 3. Switch back to Worker 0 while healthy -> pose 3's genuine historical trouble MUST be preserved!
+    auto w0_c = makeSnapshot(4, 0, {}, 0);
+    w0_c->running = true;
+    w0_c->parallel_submap_active = true;
+    w0_c->followed_submap_index = 0;
+    w0_c->followed_submap_state = "Tracking";
+    w0_c->reprojection_median_px = 0.8;
+    w0_c->trajectory = w0_b->trajectory;
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_c, scene, false));
+    auto ov0_back = lfs::vis::getSlamLiveOverlayData(scene);
+    bool preserved = false;
+    for (const auto& seg_flags : ov0_back.trajectory_vertex_trouble) {
+        for (const uint8_t f : seg_flags)
+            preserved = preserved || (f != 0);
+    }
+    EXPECT_TRUE(preserved);
+}
+
+TEST(SlamScenePublisherTest, MismatchedDenseColorIsRejectedAndEmptyReplacementClearsDenseSurface) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    const auto pts8 = lfs::core::Tensor::from_vector(
+        std::vector<float>(24, 1.0f), {8, 3}, lfs::core::Device::CPU);
+    const auto cols8 = lfs::core::Tensor::from_vector(
+        std::vector<float>(24, 0.5f), {8, 3}, lfs::core::Device::CPU);
+    auto s1 = makeSnapshot(1, 1, pts8, 8);
+    s1->depth_colors = cols8;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    EXPECT_EQ(depth_node->gaussian_count, 8u);
+    EXPECT_TRUE(depth_node->visible);
+
+    // Snapshot with shorter color tensor (2 rows vs 8 point rows) must be rejected safely without corrupting depth.
+    auto s_bad = makeSnapshot(2, 2, pts8, 8);
+    s_bad->depth_revision = 2;
+    s_bad->depth_colors = lfs::core::Tensor::from_vector(
+        std::vector<float>(6, 0.2f), {2, 3}, lfs::core::Device::CPU);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_bad, scene, true));
+    EXPECT_EQ(depth_node->gaussian_count, 8u);
+
+    // Empty replacement snapshot must clear dense surface and hover state cleanly.
+    publisher.setTimelineHoverTime(1.0);
+    auto s_empty = makeSnapshot(3, 3, {}, 0);
+    s_empty->points = {};
+    s_empty->colors = {};
+    s_empty->map_points = 0;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_empty, scene, true));
+    EXPECT_EQ(depth_node->gaussian_count, 0u);
+    EXPECT_FALSE(depth_node->visible);
+    EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).timeline_hover_point.has_value());
+}
+
+TEST(SlamScenePublisherTest, WavefrontOverflowDirtyRangeCoversSettledPrefixAndLinearStreamingTracksRunState) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    constexpr size_t kCap = 112000;
+    constexpr size_t kFirst = 100000;
+    constexpr size_t kSecond = 110000;
+    constexpr size_t kExpectedSettledBegin = kFirst - 65536; // 34464
+    auto pts_storage = lfs::core::Tensor::zeros({kCap, 3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+    auto cols_storage = lfs::core::Tensor::zeros({kCap, 3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+    cols_storage.fill_(0.5f);
+
+    // 1. First native publication (100,000 points) caps animated tail to [34464, 100000) and prefers linear streaming.
+    auto s1 = makeSnapshot(1, 1, makeNativeDensePrefix(pts_storage, kFirst), kFirst);
+    s1->depth_revision = 1;
+    s1->depth_colors = makeNativeDensePrefix(cols_storage, kFirst);
+    s1->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    EXPECT_TRUE(depth_node->point_cloud->prefer_linear_streaming);
+    const uint64_t rev_after_first = depth_node->point_cloud->render_cache_revision;
+
+    // 2. Appending to 110,000 points overflows the 65,536-point wave cap: [34464, 44464) settles and MUST be
+    //    included in the published dirty range (dirtyBeginSince == 34464, NOT 44464).
+    auto s2 = makeSnapshot(2, 2, makeNativeDensePrefix(pts_storage, kSecond), kSecond);
+    s2->depth_revision = 1;
+    s2->depth_colors = makeNativeDensePrefix(cols_storage, kSecond);
+    s2->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    const auto dirty_begin = depth_node->point_cloud->dirtyBeginSince(rev_after_first);
+    ASSERT_TRUE(dirty_begin.has_value());
+    EXPECT_EQ(*dirty_begin, kExpectedSettledBegin);
+    EXPECT_TRUE(depth_node->point_cloud->prefer_linear_streaming);
+
+    // 3. Finalizing (!running) clears prefer_linear_streaming so static clouds can spatially chunk.
+    auto s3 = makeSnapshot(3, 2, makeNativeDensePrefix(pts_storage, kSecond), kSecond);
+    s3->depth_revision = 1;
+    s3->depth_colors = makeNativeDensePrefix(cols_storage, kSecond);
+    s3->running = false;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, true));
+    EXPECT_FALSE(depth_node->point_cloud->prefer_linear_streaming);
+}
+
+TEST(SlamScenePublisherTest, SplitRecordingMergePreservesDistinctWorkerTroubleFlags) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_split_pose = [](uint32_t chunk_idx, uint32_t local_id, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = local_id;
+        c.source_video_index = 0; // Same single recording split across workers!
+        c.source_frame_uid = (static_cast<uint64_t>(chunk_idx) << 32) | static_cast<uint64_t>(local_id);
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    // 1. Worker 0 tracks frame 41 healthy, then frame 42 under high reprojection error -> trouble recorded on (chunk 0, 42).
+    auto w0_a = makeSnapshot(1, 0, {}, 0);
+    w0_a->running = true;
+    w0_a->parallel_submap_active = true;
+    w0_a->followed_submap_index = 0;
+    w0_a->followed_submap_state = "Tracking";
+    w0_a->trajectory = {make_split_pose(0, 41, 1.0, 1.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_a, scene, false));
+
+    auto w0_b = makeSnapshot(2, 0, {}, 0);
+    w0_b->running = true;
+    w0_b->parallel_submap_active = true;
+    w0_b->followed_submap_index = 0;
+    w0_b->followed_submap_state = "Tracking";
+    w0_b->reprojection_median_px = 3.5;
+    w0_b->trajectory = {make_split_pose(0, 41, 1.0, 1.0), make_split_pose(0, 42, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_b, scene, false));
+
+    // 2. Worker 1 (same recording, video_index 0!) tracks its own frame 41 & 42 healthy.
+    auto w1 = makeSnapshot(3, 0, {}, 0);
+    w1->running = true;
+    w1->parallel_submap_active = true;
+    w1->followed_submap_index = 1;
+    w1->followed_submap_state = "Tracking";
+    w1->reprojection_median_px = 0.7;
+    w1->trajectory = {make_split_pose(1, 41, 10.0, 10.0), make_split_pose(1, 42, 11.0, 11.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w1, scene, false));
+
+    // 3. Merged global snapshot combines both chunks -> ONLY chunk 0's frame 42 is troubled; chunk 1's frame 42 stays 0!
+    auto merged = makeSnapshot(4, 0, {}, 0);
+    merged->running = false;
+    merged->parallel_submap_active = false;
+    merged->trajectory = {
+        make_split_pose(0, 41, 1.0, 1.0),
+        make_split_pose(0, 42, 2.0, 2.0),
+        make_split_pose(1, 41, 10.0, 10.0),
+        make_split_pose(1, 42, 11.0, 11.0),
+    };
+    ASSERT_NO_THROW(publisher.publishSnapshot(merged, scene, false));
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(ov.trajectory_vertex_trouble.size(), 1u);
+    ASSERT_EQ(ov.trajectory_vertex_trouble[0].size(), 4u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][0], 0u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][1], 1u); // Worker 0 frame 42
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][2], 0u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][3], 0u); // Worker 1 frame 42 MUST NOT collide!
+}
+
+TEST(SlamScenePublisherTest, RankZeroDepthTensorDoesNotThrowOrAdvanceDepthGeneration) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    const auto pts = lfs::core::Tensor::from_vector(std::vector<float>(12, 1.0f), {4, 3}, lfs::core::Device::CPU);
+    const auto cols = lfs::core::Tensor::from_vector(std::vector<float>(12, 0.5f), {4, 3}, lfs::core::Device::CPU);
+    auto s1 = makeSnapshot(1, 1, pts, 4);
+    s1->depth_revision = 1;
+    s1->depth_colors = cols;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
+
+    // Rank-0 depth_points tensor must not throw std::out_of_range or advance depth_generation/sequence.
+    auto s_rank0 = makeSnapshot(2, 9, lfs::core::Tensor::zeros({}, lfs::core::Device::CPU, lfs::core::DataType::Float32), 0);
+    s_rank0->depth_revision = 7;
+    s_rank0->depth_colors = cols;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_rank0, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
+
+    // Mismatched color count must also leave depth_generation/sequence at last valid surface.
+    auto s_bad_col = makeSnapshot(3, 10, pts, 4);
+    s_bad_col->depth_revision = 8;
+    s_bad_col->depth_colors = lfs::core::Tensor::from_vector(std::vector<float>(6, 0.5f), {2, 3}, lfs::core::Device::CPU);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_bad_col, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
+}
+
+TEST(SlamScenePublisherTest, TrajectoryDecimationPreservesSmoothOrbitsDespiteStationaryJitter) {
+    // Reproduces issue #4753: >12,000 poses combining 3 smooth circular orbits with a dense
+    // 1,500-pose stationary/slow jitter cluster. Smooth arcs must never starve into chords.
+    constexpr size_t kOrbitPoints = 3000;
+    constexpr size_t kNumOrbits = 3;
+    constexpr size_t kJitterPoints = 1500;
+    constexpr size_t kLowerLoopPoints = 1800;
+    constexpr size_t kBudget = 900;
+    constexpr double kPi = 3.14159265358979323846;
+
+    std::vector<glm::vec3> pts;
+    pts.reserve(kNumOrbits * kOrbitPoints + kJitterPoints + kLowerLoopPoints);
+
+    // 1. Stationary / slow millimeter-to-centimeter jitter cluster with frequent direction reversals.
+    for (size_t i = 0; i < kJitterPoints; ++i) {
+        const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+        const float dx = sign * (0.002f + 0.003f * static_cast<float>(i % 5));
+        const float dy = ((i % 3 == 0) ? 1.0f : -1.0f) * 0.0015f;
+        const float dz = ((i % 4 < 2) ? 1.0f : -1.0f) * 0.0025f;
+        pts.push_back({10.0f + dx, 0.5f + dy, dz});
+    }
+
+    // 2. Three smooth circular orbits (radius 10 m) at different heights.
+    const size_t orbits_begin = pts.size();
+    for (size_t o = 0; o < kNumOrbits; ++o) {
+        const float y = 1.0f + static_cast<float>(o) * 1.5f;
+        for (size_t i = 0; i < kOrbitPoints; ++i) {
+            const double angle = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(kOrbitPoints);
+            pts.push_back({static_cast<float>(10.0 * std::cos(angle)),
+                           y,
+                           static_cast<float>(10.0 * std::sin(angle))});
+        }
+    }
+
+    // 3. Smooth lower loop (radius 6 m, offset center).
+    const size_t lower_begin = pts.size();
+    for (size_t i = 0; i < kLowerLoopPoints; ++i) {
+        const double angle = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(kLowerLoopPoints);
+        pts.push_back({static_cast<float>(4.0 + 6.0 * std::cos(angle)),
+                       -2.0f,
+                       static_cast<float>(-14.0 + 6.0 * std::sin(angle))});
+    }
+
+    const std::vector<uint8_t> forced(pts.size(), 0);
+    const auto kept = lfs::vis::decimateSlamTrajectoryIndices(pts, forced, kBudget);
+
+    ASSERT_FALSE(kept.empty());
+    EXPECT_LE(kept.size(), kBudget);
+    EXPECT_EQ(kept.front(), 0u);
+    EXPECT_EQ(kept.back(), pts.size() - 1);
+    EXPECT_TRUE(std::is_sorted(kept.begin(), kept.end()));
+    EXPECT_EQ(std::adjacent_find(kept.begin(), kept.end()), kept.end());
+
+    // Helper: maximum distance from any original point in [lo, hi) to the decimated polyline.
+    auto max_chord_error = [&](const size_t lo, const size_t hi) -> double {
+        double max_err = 0.0;
+        size_t k = 0;
+        while (k + 1 < kept.size() && kept[k + 1] <= lo)
+            ++k;
+        for (size_t i = lo; i < hi; ++i) {
+            while (k + 1 < kept.size() && kept[k + 1] < i)
+                ++k;
+            const glm::dvec3 a(pts[kept[k]]);
+            const glm::dvec3 b(pts[kept[std::min(k + 1, kept.size() - 1)]]);
+            const glm::dvec3 p(pts[i]);
+            const glm::dvec3 ab = b - a;
+            const double ab2 = glm::dot(ab, ab);
+            const double t = ab2 > 1e-18 ? std::clamp(glm::dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0;
+            const double err = glm::length(p - (a + t * ab));
+            max_err = std::max(max_err, err);
+        }
+        return max_err;
+    };
+
+    size_t jitter_kept = 0;
+    std::array<size_t, kNumOrbits> orbit_kept{};
+    size_t lower_kept = 0;
+    for (const size_t idx : kept) {
+        if (idx < kJitterPoints) {
+            ++jitter_kept;
+        } else if (idx < lower_begin) {
+            ++orbit_kept[(idx - orbits_begin) / kOrbitPoints];
+        } else {
+            ++lower_kept;
+        }
+    }
+
+    // Jitter cluster must collapse heavily rather than stealing the budget.
+    EXPECT_LT(jitter_kept, 50u);
+    // Every smooth orbit and the lower loop must retain dense, uniform coverage with tiny chord error.
+    for (size_t o = 0; o < kNumOrbits; ++o) {
+        EXPECT_GE(orbit_kept[o], 100u) << "Orbit " << o << " starved";
+        const size_t o_lo = orbits_begin + o * kOrbitPoints;
+        EXPECT_LT(max_chord_error(o_lo, o_lo + kOrbitPoints), 0.05) << "Orbit " << o << " collapsed into chords";
+    }
+    EXPECT_GE(lower_kept, 80u);
+    EXPECT_LT(max_chord_error(lower_begin, pts.size()), 0.05);
+}
+
+TEST(SlamScenePublisherTest, TrajectoryDecimationPreservesTurnaroundAndMultiScaleDetail) {
+    // Combines a 50 m 180-degree out-and-back hallway turnaround (chord ~ 0 at apex),
+    // a 500 m straight transit leg, and a tight 2 m radius circular orbit.
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<glm::vec3> pts;
+    pts.reserve(4000);
+
+    // 1. Out-and-back 50 m hallway along +X and back to 0.
+    for (size_t i = 0; i <= 500; ++i)
+        pts.push_back({static_cast<float>(i) * 0.1f, 0.0f, 0.0f});
+    const size_t apex_idx = 500;
+    for (size_t i = 1; i <= 500; ++i)
+        pts.push_back({50.0f - static_cast<float>(i) * 0.1f, 0.0f, 0.0f});
+
+    // 2. Straight 500 m transit leg along +Z.
+    for (size_t i = 1; i <= 1500; ++i)
+        pts.push_back({0.0f, 0.0f, static_cast<float>(i) * (500.0f / 1500.0f)});
+
+    // 3. Tight 2 m radius orbit at Z = 500 m.
+    const size_t small_orbit_begin = pts.size();
+    for (size_t i = 0; i < 1500; ++i) {
+        const double a = (2.0 * kPi * static_cast<double>(i)) / 1500.0;
+        pts.push_back({static_cast<float>(2.0 * std::cos(a) - 2.0),
+                       0.0f,
+                       static_cast<float>(500.0 + 2.0 * std::sin(a))});
+    }
+
+    const std::vector<uint8_t> forced(pts.size(), 0);
+    const auto kept = lfs::vis::decimateSlamTrajectoryIndices(pts, forced, 900);
+    ASSERT_FALSE(kept.empty());
+    ASSERT_LE(kept.size(), 900u);
+    EXPECT_NE(std::find(kept.begin(), kept.end(), apex_idx), kept.end());
+
+    // Verify tight 2 m orbit retains tight geometric fidelity despite the 500 m straight leg.
+    double max_small_err = 0.0;
+    size_t k = 0;
+    while (k + 1 < kept.size() && kept[k + 1] <= small_orbit_begin)
+        ++k;
+    for (size_t i = small_orbit_begin; i < pts.size(); ++i) {
+        while (k + 1 < kept.size() && kept[k + 1] < i)
+            ++k;
+        const glm::dvec3 a(pts[kept[k]]);
+        const glm::dvec3 b(pts[kept[std::min(k + 1, kept.size() - 1)]]);
+        const glm::dvec3 p(pts[i]);
+        const glm::dvec3 ab = b - a;
+        const double ab2 = glm::dot(ab, ab);
+        const double t = ab2 > 1e-18 ? std::clamp(glm::dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0;
+        max_small_err = std::max(max_small_err, glm::length(p - (a + t * ab)));
+    }
+    EXPECT_LT(max_small_err, 0.02);
+}
+
+TEST(SlamScenePublisherTest, TrajectoryOverlayCachePreservesOrbitUnderStructuralAndTroubleOverflow) {
+    // Reproduces both P1 edge cases:
+    // 1. 420 fragmented 5-pose segments with intermittent trouble + a 2,600-pose smooth 270-deg orbit.
+    //    Soft trouble pins must never displace structural boundaries or starve the orbit; hard-pin
+    //    overflow degrades by complete segments with zero false solid connections across gaps and
+    //    zero wrongly extended gap bridges.
+    // 2. Non-finite pose carrying starts_segment=true must transfer the break to the next finite pose.
+    constexpr double kPi = 3.14159265358979323846;
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, uint32_t clip, double t, glm::dvec3 c, bool starts_seg = false) {
+        lfs::slam::CameraSample p;
+        p.id = id;
+        p.source_video_index = clip;
+        p.timestamp = t;
+        p.center = c;
+        p.starts_segment = starts_seg;
+        return p;
+    };
+
+    std::vector<lfs::slam::CameraSample> traj;
+    traj.reserve(420 * 5 + 2600 + 3);
+    uint32_t next_id = 1;
+    uint64_t next_seq = 1;
+    double next_t = 0.0;
+
+    // 420 short 5-pose tracking-gap-separated segments in clip 0 (840 hard pins > 800 cap),
+    // with isolated single-pose trouble recorded cleanly on seg < 80, j == 2.
+    for (size_t seg = 0; seg < 420; ++seg) {
+        const double x0 = -50.0 + static_cast<double>(seg) * 0.25;
+        for (size_t j = 0; j < 5; ++j) {
+            if (seg < 80 && j == 2) {
+                auto healthy_snap = makeSnapshot(next_seq++, 0, {}, 0);
+                healthy_snap->running = true;
+                healthy_snap->reprojection_median_px = 0.6;
+                healthy_snap->trajectory = traj;
+                ASSERT_NO_THROW(publisher.publishSnapshot(healthy_snap, scene, false));
+            }
+            traj.push_back(make_pose(next_id++, 0u, next_t, {x0 + static_cast<double>(j) * 0.02, 0.0, 0.0},
+                                     seg > 0 && j == 0));
+            next_t += 0.01;
+            if (seg < 80 && j == 2) {
+                auto trouble_snap = makeSnapshot(next_seq++, 0, {}, 0);
+                trouble_snap->running = true;
+                trouble_snap->reprojection_median_px = 4.5; // Marks ONLY pose (seg, j=2)
+                trouble_snap->trajectory = traj;
+                ASSERT_NO_THROW(publisher.publishSnapshot(trouble_snap, scene, false));
+            }
+        }
+    }
+
+    // Insert a non-finite pose carrying starts_segment=true right before a final 2-pose clip-0 tail.
+    const double tail_x = 80.0;
+    traj.push_back(make_pose(next_id++, 0u, next_t,
+                             {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}, true));
+    next_t += 0.01;
+    traj.push_back(make_pose(next_id++, 0u, next_t, {tail_x, 0.0, 0.0}, false));
+    next_t += 0.01;
+    traj.push_back(make_pose(next_id++, 0u, next_t, {tail_x + 1.0, 0.0, 0.0}, false));
+    next_t += 0.01;
+
+    // Clip 1: smooth 2,600-pose 270-degree circular orbit (radius 10 m, y = 5.0 in map space -> -5.0 in visualizer space).
+    for (size_t i = 0; i < 2600; ++i) {
+        const double angle = (1.5 * kPi * static_cast<double>(i)) / 2599.0;
+        traj.push_back(make_pose(next_id++, 1u, next_t,
+                                 {10.0 * std::cos(angle), 5.0, 10.0 * std::sin(angle)}, false));
+        next_t += 0.01;
+    }
+
+    auto final_snap = makeSnapshot(next_seq++, 0, {}, 0);
+    final_snap->running = false;
+    final_snap->reprojection_median_px = 0.7;
+    final_snap->trajectory = traj;
+    ASSERT_NO_THROW(publisher.publishSnapshot(final_snap, scene, false));
+
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(ov.trajectory_segments.size(), ov.trajectory_segment_meta.size());
+    ASSERT_EQ(ov.trajectory_segments.size(), ov.trajectory_vertex_trouble.size());
+    ASSERT_EQ(ov.trajectory_segments.size(), ov.trajectory_edge_trouble.size());
+
+    // Verify exact segment and gap-bridge endpoints (visualizer world flips Y/Z, preserves X).
+    size_t orbit_verts = 0;
+    bool orbit_had_trouble = false;
+    bool saw_clip0_trouble = false;
+    bool saw_tail_segment = false;
+    for (size_t s = 0; s < ov.trajectory_segments.size(); ++s) {
+        const auto& pts = ov.trajectory_segments[s];
+        const auto& meta = ov.trajectory_segment_meta[s];
+        const auto& vtr = ov.trajectory_vertex_trouble[s];
+        const auto& etr = ov.trajectory_edge_trouble[s];
+        ASSERT_EQ(vtr.size(), pts.size());
+        ASSERT_EQ(etr.size() + 1, pts.size());
+
+        if (meta.is_gap_bridge) {
+            const float dx = pts.back().x - pts.front().x;
+            // Every adjacent short clip-0 gap is exactly 0.25 - 0.08 = 0.17 m; only the tail jump reaches tail_x.
+            const bool is_adjacent_short_gap = std::abs(dx - 0.17f) < 1e-3f;
+            const bool is_tail_gap = std::abs(pts.back().x - static_cast<float>(tail_x)) < 1e-3f;
+            EXPECT_TRUE(is_adjacent_short_gap || is_tail_gap)
+                << "Unexpected gap bridge from x=" << pts.front().x << " to x=" << pts.back().x;
+            continue;
+        }
+
+        const bool is_orbit = std::abs(std::abs(pts.front().y) - 5.0f) < 1e-3f;
+        if (is_orbit) {
+            orbit_verts += pts.size();
+            for (const uint8_t e : etr)
+                orbit_had_trouble = orbit_had_trouble || (e != 0);
+        } else if (std::abs(pts.front().x - static_cast<float>(tail_x)) < 1e-3f) {
+            saw_tail_segment = true;
+            // Non-finite starts_segment=true must keep the tail isolated from prior clip-0 segments.
+            EXPECT_NEAR(pts.back().x, static_cast<float>(tail_x + 1.0), 1e-3f);
+        } else {
+            // Solid short clip-0 segments span exactly 0.08 m (4 steps of 0.02 m); any fused gap would be >= 0.17 m.
+            const float seg_dx = pts.back().x - pts.front().x;
+            EXPECT_NEAR(seg_dx, 0.08f, 1e-3f) << "False solid connection across tracking gap";
+            for (const uint8_t e : etr)
+                saw_clip0_trouble = saw_clip0_trouble || (e != 0);
+        }
+    }
+
+    EXPECT_GE(orbit_verts, 90u) << "Smooth orbit starved under structural + trouble pressure";
+    EXPECT_FALSE(orbit_had_trouble) << "Clip 0 trouble bled into healthy Clip 1 orbit";
+    EXPECT_TRUE(saw_clip0_trouble);
+    EXPECT_TRUE(saw_tail_segment) << "Tail segment after non-finite starts_segment=true missing or fused";
+}
+
+TEST(SlamScenePublisherTest, TrajectoryEdgeTroubleDoesNotBleedIntoAdjacentHealthyEdges) {
+    // 10,000-pose straight trajectory with isolated single-frame trouble strictly at i = 100, 200, ..., 9900
+    // (99 isolated troubled poses -> 198 transitions > soft pin cap, so many collapse inside spans).
+    // Per-edge trouble must ONLY highlight edges whose own inclusive index interval contains a troubled pose,
+    // never bleeding into adjacent healthy edges.
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    constexpr uint32_t kN = 10000;
+    std::vector<lfs::slam::CameraSample> traj;
+    traj.reserve(kN);
+    uint64_t next_seq = 1;
+
+    for (uint32_t i = 0; i < kN; ++i) {
+        if (i > 0 && i % 100 == 0) {
+            // Publish healthy prefix [0 .. i-1] first so the subsequent troubled publish marks ONLY pose i.
+            auto healthy_snap = makeSnapshot(next_seq++, 0, {}, 0);
+            healthy_snap->running = true;
+            healthy_snap->reprojection_median_px = 0.6;
+            healthy_snap->trajectory = traj;
+            ASSERT_NO_THROW(publisher.publishSnapshot(healthy_snap, scene, false));
+        }
+        lfs::slam::CameraSample p;
+        p.id = i + 1;
+        p.source_video_index = 0;
+        p.timestamp = static_cast<double>(i) * 0.01;
+        p.center = {static_cast<double>(i) * 0.01, 0.0, 0.0};
+        traj.push_back(p);
+        if (i > 0 && i % 100 == 0) {
+            auto trouble_snap = makeSnapshot(next_seq++, 0, {}, 0);
+            trouble_snap->running = true;
+            trouble_snap->reprojection_median_px = 4.5; // Marks ONLY single newly appended frontier pose i
+            trouble_snap->trajectory = traj;
+            ASSERT_NO_THROW(publisher.publishSnapshot(trouble_snap, scene, false));
+        }
+    }
+
+    auto final_snap = makeSnapshot(next_seq++, 0, {}, 0);
+    final_snap->running = false;
+    final_snap->reprojection_median_px = 0.6;
+    final_snap->trajectory = traj;
+    ASSERT_NO_THROW(publisher.publishSnapshot(final_snap, scene, false));
+
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(ov.trajectory_segments.size(), 1u);
+    ASSERT_EQ(ov.trajectory_edge_trouble.size(), 1u);
+    const auto& pts = ov.trajectory_segments.front();
+    const auto& etr = ov.trajectory_edge_trouble.front();
+    ASSERT_EQ(etr.size() + 1, pts.size());
+
+    size_t false_trouble_edges = 0;
+    size_t missed_trouble_edges = 0;
+    for (size_t e = 0; e < etr.size(); ++e) {
+        const uint32_t lo_idx = static_cast<uint32_t>(std::llround(pts[e].x / 0.01f));
+        const uint32_t hi_idx = static_cast<uint32_t>(std::llround(pts[e + 1].x / 0.01f));
+        bool expected = false;
+        for (uint32_t idx = lo_idx; idx <= hi_idx; ++idx) {
+            if (idx > 0 && idx % 100 == 0) {
+                expected = true;
+                break;
+            }
+        }
+        if (etr[e] != 0 && !expected)
+            ++false_trouble_edges;
+        if (etr[e] == 0 && expected)
+            ++missed_trouble_edges;
+    }
+
+    EXPECT_EQ(false_trouble_edges, 0u) << "Collapsed trouble bled into adjacent healthy edges";
+    EXPECT_EQ(missed_trouble_edges, 0u) << "Troubled interval lost during decimation";
+}
+
+TEST(SlamScenePublisherTest, StationaryDuplicatePoseTroubleRespectsInclusiveEdgeIntervalContract) {
+    // Verifies exact edge-trouble attribution when duplicate positions collapse:
+    // Case 1..4: positions [0, 1, 1, 2] -> emitted vertices [0, 1, 3] (2 edges):
+    //   trouble at 0 -> [1, 0], at 1 -> [1, 1], at 2 -> [0, 1], at 3 -> [0, 1].
+    // Case 5: trailing duplicate [0, 1, 1] -> emitted [0, 1] (1 edge):
+    //   trouble at 2 -> [1] (trailing stationary trouble preserved on the final edge).
+    auto run_case = [](const std::vector<double>& xs, const size_t troubled_pose) -> std::vector<uint8_t> {
+        lfs::core::Scene scene;
+        lfs::vis::SlamScenePublisher publisher;
+        std::vector<lfs::slam::CameraSample> traj;
+        uint64_t seq = 1;
+        for (size_t i = 0; i < xs.size(); ++i) {
+            lfs::slam::CameraSample p;
+            p.id = static_cast<uint32_t>(i + 1);
+            p.source_video_index = 0;
+            p.timestamp = static_cast<double>(i) * 0.1;
+            p.center = {xs[i], 0.0, 0.0};
+            traj.push_back(p);
+            auto snap = makeSnapshot(seq++, 0, {}, 0);
+            snap->running = true;
+            snap->reprojection_median_px = (i == troubled_pose) ? 4.5 : 0.6;
+            snap->trajectory = traj;
+            publisher.publishSnapshot(snap, scene, false);
+        }
+        auto fin = makeSnapshot(seq++, 0, {}, 0);
+        fin->running = false;
+        fin->reprojection_median_px = 0.6;
+        fin->trajectory = traj;
+        publisher.publishSnapshot(fin, scene, false);
+
+        const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+        EXPECT_EQ(ov.trajectory_edge_trouble.size(), 1u);
+        return ov.trajectory_edge_trouble.empty() ? std::vector<uint8_t>{} : ov.trajectory_edge_trouble.front();
+    };
+
+    // Note: pose 0 on initial snapshot has prev_pose_count == 0, so test frontier trouble on poses 1, 2, 3
+    // plus a 5-pose prefix [-1, 0, 1, 1, 2] to exercise pose 0 (at index 1) cleanly too!
+    EXPECT_EQ(run_case({-1.0, 0.0, 1.0, 1.0, 2.0}, 1), (std::vector<uint8_t>{1u, 1u, 0u}));
+    EXPECT_EQ(run_case({0.0, 1.0, 1.0, 2.0}, 1), (std::vector<uint8_t>{1u, 1u}));
+    EXPECT_EQ(run_case({0.0, 1.0, 1.0, 2.0}, 2), (std::vector<uint8_t>{0u, 1u}));
+    EXPECT_EQ(run_case({0.0, 1.0, 1.0, 2.0}, 3), (std::vector<uint8_t>{0u, 1u}));
+    EXPECT_EQ(run_case({0.0, 1.0, 1.0}, 2), (std::vector<uint8_t>{1u}));
+}
+
+TEST(SlamScenePublisherTest, TrackingLostOrGhostSuppressesActiveLandmarksAndSightingRays) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_tracked = [&](uint64_t seq, bool running, const std::string& state, bool ghost) {
+        auto s = makeSnapshot(seq, 0, {}, 0);
+        s->running = running;
+        s->state = state;
+        s->live_camera_is_ghost = ghost;
+        lfs::slam::CameraSample cam;
+        cam.id = UINT32_MAX;
+        cam.lens_index = 0;
+        cam.center = {0.0, 0.0, 0.0};
+        cam.rotation = glm::dmat3(1.0);
+        s->cameras = {cam};
+        for (uint32_t i = 0; i < 16; ++i) {
+            const float ang = static_cast<float>(i) * 0.39f;
+            s->active_tracked_landmarks.push_back({
+                .id = 500 + i,
+                .position = {std::cos(ang) * 0.5f, std::sin(ang) * 0.4f, 3.0f},
+                .lens_index = 0,
+                .track_length = 6,
+                .parallax_deg = 4.0f,
+            });
+        }
+        return s;
+    };
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(1, true, "Tracking", false), scene, false));
+    auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov.active_landmarks.empty());
+    EXPECT_FALSE(ov.sighting_rays.empty());
+
+    // Lost tracking MUST suppress landmarks and sighting rays so stale rays never radiate from ghost poses.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(2, true, "Lost", false), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+
+    // Ghost pose MUST also suppress landmarks and sighting rays.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(3, true, "Tracking", true), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+
+    // Finished (!running) MUST also suppress live sighting rays.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(4, false, "Finished", false), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+}
+
+TEST(SlamScenePublisherTest, DualLensSightingRaysInterleaveLensesAndFallbackWhenTrackedOutOfFov) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    // 1. Opposed dual-lens rig: lens 0 faces +Z, lens 1 faces -Z.
+    //    Both lenses supply 16 in-FOV tracked landmarks -> round-robin MUST serve BOTH lenses.
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->running = true;
+    lfs::slam::CameraSample cam0;
+    cam0.id = UINT32_MAX;
+    cam0.lens_index = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    cam0.rotation = glm::dmat3(1.0);
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = UINT32_MAX - 1;
+    cam1.lens_index = 1;
+    // Rotate 180 deg about Y so lens 1 optical axis (+Z col) points along -Z.
+    cam1.rotation = glm::dmat3(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0);
+    s1->lens_count = 2;
+    s1->cameras = {cam0, cam1};
+    for (uint32_t i = 0; i < 16; ++i) {
+        const float ang = static_cast<float>(i) * 0.39f;
+        s1->active_tracked_landmarks.push_back({
+            .id = 100 + i,
+            .position = {std::cos(ang) * 0.6f, std::sin(ang) * 0.4f, 3.0f},
+            .lens_index = 0,
+            .track_length = 8,
+            .parallax_deg = 5.0f,
+        });
+        s1->active_tracked_landmarks.push_back({
+            .id = 200 + i,
+            .position = {std::cos(ang) * 0.6f, std::sin(ang) * 0.4f, -3.0f},
+            .lens_index = 1,
+            .track_length = 8,
+            .parallax_deg = 5.0f,
+        });
+    }
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+    const auto ov1 = lfs::vis::getSlamLiveOverlayData(scene);
+    size_t lens0_rays = 0;
+    size_t lens1_rays = 0;
+    for (const auto& r : ov1.sighting_rays) {
+        if (r.lens_index == 0)
+            ++lens0_rays;
+        else if (r.lens_index == 1)
+            ++lens1_rays;
+    }
+    EXPECT_GT(lens0_rays, 0u);
+    EXPECT_GT(lens1_rays, 0u);
+
+    // 2. Single lens facing +Z with tracked associations behind the camera (-Z) and valid sparse points in +Z:
+    //    out-of-FOV tracked landmarks must be rejected and fallback sparse points must produce sighting rays.
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->running = true;
+    s2->cameras = {cam0};
+    for (uint32_t i = 0; i < 8; ++i) {
+        s2->active_tracked_landmarks.push_back({
+            .id = 300 + i,
+            .position = {0.1f * static_cast<float>(i), 0.0f, -4.0f}, // behind +Z camera
+            .lens_index = 0,
+            .track_length = 6,
+            .parallax_deg = 4.0f,
+        });
+    }
+    std::vector<float> sparse_xyz;
+    for (int i = 0; i < 12; ++i) {
+        const float ang = static_cast<float>(i) * 0.52f;
+        sparse_xyz.push_back(std::cos(ang) * 0.8f);
+        sparse_xyz.push_back(std::sin(ang) * 0.6f);
+        sparse_xyz.push_back(3.5f);
+    }
+    s2->points = lfs::core::Tensor::from_vector(sparse_xyz, {12, 3}, lfs::core::Device::CPU);
+    s2->map_points = 12;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    const auto ov2 = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov2.sighting_rays.empty());
+    for (const auto& r : ov2.sighting_rays) {
+        EXPECT_FALSE(r.tracked_association);
+        // Dataset +Z maps to visualizer -Z under the default dataset-to-visualizer transform.
+        EXPECT_LT(r.target.z, 0.0f);
+    }
 }

@@ -50,12 +50,19 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <numbers>
 #include <random>
 #include <thread>
 #include <vector>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+}
 
 namespace {
     using namespace lfs::slam;
@@ -103,20 +110,17 @@ TEST(NativeSlamGeometry, Essential5PointRecoversExactPose) {
     const auto candidates = solveEssential5Point(b1, b2);
     ASSERT_FALSE(candidates.empty());
 
-    double min_rot_err = 1e9;
-    double min_dir_err = 1e9;
+    // Each rotation is paired with both translation signs. Check both errors on the same pose.
+    constexpr double tolerance = 1e-6;
     for (const auto& E : candidates) {
         for (const auto& pose : decomposeEssential(E)) {
             const double re = logSO3(pose.R * R_gt.transpose()).norm();
             const double de = std::acos(std::clamp(pose.t.normalized().dot(t_gt), -1.0, 1.0));
-            if (re < min_rot_err) {
-                min_rot_err = re;
-                min_dir_err = de;
-            }
+            if (re < tolerance && de < tolerance)
+                return;
         }
     }
-    EXPECT_LT(min_rot_err, 1e-6);
-    EXPECT_LT(min_dir_err, 1e-6);
+    FAIL() << "No candidate recovered both rotation and translation direction within " << tolerance << " radians";
 }
 
 TEST(NativeSlamGeometry, Homography4PointDecomposesPlanarScene) {
@@ -5671,12 +5675,20 @@ TEST(SharedGpuService, ConcurrentWorkersShareOnePopSiftWithoutDuplication) {
     for (auto& t : threads)
         t.join();
 
-    const auto after = service.stats();
+    // The SIFT worker fulfills the result promises before accounting for the batch.
+    constexpr size_t expected_requests = kWorkers * 3;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto after = service.stats();
+    while (after.sift_requests_served - before.sift_requests_served < expected_requests &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        after = service.stats();
+    }
     EXPECT_GT(total_kps.load(), 100u);
     EXPECT_FALSE(any_float_retained.load());
     // All 4 concurrent workers + 12 extractions must allocate at most 1 PopSIFT context.
     EXPECT_LE(after.sift_instances_allocated - before.sift_instances_allocated, 1u);
-    EXPECT_GE(after.sift_requests_served - before.sift_requests_served, kWorkers * 3);
+    EXPECT_GE(after.sift_requests_served - before.sift_requests_served, expected_requests);
     EXPECT_LT(after.sift_batches_served - before.sift_batches_served,
               after.sift_requests_served - before.sift_requests_served);
 
@@ -5867,6 +5879,115 @@ TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras
     ASSERT_FALSE(res.overlap_edges.empty());
     for (size_t i = 1; i < res.overlap_edges.size(); ++i)
         EXPECT_GE(res.overlap_edges[i - 1].combined_score, res.overlap_edges[i].combined_score);
+}
+
+TEST(SubmapMerge, CountsLostFramesAcrossChunksAndClearsPreviousLoss) {
+    using lfs::slam::engine::TrackingStatus;
+    SubmapTrackingCounts first;
+    first.record(TrackingStatus::Initializing);
+    first.record(TrackingStatus::Tracking);
+    first.record(TrackingStatus::Lost);
+    EXPECT_EQ(first.tracked, 1u);
+    EXPECT_EQ(first.lost, 1u);
+
+    SubmapTrackingCounts second;
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Tracking);
+    ParallelSubmapResult result;
+    result.merged_map = std::make_unique<lfs::slam::engine::SlamMap>();
+    result.addChunkCounts(3, first);
+    result.addChunkCounts(3, second);
+    Snapshot snap;
+    populateSnapshotFromMergedMap(result, snap);
+    EXPECT_EQ(snap.frames, 6u);
+    EXPECT_EQ(snap.lost_frames, 3u);
+
+    ParallelSubmapResult recovered;
+    SubmapTrackingCounts clean;
+    clean.record(TrackingStatus::Initializing);
+    clean.record(TrackingStatus::Tracking);
+    recovered.merged_map = std::move(result.merged_map);
+    recovered.addChunkCounts(2, clean);
+    populateSnapshotFromMergedMap(recovered, snap);
+    EXPECT_EQ(snap.frames, 2u);
+    EXPECT_EQ(snap.lost_frames, 0u);
+}
+
+TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
+    using lfs::slam::submapWorkers;
+    lfs::io::CaptureRange range;
+    range.reset(20.0);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 0.0), 2);
+    EXPECT_EQ(submapWorkers(6, 20.0, range, false, 0, 0.0), 4);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, true, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 1, 0.0), 1);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 1.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 19.9, range, false, 3, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 3);
+    range.excludeSpan(2.0, 3.0, 20.0);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
+}
+
+TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    // As ordinary video these two five-second clips yield no usable submaps at 1 fps.
+    const auto fixtures = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    Options opts;
+    opts.videos = {fixtures / "panorama-open-gop-12fps.mp4", fixtures / "panorama-open-gop.mp4"};
+    opts.video = opts.videos.front();
+    opts.auto_order_clips = false;
+    opts.target_fps = 1.0;
+    opts.decoder = "software";
+    opts.no_dense = true;
+    opts.operator_mask = false;
+    opts.parallel_submap_workers = 2;
+    opts.ignore_sky = false;
+    opts.final_sparse_ba_budget_seconds = 0.0;
+
+    std::atomic<bool> parallel{false};
+    std::shared_ptr<const Snapshot> fallback;
+    Session session;
+    opts.on_update = [&] {
+        const auto update = session.snapshot();
+        if (update->parallel_submap_active)
+            parallel = true;
+        else if (parallel.exchange(false))
+            fallback = update;
+    };
+    session.start(opts);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto state = session.snapshot();
+    while (state->running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        state = session.snapshot();
+    }
+    session.stop();
+    ASSERT_FALSE(state->running) << "Timed out waiting for sequential fallback after 20 seconds";
+    ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+    ASSERT_TRUE(fallback) << "Expected a transition out of parallel tracking";
+    EXPECT_EQ(fallback->phase, SlamPhase::Opening);
+    EXPECT_EQ(fallback->state, "Opening");
+    EXPECT_EQ(fallback->startup_progress, 0.0);
+    EXPECT_EQ(fallback->frames, 0u);
+    EXPECT_EQ(fallback->timestamp, 0.0);
+    EXPECT_EQ(fallback->image_width, 0);
+    EXPECT_EQ(fallback->fx, 0.0);
+    EXPECT_EQ(fallback->features, 0u);
+    EXPECT_EQ(fallback->sky_masked_keypoints, 0u);
+    EXPECT_EQ(fallback->source_video_paths, opts.videos);
+    EXPECT_GT(fallback->map_version, 0u);
+    EXPECT_FALSE(state->parallel_submap_active);
+    EXPECT_EQ(state->frames, 10u);
+    const auto timings = session.frameTimings();
+    ASSERT_EQ(timings.size(), 10u);
+    for (size_t i = 0; i < timings.size(); ++i)
+        EXPECT_EQ(timings[i].frame, i + 1);
 }
 
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
@@ -13015,41 +13136,50 @@ TEST(SubmapMerge, PooledMultiPairSeamRescuesWideBaselineSubmapAndRejectsDisjoint
         }
     }
 
-    Sim3 S_b_from_world;
-    S_b_from_world.s = 1.45;
-    S_b_from_world.R = expSO3(Eigen::Vector3d(0.08, -0.15, 0.05));
-    S_b_from_world.t = Eigen::Vector3d(2.3, -1.1, 0.9);
+    // Independent monocular reconstructions can have very different units in either direction.
+    for (const double scale : {1.45, 40.0, 1.0 / 40.0, 80.0, 1.0 / 80.0}) {
+        SCOPED_TRACE(scale);
+        Sim3 S_b_from_world;
+        S_b_from_world.s = scale;
+        S_b_from_world.R = expSO3(Eigen::Vector3d(0.08, -0.15, 0.05));
+        S_b_from_world.t = Eigen::Vector3d(2.3, -1.1, 0.9);
 
-    std::vector<TrackedSubmap> submaps;
-    submaps.push_back(build_station_submap(0, poses_a, sh_pts, loc_a, uniq_a_descs, shared_descs, Sim3{}));
-    submaps.push_back(build_station_submap(1, poses_b, sh_pts, loc_b, uniq_b_descs, shared_descs, S_b_from_world));
-    submaps.push_back(build_station_submap(2, poses_b, sh_pts, loc_b, disjoint_descs, disjoint_descs, S_b_from_world));
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(build_station_submap(0, poses_a, sh_pts, loc_a, uniq_a_descs, shared_descs, Sim3{}));
+        submaps.push_back(build_station_submap(1, poses_b, sh_pts, loc_b, uniq_b_descs, shared_descs, S_b_from_world));
+        submaps.push_back(build_station_submap(2, poses_b, sh_pts, loc_b, disjoint_descs, disjoint_descs, S_b_from_world));
 
-    SlamMap merged_map;
-    CameraModel merged_cam = cam;
-    SubmapMergeOptions mopts;
-    mopts.fix_scale = false;
-    mopts.min_place_score = 0.99f; // Force relaxed retrieval + pooled multi-pair seam rescue.
-    mopts.min_inliers = 14;        // Strictly above any single station pair's 7 shared landmarks!
-    mopts.run_global_ba = false;
+        SlamMap merged_map;
+        CameraModel merged_cam = cam;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = false;
+        mopts.min_place_score = 0.99f; // Force relaxed retrieval + pooled multi-pair seam rescue.
+        mopts.min_inliers = 14;        // Strictly above any single station pair's 7 shared landmarks!
+        mopts.run_global_ba = false;
 
-    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
-    EXPECT_EQ(report.submaps_merged, 2u);
-    EXPECT_EQ(report.submaps_disconnected, 1u);
-
-    // Check that submap 1's merged keyframe centers match ground-truth world poses_b accurately.
-    std::lock_guard lock(merged_map.mutex);
-    size_t checked_b = 0;
-    for (const uint32_t kid : merged_map.keyframe_order) {
-        const auto kf = merged_map.getKeyframe(kid);
-        if (!kf || kf->clip_id != 1)
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        if (scale == 80.0 || scale == 1.0 / 80.0) {
+            EXPECT_EQ(report.submaps_merged, 1u);
+            EXPECT_EQ(report.submaps_disconnected, 2u);
             continue;
-        const size_t station = size_t(kf->frame_id & 0xFFFFFFFFu);
-        ASSERT_LT(station, poses_b.size());
-        EXPECT_LT((kf->pose_cw.center() - poses_b[station].center()).norm(), 0.05);
-        ++checked_b;
+        }
+        EXPECT_EQ(report.submaps_merged, 2u);
+        EXPECT_EQ(report.submaps_disconnected, 1u);
+
+        // Check that submap 1's merged keyframe centers match ground-truth world poses_b accurately.
+        std::lock_guard lock(merged_map.mutex);
+        size_t checked_b = 0;
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            if (!kf || kf->clip_id != 1)
+                continue;
+            const size_t station = size_t(kf->frame_id & 0xFFFFFFFFu);
+            ASSERT_LT(station, poses_b.size());
+            EXPECT_LT((kf->pose_cw.center() - poses_b[station].center()).norm(), 0.05);
+            ++checked_b;
+        }
+        EXPECT_EQ(checked_b, poses_b.size());
     }
-    EXPECT_EQ(checked_b, poses_b.size());
 }
 
 TEST(SubmapMerge, SecondaryClusterConsolidationBridgesMultiClipPass) {
@@ -13421,16 +13551,118 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     EXPECT_THROW(readInsvMetadata(truncated), std::runtime_error);
     EXPECT_THROW(readInsvMetadata(oversized), std::runtime_error);
 
-    const auto primary = dir / "VID_20200101_010101_00_001.insv";
-    const auto secondary = dir / "VID_20200101_010101_10_001.insv";
+    // Fail closed when container probes fail (unreadable non-container stubs are never rewritten/deduplicated).
+    const auto stub_primary = dir / "VID_20200101_010101_00_001.insv";
+    const auto stub_secondary = dir / "VID_20200101_010101_10_001.insv";
     {
-        std::ofstream file(lfs::core::native_fs::native_path(secondary), std::ios::binary);
+        std::ofstream file(lfs::core::native_fs::native_path(stub_secondary), std::ios::binary);
         file.put('x');
         ASSERT_TRUE(file);
     }
-    writeMinimalInsvTrailer(primary, maker, true, 0, 1);
+    writeMinimalInsvTrailer(stub_primary, maker, true);
+    EXPECT_EQ(resolveRecordingVideoPaths({stub_secondary}, CameraVendor::Auto), (std::vector{stub_secondary}));
+    EXPECT_EQ(resolveRecordingVideoPaths({stub_primary, stub_secondary}, CameraVendor::Auto),
+              (std::vector{stub_primary, stub_secondary}));
+
+    // With valid compatible single-track containers, oversized primary trailer is rejected
+    // while valid primary trailer resolves the companion to the primary.
+    const auto write_tiny_mp4 = [](const std::filesystem::path& path) -> bool {
+        const AVCodec* enc_codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+        if (!enc_codec)
+            enc_codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+        if (!enc_codec)
+            return false;
+        AVFormatContext* fmt = nullptr;
+        if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", path.string().c_str()) < 0 || !fmt)
+            return false;
+        auto close_fmt = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt_guard(fmt, close_fmt);
+        AVCodecContext* enc = avcodec_alloc_context3(enc_codec);
+        if (!enc)
+            return false;
+        auto close_enc = [](AVCodecContext* c) { avcodec_free_context(&c); };
+        std::unique_ptr<AVCodecContext, decltype(close_enc)> enc_guard(enc, close_enc);
+        enc->width = 64;
+        enc->height = 64;
+        enc->pix_fmt = (enc_codec->id == AV_CODEC_ID_MJPEG) ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
+        enc->time_base = {1, 30};
+        enc->framerate = {30, 1};
+        if (fmt->oformat->flags & AVFMT_GLOBALHEADER)
+            enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (avcodec_open2(enc, enc_codec, nullptr) < 0)
+            return false;
+        AVStream* st = avformat_new_stream(fmt, nullptr);
+        if (!st)
+            return false;
+        st->time_base = enc->time_base;
+        if (avcodec_parameters_from_context(st->codecpar, enc) < 0)
+            return false;
+        if (avio_open(&fmt->pb, path.string().c_str(), AVIO_FLAG_WRITE) < 0)
+            return false;
+        if (avformat_write_header(fmt, nullptr) < 0)
+            return false;
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        auto cleanup_fp = [&]() {
+            av_packet_free(&pkt);
+            av_frame_free(&frame);
+        };
+        frame->format = enc->pix_fmt;
+        frame->width = enc->width;
+        frame->height = enc->height;
+        if (av_frame_get_buffer(frame, 0) < 0) {
+            cleanup_fp();
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            av_frame_make_writable(frame);
+            std::memset(frame->data[0], 128, static_cast<size_t>(frame->linesize[0]) * frame->height);
+            std::memset(frame->data[1], 128, static_cast<size_t>(frame->linesize[1]) * (frame->height / 2));
+            std::memset(frame->data[2], 128, static_cast<size_t>(frame->linesize[2]) * (frame->height / 2));
+            frame->pts = i;
+            if (avcodec_send_frame(enc, frame) < 0) {
+                cleanup_fp();
+                return false;
+            }
+            while (avcodec_receive_packet(enc, pkt) == 0) {
+                av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+                pkt->stream_index = st->index;
+                av_interleaved_write_frame(fmt, pkt);
+                av_packet_unref(pkt);
+            }
+        }
+        avcodec_send_frame(enc, nullptr);
+        while (avcodec_receive_packet(enc, pkt) == 0) {
+            av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+            pkt->stream_index = st->index;
+            av_interleaved_write_frame(fmt, pkt);
+            av_packet_unref(pkt);
+        }
+        cleanup_fp();
+        return av_write_trailer(fmt) >= 0;
+    };
+    const auto primary = dir / "VID_20200101_010101_00_002.insv";
+    const auto secondary = dir / "VID_20200101_010101_10_002.insv";
+    const auto trailer_tmp = dir / "trailer.bin";
+    ASSERT_TRUE(write_tiny_mp4(secondary));
+    auto append_trailer_to = [&](const std::filesystem::path& dst, uint32_t extra_trailer_len) {
+        ASSERT_TRUE(write_tiny_mp4(dst));
+        writeMinimalInsvTrailer(trailer_tmp, maker, true, 0, extra_trailer_len);
+        std::ifstream tin(lfs::core::native_fs::native_path(trailer_tmp), std::ios::binary);
+        std::vector<char> tbytes((std::istreambuf_iterator<char>(tin)), {});
+        std::ofstream dout(lfs::core::native_fs::native_path(dst), std::ios::binary | std::ios::app);
+        dout.write(tbytes.data(), static_cast<std::streamsize>(tbytes.size()));
+        ASSERT_TRUE(dout.good());
+    };
+    append_trailer_to(primary, 1);
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{secondary}));
-    writeMinimalInsvTrailer(primary, maker, true);
+    append_trailer_to(primary, 0);
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
 }
 
@@ -13606,6 +13838,286 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     ASSERT_TRUE(lfs::core::native_fs::remove(secondary));
     ASSERT_NO_FATAL_FAILURE(encode(secondary, 2, 0.8f));
     EXPECT_THROW((void)CaptureSource::open(primary), std::invalid_argument);
+}
+
+TEST(MultiBodyDualFisheye, SingleLensInsta360Mp4UsesAutoPinholeWithoutSplitPairing) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by VideoEncoder";
+
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insta360_single_mp4_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    const auto encode_16x9 = [&](const std::filesystem::path& path, const int count, const float intensity) {
+        const auto mp4 = dir / "fixture.mp4";
+        lfs::io::video::VideoEncoder encoder;
+        ASSERT_TRUE(encoder.open(mp4, {.preset = lfs::io::video::VideoPreset::CUSTOM,
+                                       .width = 128,
+                                       .height = 72,
+                                       .framerate = 4})
+                        .has_value());
+        const auto frame = lfs::core::Tensor::from_vector(
+            std::vector<float>(128 * 72 * 3, intensity), {72, 128, 3}, lfs::core::Device::CUDA);
+        for (int i = 0; i < count; ++i)
+            ASSERT_TRUE(encoder.writeFrameGpu(frame.ptr<float>(), 128, 72, frame.stream()).has_value());
+        ASSERT_TRUE(encoder.close().has_value());
+        lfs::core::native_fs::rename(mp4, path);
+    };
+    const auto append_insta_trailer = [&](const std::filesystem::path& path,
+                                          std::string_view camera_type,
+                                          std::string_view offset_v3 = {}) {
+        std::vector<uint8_t> maker;
+        appendProtoString(maker, 2, camera_type);
+        if (!offset_v3.empty())
+            appendProtoString(maker, 54, offset_v3);
+        const auto trailer = dir / "trailer.bin";
+        writeMinimalInsvTrailer(trailer, maker, true);
+        std::ifstream input(lfs::core::native_fs::native_path(trailer), std::ios::binary);
+        std::ofstream output(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::app);
+        output << input.rdbuf();
+        ASSERT_TRUE(output);
+    };
+
+    // 1. Single-lens Insta360 X5 16:9 .mp4 with 1-lens offset_v3 sensor profile and sibling _10_.mp4.
+    const auto x5_primary = dir / "VID_20260509_154718_00_209.mp4";
+    const auto x5_sibling = dir / "VID_20260509_154718_10_209.mp4";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x5_primary, 4, 0.35f));
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x5_sibling, 4, 0.65f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(
+        x5_primary, "Insta360 X5",
+        "1_1.0_2500.0_2500.0_2688.0_2688.0_0_0_0_0_0_0_0_0_0_0_0_5376_5376_0_1"));
+
+    EXPECT_EQ(resolveRecordingVideoPaths({x5_sibling, x5_primary}, CameraVendor::Auto),
+              (std::vector{x5_sibling, x5_primary}));
+
+    const auto meta_x5 = readRecordingMetadata(x5_primary, CameraVendor::Auto);
+    EXPECT_EQ(meta_x5.detected_vendor, CameraVendor::Insta360);
+    EXPECT_EQ(meta_x5.report.at("product"), "Insta360 X5");
+    EXPECT_TRUE(meta_x5.report.at("tracking_calibration_ready").get<bool>());
+    ASSERT_TRUE(meta_x5.tracking_calibration.has_value());
+    EXPECT_EQ(meta_x5.report.at("tracking_calibration_kind"), "auto_pinhole");
+    EXPECT_EQ(meta_x5.report.at("video_tracks").size(), 1u);
+    EXPECT_FALSE(meta_x5.hasPairedSplitInsvTracks());
+    ASSERT_EQ(meta_x5.report.at("lens_calibration_profiles").size(), 1u);
+    ASSERT_EQ(meta_x5.report.at("lenses").size(), 1u);
+    EXPECT_EQ(meta_x5.report.at("lenses")[0].at("profile_id"), "single:active");
+    EXPECT_EQ(meta_x5.report.at("lenses")[0].at("model"), "PINHOLE");
+
+    Calibration loaded_cal;
+    ASSERT_NO_THROW(loaded_cal = loadCalibration(x5_primary, {}, 128, 72, CameraVendor::Auto));
+    EXPECT_EQ(loaded_cal.model, Calibration::Model::Pinhole);
+    EXPECT_EQ(loaded_cal.width, 128);
+    EXPECT_EQ(loaded_cal.height, 72);
+    EXPECT_NEAR(loaded_cal.fx, 0.60 * std::hypot(128.0, 72.0), 1e-6);
+
+    // 2. Single-lens Insta360 X3 .mp4 must also NOT pair with sibling _10_.mp4.
+    const auto x3_mp4 = dir / "VID_20260509_154718_00_210.mp4";
+    const auto x3_sibling_mp4 = dir / "VID_20260509_154718_10_210.mp4";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_mp4, 4, 0.4f));
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_sibling_mp4, 4, 0.7f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(x3_mp4, "Insta360 X3"));
+    const auto meta_x3_mp4 = readRecordingMetadata(x3_mp4, CameraVendor::Auto);
+    EXPECT_EQ(meta_x3_mp4.report.at("video_tracks").size(), 1u);
+    EXPECT_FALSE(meta_x3_mp4.hasPairedSplitInsvTracks());
+    EXPECT_TRUE(meta_x3_mp4.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_NO_THROW((void)loadCalibration(x3_mp4, {}, 128, 72, CameraVendor::Auto));
+
+    // 3. Unpaired split .insv (Insta360 X3 without _10_.insv) still rejects single-lens tracking.
+    const auto x3_unpaired_insv = dir / "VID_20260509_154718_00_211.insv";
+    ASSERT_NO_FATAL_FAILURE(encode_16x9(x3_unpaired_insv, 4, 0.4f));
+    ASSERT_NO_FATAL_FAILURE(append_insta_trailer(x3_unpaired_insv, "Insta360 X3"));
+    const auto meta_x3_insv = readRecordingMetadata(x3_unpaired_insv, CameraVendor::Auto);
+    EXPECT_FALSE(meta_x3_insv.report.at("tracking_calibration_ready").get<bool>());
+    EXPECT_FALSE(meta_x3_insv.tracking_calibration.has_value());
+    EXPECT_THROW((void)loadCalibration(x3_unpaired_insv, {}, 128, 72, CameraVendor::Auto), std::runtime_error);
+}
+
+TEST(MultiBodyDualFisheye, Insta360SingleLensFisheyeDerivationAndEpipolarSelection) {
+    // 1. Construct realistic single-lens Insta360 X5 metadata with offset_v3 and window_crop_info.
+    InsvMetadata insv;
+    InsvMakerMetadata maker;
+    maker.camera_type = "Insta360 X5";
+    maker.window_crop_info[1] = {5376};
+    maker.window_crop_info[2] = {5376};
+    maker.window_crop_info[3] = {4352};
+    maker.window_crop_info[4] = {3264};
+    maker.window_crop_info[5] = {0};
+    maker.window_crop_info[6] = {0};
+
+    InsvCalibrationProfile prof_v3;
+    prof_v3.protobuf_field = 54;
+    prof_v3.field_name = "offset_v3";
+    InsvLensCalibration lens;
+    lens.xi = 2.0;
+    lens.fx = 4288.56;
+    lens.fy = 4288.38;
+    lens.cx = 2720.64;
+    lens.cy = 2679.80;
+    lens.roll = 89.93;
+    lens.k1 = 0.18755159;
+    lens.k2 = 2.08956480;
+    lens.k3 = -3.30193400;
+    lens.width = 5376;
+    lens.height = 5376;
+    prof_v3.lenses.push_back(lens);
+    maker.calibration_profiles.push_back(prof_v3);
+    insv.maker = maker;
+
+    const auto cands = deriveInsta360SingleLensFisheyeCandidates(insv, 3840, 2160);
+    ASSERT_EQ(cands.size(), 3u);
+    EXPECT_EQ(cands[0].crop_label, "window_crop");
+    EXPECT_EQ(cands[1].crop_label, "full_sensor");
+    EXPECT_EQ(cands[2].crop_label, "native_crop");
+    EXPECT_EQ(cands[0].calibration.model, Calibration::Model::Fisheye);
+    EXPECT_TRUE(cands[0].calibration.isNominalEmbeddedFisheye());
+    EXPECT_NEAR(cands[0].calibration.fx, 1261.4, 2.0);
+    EXPECT_LT(cands[0].fit_max_px, 0.15);
+    EXPECT_LT(cands[0].fit_rms_px, 0.05);
+
+    // Also verify offset_v6-only fallback derives an accurate fisheye candidate.
+    InsvMetadata insv_v6;
+    InsvMakerMetadata maker_v6 = maker;
+    maker_v6.calibration_profiles.clear();
+    InsvCalibrationProfile prof_v6;
+    prof_v6.protobuf_field = 111;
+    prof_v6.field_name = "offset_v6";
+    InsvLensCalibration lens_v6 = lens;
+    lens_v6.fx = 4285.02;
+    lens_v6.fy = 4284.87;
+    lens_v6.distortion_v6 = std::array<double, 13>{
+        0.22383261, 1.63351822, -1.20003903, -3.18776727, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    prof_v6.lenses.push_back(lens_v6);
+    maker_v6.calibration_profiles.push_back(prof_v6);
+    insv_v6.maker = maker_v6;
+    const auto cands_v6 = deriveInsta360SingleLensFisheyeCandidates(insv_v6, 3840, 2160);
+    ASSERT_GE(cands_v6.size(), 1u);
+    EXPECT_EQ(cands_v6[0].crop_label, "window_crop");
+    EXPECT_NEAR(cands_v6[0].calibration.fx, 1260.4, 3.0);
+    EXPECT_LT(cands_v6[0].fit_max_px, 0.25);
+
+    // 2. Synthesize 3 realistic two-view correspondence pairs at 960x540 probe resolution
+    // from a 3D point cloud spanning both center and outer periphery (with optional pixel noise
+    // and optional center-only spatial restriction).
+    constexpr int kPW = 960, kPH = 540;
+    auto make_pairs = [&](const Calibration& true_cal, const double noise_sigma_px = 0.0,
+                          const bool center_only = false) {
+        const Calibration scaled = true_cal.scaled(kPW, kPH);
+        std::vector<MotionMatchPair> pairs;
+        const std::array<Eigen::Vector3d, 3> translations = {
+            Eigen::Vector3d(0.45, -0.05, 0.12),
+            Eigen::Vector3d(-0.35, 0.18, 0.20),
+            Eigen::Vector3d(0.28, 0.22, -0.15)};
+        const std::array<Eigen::Vector3d, 3> rot_axes = {
+            Eigen::Vector3d(0.03, 0.14, -0.02),
+            Eigen::Vector3d(-0.08, -0.10, 0.04),
+            Eigen::Vector3d(0.06, -0.12, -0.03)};
+        std::mt19937 rng(42u);
+        const double u_lo = center_only ? double(kPW) * 0.36 : 20.0;
+        const double u_hi = center_only ? double(kPW) * 0.64 : double(kPW - 20);
+        const double v_lo = center_only ? double(kPH) * 0.36 : 20.0;
+        const double v_hi = center_only ? double(kPH) * 0.64 : double(kPH - 20);
+        std::uniform_real_distribution<double> u_dist(u_lo, u_hi);
+        std::uniform_real_distribution<double> v_dist(v_lo, v_hi);
+        std::uniform_real_distribution<double> z_dist(1.8, 9.0);
+        std::normal_distribution<double> noise_dist(0.0, noise_sigma_px > 0.0 ? noise_sigma_px : 1.0);
+        for (size_t p = 0; p < 3; ++p) {
+            const Eigen::Matrix3d R =
+                Eigen::AngleAxisd(rot_axes[p].norm(), rot_axes[p].normalized()).toRotationMatrix();
+            const Eigen::Vector3d t = translations[p];
+            MotionMatchPair mp;
+            for (int k = 0; k < 700 && mp.pts1.size() < 260; ++k) {
+                const glm::dvec2 px1(u_dist(rng), v_dist(rng));
+                const auto ray1 = scaled.bearing(px1);
+                if (!ray1)
+                    continue;
+                const double depth = z_dist(rng);
+                const Eigen::Vector3d X1(ray1->x * depth, ray1->y * depth, ray1->z * depth);
+                const Eigen::Vector3d X2 = R * X1 + t;
+                if (X2.z() <= 0.3)
+                    continue;
+                const auto px2 = scaled.project(glm::dvec3(X2.x(), X2.y(), X2.z()));
+                if (!px2 || px2->x < 5.0 || px2->x >= double(kPW - 5) ||
+                    px2->y < 5.0 || px2->y >= double(kPH - 5))
+                    continue;
+                glm::dvec2 p1 = px1;
+                glm::dvec2 p2 = *px2;
+                if (noise_sigma_px > 0.0) {
+                    p1.x += noise_dist(rng);
+                    p1.y += noise_dist(rng);
+                    p2.x += noise_dist(rng);
+                    p2.y += noise_dist(rng);
+                }
+                mp.pts1.push_back(p1);
+                mp.pts2.push_back(p2);
+            }
+            pairs.push_back(std::move(mp));
+        }
+        return pairs;
+    };
+
+    std::vector<Calibration> cands_probe;
+    for (const auto& c : cands)
+        cands_probe.push_back(c.calibration.scaled(kPW, kPH));
+
+    Calibration pinhole_base;
+    pinhole_base.model = Calibration::Model::Pinhole;
+    pinhole_base.width = 3840;
+    pinhole_base.height = 2160;
+    pinhole_base.fx = 1400.0;
+    pinhole_base.fy = 1400.0;
+    pinhole_base.cx = 1920.0;
+    pinhole_base.cy = 1080.0;
+
+    // 2a. True window_crop fisheye (with realistic pixel noise) -> MUST select index 0 cleanly.
+    const auto win_pairs = make_pairs(cands[0].calibration, /*noise_sigma_px=*/0.25);
+    const auto win_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), win_pairs);
+    EXPECT_EQ(win_dec.best_index, 0);
+    EXPECT_LT(win_dec.best_score.mean_msac_px, 0.75);
+    EXPECT_GT(win_dec.pinhole_score.peripheral_msac_px, 1.5);
+    EXPECT_GT(win_dec.best_score.inliers_2px, win_dec.pinhole_score.inliers_2px);
+
+    // 2b. True native_crop fisheye -> MUST select index 2 (native_crop).
+    const auto nat_pairs = make_pairs(cands[2].calibration, /*noise_sigma_px=*/0.25);
+    const auto nat_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), nat_pairs);
+    EXPECT_EQ(nat_dec.best_index, 2);
+    EXPECT_LT(nat_dec.best_score.mean_msac_px, 0.75);
+
+    // 2c. True rectilinear / Dewarp-ON pinhole video (fx=1850) evaluated against an INACCURATE
+    // automatic pinhole focal guess (0.60 * diag = 2643.5 px) + pixel noise -> MUST still
+    // reject ALL fisheye candidates (-1)!
+    Calibration linear_true;
+    linear_true.model = Calibration::Model::Pinhole;
+    linear_true.width = 3840;
+    linear_true.height = 2160;
+    linear_true.fx = 1850.0;
+    linear_true.fy = 1850.0;
+    linear_true.cx = 1920.0;
+    linear_true.cy = 1080.0;
+    Calibration inaccurate_auto_pinhole = linear_true;
+    const double default_auto_f = 0.60 * std::hypot(3840.0, 2160.0);
+    inaccurate_auto_pinhole.fx = default_auto_f;
+    inaccurate_auto_pinhole.fy = default_auto_f;
+    const auto lin_pairs = make_pairs(linear_true, /*noise_sigma_px=*/0.35);
+    const auto lin_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, inaccurate_auto_pinhole.scaled(kPW, kPH), lin_pairs);
+    EXPECT_EQ(lin_dec.best_index, -1);
+
+    // 2d. Insufficient peripheral coverage (center-only matches) -> MUST refuse to force fisheye!
+    const auto center_pairs = make_pairs(cands[0].calibration, /*noise_sigma_px=*/0.15, /*center_only=*/true);
+    const auto center_dec = selectBestCandidateByEpipolarGeometry(
+        cands_probe, pinhole_base.scaled(kPW, kPH), center_pairs);
+    EXPECT_EQ(center_dec.best_index, -1);
 }
 
 TEST(MultiBodyDualFisheye, InsvBodyFingerprintSeparatesBodiesAndHidesSerial) {
@@ -17105,4 +17617,1552 @@ TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
     partial_pyr.levels[0] =
         lfs::core::Tensor::empty({64, 64}, lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
     EXPECT_FALSE(partial_pyr.valid());
+}
+
+namespace lfs::slam::engine {
+    struct SlamEngineTestAccess {
+        static bool triangulate(SlamEngine& engine, uint32_t kf_id, std::optional<uint64_t> expected_warp) {
+            return engine.triangulateWithNeighbors(kf_id, expected_warp);
+        }
+        static void seedMonoDepth(SlamEngine& engine, uint32_t kf_id, std::optional<uint64_t> expected_warp) {
+            engine.seedMonocularDepthLandmarks(kf_id, expected_warp);
+        }
+        static void setMonoMetricScaleInit(SlamEngine& engine, bool v) {
+            engine.mono_metric_scale_initialized_.store(v, std::memory_order_release);
+        }
+        static void applyLoop(SlamEngine& engine, uint32_t curr_kf_id, uint32_t cand_kf_id, const Sim3& S) {
+            engine.applyLoopClosure(curr_kf_id, cand_kf_id, S, 40, 40, 60, true, cand_kf_id, std::nullopt);
+        }
+        static void runLocalBa(SlamEngine& engine, uint32_t kf_id) {
+            engine.runLocalBA(kf_id);
+        }
+        static void setStaleAnchors(SlamEngine& engine, bool gps_valid, bool gimbal_valid) {
+            std::lock_guard lock(engine.map_.mutex);
+            engine.live_gps_anchor_.valid = gps_valid;
+            engine.live_gps_anchor_.uses_gps_track = gps_valid;
+            engine.live_gimbal_anchor_.valid = gimbal_valid;
+            engine.last_local_gps_fit_kfs_ = 42;
+            engine.last_local_gps_fit_warp_epoch_ = engine.map_.warp_epoch;
+        }
+        static bool gpsAnchorValid(const SlamEngine& engine) { return engine.live_gps_anchor_.valid; }
+        static bool gimbalAnchorValid(const SlamEngine& engine) { return engine.live_gimbal_anchor_.valid; }
+        static size_t lastLocalGpsFitKfs(const SlamEngine& engine) { return engine.last_local_gps_fit_kfs_; }
+        static uint64_t lastLocalGpsFitWarpEpoch(const SlamEngine& engine) {
+            return engine.last_local_gps_fit_warp_epoch_;
+        }
+        static bool insertKf(SlamEngine& engine, FrameData& frame,
+                             std::optional<uint64_t> expected_warp_epoch = std::nullopt) {
+            return engine.insertKeyframe(frame, expected_warp_epoch);
+        }
+        static void setEarlyViRescaled(SlamEngine& engine, bool v) {
+            engine.early_vi_rescaled_.store(v, std::memory_order_release);
+        }
+        static void setEarlyStereoScaleConfirmed(SlamEngine& engine, bool v) {
+            engine.early_stereo_scale_confirmed_.store(v, std::memory_order_release);
+        }
+        static size_t applyDeferredLoop(SlamEngine& engine, uint32_t curr_kf_id, uint32_t cand_kf_id,
+                                        const Sim3& S) {
+            SlamEngine::DeferredLoopSeed seed;
+            seed.curr_kf_id = curr_kf_id;
+            seed.cand_kf_id = cand_kf_id;
+            seed.S_curr_from_cand = S;
+            seed.raw_matches = 40;
+            seed.opt_inliers = 40;
+            return engine.applyDeferredLoopSeeds({seed});
+        }
+        static uint32_t lastKfId(const SlamEngine& engine) { return engine.last_kf_id_; }
+        static size_t framesSinceKf(const SlamEngine& engine) { return engine.frames_since_kf_; }
+        static void setFramesSinceKf(SlamEngine& engine, size_t n) { engine.frames_since_kf_ = n; }
+        static void setMapperFaultHook(SlamEngine& engine, std::function<void()> fn) {
+            engine.mapper_fault_hook_ = std::move(fn);
+        }
+        static void setLoopFaultHook(SlamEngine& engine, std::function<void()> fn) {
+            engine.loop_fault_hook_ = std::move(fn);
+        }
+        static void enqueueLoopKf(SlamEngine& engine, uint32_t kf_id) {
+            {
+                std::lock_guard lock(engine.loop_queue_mutex_);
+                engine.loop_queue_.push_back(kf_id);
+            }
+            engine.loop_queue_cv_.notify_all();
+        }
+    };
+} // namespace lfs::slam::engine
+
+TEST(SlamCudaKltSe2, FourLevelLargeDisplacementInitThetaAsyncAndResolutionFloors) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    using namespace lfs::slam::cuda;
+    static_assert(GrayPyramidU8::kLevels == 4);
+
+    // 1. Verify 4-level pyramid construction, small 32x32 top_lvl safety, and large ~45 px displacement capture.
+    constexpr int kW = 640, kH = 480;
+    struct Blob {
+        double cx, cy, inv_2sig2, amp;
+    };
+    std::vector<Blob> blobs;
+    blobs.reserve(240);
+    {
+        uint64_t brng = 0x517CC1B727220A95ULL;
+        auto next_u01 = [&]() -> double {
+            brng ^= brng >> 12;
+            brng ^= brng << 25;
+            brng ^= brng >> 27;
+            return double((brng * 0x2545F4914F6CDD1DULL) >> 11) * (1.0 / double(1ULL << 53));
+        };
+        for (int i = 0; i < 240; ++i) {
+            const double sig = 14.0 + 34.0 * next_u01();
+            blobs.push_back({next_u01() * double(kW), next_u01() * double(kH),
+                             0.5 / (sig * sig), (next_u01() * 2.0 - 1.0) * 60.0});
+        }
+    }
+    auto eval_multi = [&](double x, double y) -> double {
+        double v = 125.0;
+        for (const auto& b : blobs) {
+            const double dx = x - b.cx;
+            const double dy = y - b.cy;
+            const double d2 = dx * dx + dy * dy;
+            if (d2 < 9.0 / (2.0 * b.inv_2sig2))
+                v += b.amp * std::exp(-d2 * b.inv_2sig2);
+        }
+        v += 16.0 * std::sin(0.29 * x + 0.17 * y) * std::cos(0.23 * y - 0.19 * x);
+        return std::clamp(v, 20.0, 235.0);
+    };
+    auto make_gray_gpu = [&](int w, int h, const std::function<double(double, double)>& fn) {
+        auto cpu = lfs::core::Tensor::empty({size_t(h), size_t(w)}, lfs::core::Device::CPU,
+                                            lfs::core::DataType::UInt8);
+        uint8_t* ptr = cpu.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                ptr[size_t(y) * size_t(w) + size_t(x)] = static_cast<uint8_t>(std::lround(fn(double(x), double(y))));
+        return cpu.to(lfs::core::Device::CUDA);
+    };
+
+    KltSe2Workspace ws;
+    GrayPyramidU8 pyr_prev, pyr_shift, pyr_rot, pyr_tiny;
+    const auto prev_gpu = make_gray_gpu(kW, kH, eval_multi);
+    constexpr double kShiftX = 42.25, kShiftY = -18.75;
+    const auto shift_gpu = make_gray_gpu(kW, kH, [&](double x, double y) {
+        return eval_multi(x - kShiftX, y - kShiftY);
+    });
+    constexpr double kRollRad = 0.42; // ~24 deg in-plane rotation
+    const double cr = std::cos(kRollRad), sr = std::sin(kRollRad);
+    constexpr double kCx = 320.0, kCy = 240.0;
+    const auto rot_gpu = make_gray_gpu(kW, kH, [&](double x, double y) {
+        const double ux = x - kCx;
+        const double uy = y - kCy;
+        return eval_multi(kCx + cr * ux + sr * uy, kCy - sr * ux + cr * uy);
+    });
+    const auto tiny_gpu = make_gray_gpu(32, 32, eval_multi);
+
+    buildGrayPyramidU8(prev_gpu, pyr_prev, ws.stream(), /*sync=*/true);
+    ASSERT_TRUE(pyr_prev.valid());
+    EXPECT_EQ(pyr_prev.levels[3].shape()[1], size_t(kW / 8));
+    EXPECT_EQ(pyr_prev.levels[3].shape()[0], size_t(kH / 8));
+
+    // Small 32x32 image stays safe via top_lvl clamping.
+    buildGrayPyramidU8(tiny_gpu, pyr_tiny, ws.stream(), /*sync=*/true);
+    ASSERT_TRUE(pyr_tiny.valid());
+    std::vector<KltPointInput> tiny_in = {{16.0f, 16.0f, 16.5f, 16.5f, 0.0f}};
+    std::vector<KltPointResult> tiny_out;
+    trackKltSe2ForwardBackward(pyr_tiny, pyr_tiny, tiny_in, tiny_out, {}, &ws);
+    ASSERT_EQ(tiny_out.size(), 1u);
+    EXPECT_EQ(tiny_out[0].valid, 1u);
+
+    // Async CUDA pyramid build (sync = false) directly feeding trackKltSe2ForwardBackward on same stream,
+    // with ~20 px initial guess error on a ~46 px displacement (requires 4-level L3 coarse capture).
+    buildGrayPyramidU8(shift_gpu, pyr_shift, ws.stream(), /*sync=*/false);
+    std::vector<KltPointInput> shift_in;
+    std::vector<std::pair<double, double>> shift_gt;
+    for (int gy = 100; gy <= 380; gy += 35) {
+        for (int gx = 100; gx <= 480; gx += 35) {
+            const double tx = double(gx) + kShiftX;
+            const double ty = double(gy) + kShiftY;
+            shift_in.push_back({float(gx), float(gy), float(tx - 18.0), float(ty + 8.0), 0.0f});
+            shift_gt.emplace_back(tx, ty);
+        }
+    }
+    std::vector<KltPointResult> shift_out;
+    KltSe2Options opts;
+    opts.max_iterations = 6;
+    opts.exit_step_px = 0.05f;
+    opts.max_fb_err_px = 0.45f;
+    trackKltSe2ForwardBackward(pyr_prev, pyr_shift, shift_in, shift_out, opts, &ws);
+    std::vector<double> shift_errs;
+    for (size_t i = 0; i < shift_out.size(); ++i) {
+        if (shift_out[i].valid)
+            shift_errs.push_back(std::hypot(shift_out[i].x - shift_gt[i].first, shift_out[i].y - shift_gt[i].second));
+    }
+    ASSERT_GT(shift_errs.size(), size_t(0.80 * double(shift_in.size())));
+    std::sort(shift_errs.begin(), shift_errs.end());
+    EXPECT_LT(shift_errs[shift_errs.size() / 2], 0.20);
+
+    // 2. init_theta seeding under large 24 deg in-plane rotation.
+    buildGrayPyramidU8(rot_gpu, pyr_rot, ws.stream(), /*sync=*/false);
+    std::vector<KltPointInput> rot_seeded_in, rot_unseeded_in;
+    std::vector<std::pair<double, double>> rot_gt;
+    for (int gy = 120; gy <= 360; gy += 30) {
+        for (int gx = 160; gx <= 480; gx += 30) {
+            const double ux = double(gx) - kCx;
+            const double uy = double(gy) - kCy;
+            const double tx = kCx + cr * ux - sr * uy;
+            const double ty = kCy + sr * ux + cr * uy;
+            rot_seeded_in.push_back({float(gx), float(gy), float(tx + 3.0), float(ty - 2.0), float(kRollRad)});
+            rot_unseeded_in.push_back({float(gx), float(gy), float(tx + 3.0), float(ty - 2.0), 0.0f});
+            rot_gt.emplace_back(tx, ty);
+        }
+    }
+    std::vector<KltPointResult> rot_seeded_out, rot_unseeded_out;
+    trackKltSe2ForwardBackward(pyr_prev, pyr_rot, rot_seeded_in, rot_seeded_out, opts, &ws);
+    trackKltSe2ForwardBackward(pyr_prev, pyr_rot, rot_unseeded_in, rot_unseeded_out, opts, &ws);
+    size_t seeded_ok = 0, unseeded_ok = 0;
+    std::vector<double> rot_errs;
+    for (size_t i = 0; i < rot_seeded_out.size(); ++i) {
+        if (rot_seeded_out[i].valid) {
+            ++seeded_ok;
+            rot_errs.push_back(std::hypot(rot_seeded_out[i].x - rot_gt[i].first, rot_seeded_out[i].y - rot_gt[i].second));
+        }
+        if (rot_unseeded_out[i].valid)
+            ++unseeded_ok;
+    }
+    ASSERT_GT(seeded_ok, size_t(0.90 * double(rot_seeded_in.size())));
+    EXPECT_GE(seeded_ok, unseeded_ok);
+    std::sort(rot_errs.begin(), rot_errs.end());
+    EXPECT_LT(rot_errs[rot_errs.size() / 2], 0.15);
+
+    // 3. Resolution-scaled 640x480 KLT floors (min_seed=40, min_tracked=33, max_fb=0.35) + signed init_theta in prepareKltSeed.
+    const Calibration cal640 = makePinhole(640, 480, 520.0);
+    const CameraModel cam640 = CameraModel::fromMono(cal640);
+    struct SynthLm {
+        Eigen::Vector3d pos;
+        QuantizedDesc desc;
+    };
+    std::vector<SynthLm> scene;
+    uint64_t rng = 0x123456789ABCDEFULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+    };
+    for (int iy = -5; iy <= 5; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            SynthLm lm;
+            lm.pos = Eigen::Vector3d(double(ix) * 0.28, double(iy) * 0.24, 5.0 + double((std::abs(ix * 7 + iy * 13)) % 5) * 0.9);
+            std::array<float, kRootSiftDim> raw{};
+            float sum_sq = 0.0f;
+            for (size_t d = 0; d < kRootSiftDim; ++d) {
+                raw[d] = float(next_u32() & 0xFFFFu) + 1.0f;
+                sum_sq += raw[d] * raw[d];
+            }
+            const float inv_n = 1.0f / std::sqrt(sum_sq);
+            for (size_t d = 0; d < kRootSiftDim; ++d)
+                lm.desc[d] = static_cast<uint8_t>(std::clamp(int(std::lround(raw[d] * inv_n * float(kRootSiftQuantScale))), 0, 255));
+            scene.push_back(lm);
+        }
+    }
+    auto make_frame = [&](uint64_t fid, double ts, const SE3& pose_cw, size_t max_obs = 1000) {
+        FrameData f;
+        f.frame_id = fid;
+        f.clip_id = 0;
+        f.mono_camera_index = 0;
+        f.timestamp = ts;
+        f.source_local_timestamp = ts;
+        for (size_t i = 0; i < scene.size() && f.observations.size() < max_obs; ++i) {
+            Eigen::Vector2d uv;
+            if (!cam640.projectRig(0, pose_cw * scene[i].pos, uv, true, 6.0))
+                continue;
+            const auto b = cam640.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.octave = 0;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            obs.physical_group = uint32_t(f.observations.size());
+            obs.raw_index = uint32_t(f.observations.size());
+            f.observations.push_back(obs);
+            f.descriptors.insert(f.descriptors.end(), scene[i].desc.begin(), scene[i].desc.end());
+        }
+        f.landmark_ids.assign(f.observations.size(), 0);
+        f.grids[0].build(f.observations, 0, cal640.width, cal640.height);
+        return f;
+    };
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    std::stop_source stop;
+    SlamEngine engine(cam640, cfg, stop.get_token());
+
+    bool init_ok = false;
+    uint64_t fid = 0;
+    SE3 last_p{};
+    for (int step = 0; step <= 8; ++step) {
+        SE3 p;
+        p.t = Eigen::Vector3d(-0.18 * double(step), 0.01 * double(step), 0.0);
+        auto f = make_frame(fid++, double(step) / 30.0, p);
+        const auto m = engine.processFrame(f);
+        last_p = p;
+        if (m.status == TrackingStatus::Tracking) {
+            init_ok = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(init_ok);
+    // Process 1 post-KF SIFT frame with 58 visible landmarks (< 80 1280p floor, >= 40 640p floor)
+    // and a known roll so constant-velocity twist predicts a roll into KLT seed!
+    SE3 p_roll = last_p;
+    const double roll_step = 0.12;
+    p_roll.R = Eigen::AngleAxisd(roll_step, Eigen::Vector3d::UnitZ()).toRotationMatrix() * last_p.R;
+    p_roll.t.x() -= 0.01;
+    auto f_sift = make_frame(fid++, double(fid) / 30.0, p_roll, /*max_obs=*/58);
+    const auto m_sift = engine.processFrame(f_sift);
+    ASSERT_EQ(m_sift.status, TrackingStatus::Tracking);
+    ASSERT_FALSE(m_sift.inserted_keyframe);
+    // 58 mapped landmarks (< 80 1280p floor, >= 40 scaled 640p floor) MUST pass hasKltTrackingSupport!
+    ASSERT_TRUE(engine.canUseKltNonKeyframe(0, 0));
+
+    SlamEngine::KltSeedContext seed;
+    ASSERT_TRUE(engine.prepareKltSeed(0, 0, double(fid) / 30.0, FrameMotion{}, seed, 200));
+    EXPECT_NEAR(seed.max_fb_err_px, 0.55f, 1e-4f);
+    ASSERT_GE(seed.points.size(), 46u);
+    ASSERT_LT(seed.points.size(), 65u);
+    // Verify signed init_theta matches the predicted in-plane camera roll (+0.12 rad).
+    double avg_theta = 0.0;
+    for (const auto& sp : seed.points)
+        avg_theta += sp.init_theta;
+    avg_theta /= double(seed.points.size());
+    EXPECT_NEAR(avg_theta, roll_step, 0.05);
+
+    // Commit 48 tracked observations (< 65 1280p floor, >= 33 scaled 640p floor) at a small
+    // non-keyframe pose increment -> MUST succeed!
+    SE3 klt_p = m_sift.pose_cw;
+    klt_p.t.x() -= 0.005;
+    std::vector<SlamEngine::KltTrackedObservation> obs_640;
+    for (size_t i = 0; i < seed.points.size() && obs_640.size() < 48; ++i) {
+        Eigen::Vector2d uv;
+        if (cam640.projectRig(0, klt_p * seed.points[i].position, uv, true, 4.0))
+            obs_640.push_back({i, uv});
+    }
+    ASSERT_EQ(obs_640.size(), 48u);
+    FrameData f_klt;
+    f_klt.frame_id = fid++;
+    f_klt.timestamp = double(fid) / 30.0;
+    TrackingMetrics m_klt;
+    SlamEngine::KltCommitStatus st = SlamEngine::KltCommitStatus::LowTracked;
+    EXPECT_TRUE(engine.commitKltFrame(f_klt, seed, obs_640, m_klt, false, &st));
+    EXPECT_EQ(st, SlamEngine::KltCommitStatus::Accepted);
+}
+
+TEST(SlamNativeEngine, AsyncWarpEpochGuardsLoopAnchorInvalidationAndAsyncNeuralPrior) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const Calibration cal = makePinhole(640, 480, 500.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // 1. Test warp_epoch abort on triangulateWithNeighbors & seedMonocularDepthLandmarks,
+    //    plus live anchor invalidation across applyLoopClosure and failed gimbal refit in runLocalBA.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+
+        std::vector<Eigen::Vector3d> world_pts;
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int ix = -3; ix <= 3; ++ix) {
+                world_pts.emplace_back(double(ix) * 0.4, double(iy) * 0.4, 4.0);
+            }
+        }
+        auto make_kf = [&](uint64_t fid, double ts, const SE3& pose) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = fid;
+            kf->timestamp = ts;
+            kf->pose_cw = pose;
+            for (size_t idx = 0; idx < world_pts.size(); ++idx) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, pose * world_pts[idx], uv, true))
+                    continue;
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                QuantizedDesc d{};
+                d.fill(10);
+                d[idx % kRootSiftDim] = 240;
+                kf->descriptors.insert(kf->descriptors.end(), d.begin(), d.end());
+            }
+            // Also include an unmapped top-left cell observation for monocular depth seeding coverage.
+            if (const auto b_tl = cam.unprojectSensor(0, Eigen::Vector2d(30.0, 30.0))) {
+                Observation obs;
+                obs.pixel = Eigen::Vector2d(30.0, 30.0);
+                obs.bearing_sensor = *b_tl;
+                obs.rig_dir = *b_tl;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                QuantizedDesc d{};
+                d.fill(20);
+                d[127] = 230;
+                kf->descriptors.insert(kf->descriptors.end(), d.begin(), d.end());
+            }
+            kf->landmark_ids.assign(kf->observations.size(), 0);
+            kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+            kf->obs_mono_depth.assign(kf->observations.size(), 4.0f);
+            kf->has_mono_depth = true;
+            return kf;
+        };
+
+        auto& map = engine.map();
+        uint32_t kf1_id = 0, kf2_id = 0, kf3_id = 0, kf4_id = 0;
+        {
+            std::lock_guard lock(map.mutex);
+            kf1_id = map.addKeyframe(make_kf(0, 0.0, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, 0.0))))->id;
+            kf2_id = map.addKeyframe(make_kf(1, 0.2, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.3, 0.0, 0.0))))->id;
+            kf3_id = map.addKeyframe(make_kf(2, 0.4, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.6, 0.0, 0.0))))->id;
+            kf4_id = map.addKeyframe(make_kf(3, 0.6, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.9, 0.0, 0.0))))->id;
+            map.getKeyframe(kf2_id)->spanning_parent = kf1_id;
+            map.getKeyframe(kf3_id)->spanning_parent = kf2_id;
+            map.getKeyframe(kf4_id)->spanning_parent = kf3_id;
+            // Seed 16 shared landmarks across kf1..kf4 so covisibility and seedMonocularDepthLandmarks scale fit work.
+            auto k1 = map.getKeyframe(kf1_id);
+            auto k2 = map.getKeyframe(kf2_id);
+            auto k3 = map.getKeyframe(kf3_id);
+            auto k4 = map.getKeyframe(kf4_id);
+            const size_t n_share = std::min({size_t(16), world_pts.size(), k1->observations.size(),
+                                             k2->observations.size(), k3->observations.size(),
+                                             k4->observations.size()});
+            for (size_t i = 0; i < n_share; ++i) {
+                auto lm = map.createLandmark(world_pts[i], kf1_id, {0.5f, 0.5f, 0.5f});
+                map.addObservation(kf1_id, uint32_t(i), lm->id);
+                map.addObservation(kf2_id, uint32_t(i), lm->id);
+                map.addObservation(kf3_id, uint32_t(i), lm->id);
+                map.addObservation(kf4_id, uint32_t(i), lm->id);
+                map.updateLandmarkGeometry(*lm);
+            }
+            map.updateCovisibility(kf1_id);
+            map.updateCovisibility(kf2_id);
+            map.updateCovisibility(kf3_id);
+            map.updateCovisibility(kf4_id);
+        }
+
+        // Mismatched warp_epoch MUST abort triangulateWithNeighbors and seedMonocularDepthLandmarks.
+        Access::setMonoMetricScaleInit(engine, true);
+        const size_t lms_before = map.numLandmarks();
+        const uint64_t stale_epoch = map.warp_epoch + 7;
+        EXPECT_FALSE(Access::triangulate(engine, kf4_id, stale_epoch));
+        Access::seedMonoDepth(engine, kf4_id, stale_epoch);
+        EXPECT_EQ(map.numLandmarks(), lms_before);
+
+        // Matching warp_epoch succeeds in seeding monocular depth landmarks.
+        Access::seedMonoDepth(engine, kf4_id, map.warp_epoch);
+        EXPECT_GT(map.numLandmarks(), lms_before);
+
+        // Stale GPS & gimbal anchors MUST be invalidated across loop closure pose-graph warp.
+        Access::setStaleAnchors(engine, /*gps_valid=*/true, /*gimbal_valid=*/true);
+        ASSERT_TRUE(Access::gpsAnchorValid(engine));
+        ASSERT_TRUE(Access::gimbalAnchorValid(engine));
+        Sim3 S_loop(1.0, Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.88, 0.0, 0.0));
+        Access::applyLoop(engine, kf4_id, kf1_id, S_loop);
+        EXPECT_FALSE(Access::gpsAnchorValid(engine));
+        EXPECT_FALSE(Access::gimbalAnchorValid(engine));
+
+        // Stale gimbal anchor MUST also be cleared when runLocalBA fails to refit gimbal attitude.
+        Access::setStaleAnchors(engine, /*gps_valid=*/false, /*gimbal_valid=*/true);
+        {
+            std::lock_guard lock(map.mutex);
+            map.advanceWarpEpoch();
+        }
+        Access::runLocalBa(engine, kf4_id);
+        EXPECT_FALSE(Access::gimbalAnchorValid(engine));
+    }
+
+    // 2. Async mapper thread runs neural_place_fn_ off tracking thread for KF > 10 and drainMapping completes cleanly.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = false;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+
+        const std::thread::id tracking_tid = std::this_thread::get_id();
+        std::mutex cb_mu;
+        std::unordered_map<uint64_t, std::thread::id> call_tids;
+        engine.setNeuralPlaceCallback([&](uint64_t fid, bool /*need_depth*/, SlamEngine::NeuralPriorOutput& out) {
+            {
+                std::lock_guard lock(cb_mu);
+                call_tids[fid] = std::this_thread::get_id();
+            }
+            out.has_place = true;
+            out.place_desc.fill(0.0f);
+            out.place_desc[fid % out.place_desc.size()] = 1.0f;
+            return true;
+        });
+
+        for (uint64_t fid = 0; fid < 13; ++fid) {
+            FrameData f;
+            f.frame_id = fid;
+            f.timestamp = double(fid) * 0.1;
+            f.pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.1 * double(fid), 0.0, 0.0));
+            Access::insertKf(engine, f);
+        }
+        engine.drainMapping();
+        engine.stopWorkers();
+
+        std::lock_guard lock(cb_mu);
+        ASSERT_EQ(call_tids.size(), 13u);
+        // Bootstrap KFs 1..10 run synchronously on tracking thread; KFs 11..13 run asynchronously on mapper_thread_.
+        for (uint64_t fid = 0; fid < 10; ++fid)
+            EXPECT_EQ(call_tids.at(fid), tracking_tid) << "fid=" << fid;
+        for (uint64_t fid = 10; fid < 13; ++fid)
+            EXPECT_NE(call_tids.at(fid), tracking_tid) << "fid=" << fid;
+        EXPECT_EQ(engine.map().place_db.neuralSize(), 13u);
+    }
+}
+
+TEST(SlamGpuService, ExtremaCapacityOverflowIsNonFatal) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    // High-contrast dense random noise at 1600x1200 with a tiny DoG threshold overflows PopSIFT's
+    // internal extrema buffer and must log a warning instead of throwing a fatal exception.
+    constexpr int kW = 1600, kH = 1200;
+    auto img = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3u}, lfs::core::Device::CPU,
+                                        lfs::core::DataType::UInt8);
+    uint8_t* ptr = img.ptr<uint8_t>();
+    uint64_t rng = 0xDEADBEEFCAFEBABEULL;
+    for (size_t i = 0; i < size_t(kW) * size_t(kH); ++i) {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint8_t v = ((rng * 0x2545F4914F6CDD1DULL) >> 63) ? 255u : 0u;
+        ptr[3 * i + 0] = v;
+        ptr[3 * i + 1] = v;
+        ptr[3 * i + 2] = v;
+    }
+
+    lfs::slam::TrackingExtractConfig cfg = lfs::slam::trackingExtractConfig();
+    cfg.feature_extract_width = kW;
+    cfg.sift_octaves = 4;
+    cfg.sift_levels = 3;
+    cfg.sift_dog_threshold = 0.0001f;
+    cfg.sift_filter_max_extrema = -1;
+
+    lfs::slam::SiftExtractRequest req;
+    req.rgb = std::move(img);
+    req.canonical_order = false;
+    req.allow_low_texture_boost = false;
+    req.config_override = cfg;
+
+    lfs::slam::SiftExtractResult res;
+    EXPECT_NO_THROW(res = lfs::slam::SlamGpuService::instance().extractSift(std::move(req)));
+    EXPECT_GT(res.keypoints.size(), 1000u);
+}
+
+TEST(SlamNativeEngine, TrustedMetricLoopLockRejectsScaleWarpAndAllowsRigidSE3) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const Calibration cal = makePinhole(640, 480, 500.0);
+    const CameraModel mono_cam = CameraModel::fromMono(cal);
+
+    MultiCameraRigOptions stereo_opts;
+    stereo_opts.source = "synthetic-wide-stereo";
+    {
+        MultiCameraRigSensor left;
+        left.name = "cam0";
+        left.calibration = cal;
+        left.R_sr = Eigen::Matrix3d::Identity();
+        left.t_sr = Eigen::Vector3d::Zero();
+        stereo_opts.sensors.push_back(std::move(left));
+
+        MultiCameraRigSensor right;
+        right.name = "cam1";
+        right.calibration = cal;
+        right.R_sr = Eigen::Matrix3d::Identity();
+        right.t_sr = Eigen::Vector3d(-0.25, 0.0, 0.0);
+        stereo_opts.sensors.push_back(std::move(right));
+    }
+    const CameraModel stereo_cam = CameraModel::fromMultiCameraRig(stereo_opts);
+
+    auto build_four_kf_map = [&](SlamEngine& engine, const CameraModel& cam, uint32_t& kf1_id, uint32_t& kf4_id) {
+        std::vector<Eigen::Vector3d> world_pts;
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int ix = -3; ix <= 3; ++ix) {
+                world_pts.emplace_back(double(ix) * 0.4, double(iy) * 0.4, 4.0);
+            }
+        }
+        auto make_kf = [&](uint64_t fid, double ts, const SE3& pose) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = fid;
+            kf->timestamp = ts;
+            kf->pose_cw = pose;
+            for (size_t idx = 0; idx < world_pts.size(); ++idx) {
+                Eigen::Vector2d uv;
+                if (!cam.projectRig(0, pose * world_pts[idx], uv, true))
+                    continue;
+                const auto b = cam.unprojectSensor(0, uv);
+                if (!b)
+                    continue;
+                Observation obs;
+                obs.pixel = uv;
+                obs.bearing_sensor = *b;
+                obs.rig_dir = *b;
+                obs.sigma_px = 1.0f;
+                kf->observations.push_back(obs);
+                QuantizedDesc d{};
+                d.fill(10);
+                d[idx % kRootSiftDim] = 240;
+                kf->descriptors.insert(kf->descriptors.end(), d.begin(), d.end());
+            }
+            kf->landmark_ids.assign(kf->observations.size(), 0);
+            kf->map_units_per_meter = 1.0;
+            kf->grids[0].build(kf->observations, 0, cal.width, cal.height);
+            return kf;
+        };
+        auto& map = engine.map();
+        std::lock_guard lock(map.mutex);
+        kf1_id = map.addKeyframe(make_kf(0, 0.0, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, 0.0))))->id;
+        const uint32_t kf2_id =
+            map.addKeyframe(make_kf(1, 0.2, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.3, 0.0, 0.0))))->id;
+        const uint32_t kf3_id =
+            map.addKeyframe(make_kf(2, 0.4, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.6, 0.0, 0.0))))->id;
+        kf4_id = map.addKeyframe(make_kf(3, 0.6, SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.9, 0.0, 0.0))))->id;
+        map.getKeyframe(kf1_id)->spanning_root = kf1_id;
+        map.getKeyframe(kf2_id)->spanning_parent = kf1_id;
+        map.getKeyframe(kf2_id)->spanning_root = kf1_id;
+        map.getKeyframe(kf3_id)->spanning_parent = kf2_id;
+        map.getKeyframe(kf3_id)->spanning_root = kf1_id;
+        map.getKeyframe(kf4_id)->spanning_parent = kf3_id;
+        map.getKeyframe(kf4_id)->spanning_root = kf1_id;
+        auto k1 = map.getKeyframe(kf1_id);
+        auto k2 = map.getKeyframe(kf2_id);
+        auto k3 = map.getKeyframe(kf3_id);
+        auto k4 = map.getKeyframe(kf4_id);
+        const size_t n_share = std::min({size_t(16), world_pts.size(), k1->observations.size(),
+                                         k2->observations.size(), k3->observations.size(),
+                                         k4->observations.size()});
+        for (size_t i = 0; i < n_share; ++i) {
+            auto lm = map.createLandmark(world_pts[i], kf1_id, {0.5f, 0.5f, 0.5f});
+            map.addObservation(kf1_id, uint32_t(i), lm->id);
+            map.addObservation(kf2_id, uint32_t(i), lm->id);
+            map.addObservation(kf3_id, uint32_t(i), lm->id);
+            map.addObservation(kf4_id, uint32_t(i), lm->id);
+            map.updateLandmarkGeometry(*lm);
+        }
+        map.updateCovisibility(kf1_id);
+        map.updateCovisibility(kf2_id);
+        map.updateCovisibility(kf3_id);
+        map.updateCovisibility(kf4_id);
+    };
+
+    // 1. Scale-locked wide-baseline stereo metric map MUST reject large scale-discrepant loops in
+    //    BOTH online & deferred pose-graph paths, while accepting rigid SE(3) loops cleanly.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        std::stop_source stop;
+        SlamEngine engine(stereo_cam, cfg, stop.get_token());
+
+        uint32_t kf1_id = 0, kf4_id = 0;
+        build_four_kf_map(engine, stereo_cam, kf1_id, kf4_id);
+        Access::setEarlyStereoScaleConfirmed(engine, true);
+        ASSERT_TRUE(engine.isMetricMap());
+        ASSERT_TRUE(engine.isRigidScaleLockedMetricMap());
+
+        const uint64_t epoch_before = engine.map().warp_epoch;
+        const Eigen::Vector3d t4_before = engine.map().getKeyframe(kf4_id)->pose_cw.t;
+
+        const Sim3 S_bad_scale(0.437, Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.40, 0.0, 0.0));
+        Access::applyLoop(engine, kf4_id, kf1_id, S_bad_scale);
+        EXPECT_EQ(engine.loopClosures(), 0u);
+        EXPECT_EQ(engine.map().warp_epoch, epoch_before);
+        EXPECT_NEAR((engine.map().getKeyframe(kf4_id)->pose_cw.t - t4_before).norm(), 0.0, 1e-12);
+
+        const size_t deferred_bad = Access::applyDeferredLoop(engine, kf4_id, kf1_id, S_bad_scale);
+        EXPECT_EQ(deferred_bad, 0u);
+        EXPECT_EQ(engine.map().warp_epoch, epoch_before);
+
+        const Sim3 S_rigid(1.0, Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.88, 0.0, 0.0));
+        Access::applyLoop(engine, kf4_id, kf1_id, S_rigid);
+        EXPECT_EQ(engine.loopClosures(), 1u);
+        EXPECT_GT(engine.map().warp_epoch, epoch_before);
+        EXPECT_NEAR(engine.map().getKeyframe(kf4_id)->map_units_per_meter, 1.0, 1e-6);
+    }
+
+    // 2. Monocular / concentric VI-rescaled map (no wide-baseline stereo depth) remains metric
+    //    for near-unit rigid loops while still allowing Sim(3) correction of genuine scale drift.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        std::stop_source stop;
+        SlamEngine engine(mono_cam, cfg, stop.get_token());
+
+        uint32_t kf1_id = 0, kf4_id = 0;
+        build_four_kf_map(engine, mono_cam, kf1_id, kf4_id);
+        Access::setEarlyViRescaled(engine, true);
+        ASSERT_TRUE(engine.isMetricMap());
+        ASSERT_FALSE(engine.isRigidScaleLockedMetricMap());
+
+        const Sim3 S_drifted(0.85, Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.78, 0.0, 0.0));
+        Access::applyLoop(engine, kf4_id, kf1_id, S_drifted);
+        EXPECT_EQ(engine.loopClosures(), 1u);
+    }
+
+    // 3. Non-metric monocular map preserves free-scale Sim(3) loop closure.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = true;
+        std::stop_source stop;
+        SlamEngine engine(mono_cam, cfg, stop.get_token());
+
+        uint32_t kf1_id = 0, kf4_id = 0;
+        build_four_kf_map(engine, mono_cam, kf1_id, kf4_id);
+        ASSERT_FALSE(engine.isMetricMap());
+        ASSERT_FALSE(engine.isRigidScaleLockedMetricMap());
+
+        const Sim3 S_free(0.85, Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.78, 0.0, 0.0));
+        Access::applyLoop(engine, kf4_id, kf1_id, S_free);
+        EXPECT_EQ(engine.loopClosures(), 1u);
+    }
+}
+
+TEST(SlamNativeEngine, AsyncKeyframeInsertionRejectsStaleWarpEpoch) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const Calibration cal = makePinhole(640, 480, 500.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    std::stop_source stop;
+    SlamEngine engine(cam, cfg, stop.get_token());
+
+    FrameData f1;
+    f1.frame_id = 1;
+    f1.timestamp = 0.0;
+    f1.pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(0.0, 0.0, 0.0));
+    ASSERT_TRUE(Access::insertKf(engine, f1, engine.map().warp_epoch));
+    const uint32_t kf1_id = Access::lastKfId(engine);
+    const uint64_t stale_epoch = engine.map().warp_epoch;
+    Access::setFramesSinceKf(engine, 7);
+
+    // Advance warp_epoch as if loop closure warped the map between tracking validation and KF admission.
+    {
+        std::lock_guard lock(engine.map().mutex);
+        engine.map().advanceWarpEpoch();
+    }
+
+    FrameData f_stale;
+    f_stale.frame_id = 2;
+    f_stale.timestamp = 0.1;
+    f_stale.pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.2, 0.0, 0.0));
+    EXPECT_FALSE(Access::insertKf(engine, f_stale, stale_epoch));
+    EXPECT_EQ(engine.map().numKeyframes(), 1u);
+    EXPECT_EQ(Access::lastKfId(engine), kf1_id);
+    EXPECT_EQ(Access::framesSinceKf(engine), 7u);
+
+    // Matching the current warp_epoch succeeds cleanly and resets frames_since_kf_.
+    EXPECT_TRUE(Access::insertKf(engine, f_stale, engine.map().warp_epoch));
+    EXPECT_EQ(engine.map().numKeyframes(), 2u);
+    EXPECT_NE(Access::lastKfId(engine), kf1_id);
+    EXPECT_EQ(Access::framesSinceKf(engine), 0u);
+}
+
+TEST(SlamNativeEngine, WorkerExceptionsSurfaceCleanlyAndNeuralFailureIsNonFatal) {
+    using Access = lfs::slam::engine::SlamEngineTestAccess;
+    const Calibration cal = makePinhole(640, 480, 500.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // 1. Mapper worker exception wakes waiters without std::terminate and surfaces cleanly.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = false;
+        cfg.final_global_ba_budget_seconds = 0.0;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+        Access::setMapperFaultHook(engine, []() { throw std::runtime_error("injected mapper fault"); });
+
+        FrameData f;
+        f.frame_id = 0;
+        f.timestamp = 0.0;
+        bool threw = false;
+        try {
+            Access::insertKf(engine, f);
+            (void)engine.finish();
+        } catch (const std::runtime_error& e) {
+            threw = (std::string_view(e.what()).find("injected mapper fault") != std::string_view::npos);
+        }
+        EXPECT_TRUE(threw);
+    }
+
+    // 2. Loop worker exception wakes waiters without std::terminate and surfaces in finish().
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = true;
+        cfg.deterministic_ordered_mapping = false;
+        cfg.final_global_ba_budget_seconds = 0.0;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+        Access::setLoopFaultHook(engine, []() { throw std::runtime_error("injected loop fault"); });
+        Access::enqueueLoopKf(engine, 1);
+
+        bool threw = false;
+        try {
+            (void)engine.finish();
+        } catch (const std::runtime_error& e) {
+            threw = (std::string_view(e.what()).find("injected loop fault") != std::string_view::npos);
+        }
+        EXPECT_TRUE(threw);
+    }
+
+    // 3. Optional neural callback exceptions are non-fatal and must not disrupt geometric SLAM.
+    {
+        EngineConfig cfg;
+        cfg.enable_loop_closure = false;
+        cfg.deterministic_ordered_mapping = false;
+        cfg.final_global_ba_budget_seconds = 0.0;
+        std::stop_source stop;
+        SlamEngine engine(cam, cfg, stop.get_token());
+        std::atomic<size_t> neural_calls{0};
+        engine.setNeuralPlaceCallback([&](uint64_t, bool, SlamEngine::NeuralPriorOutput&) -> bool {
+            neural_calls.fetch_add(1, std::memory_order_relaxed);
+            throw std::runtime_error("simulated optional neural failure");
+        });
+
+        for (uint64_t fid = 0; fid < 12; ++fid) {
+            FrameData f;
+            f.frame_id = fid;
+            f.timestamp = double(fid) * 0.1;
+            f.pose_cw = SE3(Eigen::Matrix3d::Identity(), Eigen::Vector3d(-0.1 * double(fid), 0.0, 0.0));
+            EXPECT_NO_THROW(Access::insertKf(engine, f));
+        }
+        EXPECT_NO_THROW(engine.drainMapping());
+        EXPECT_NO_THROW((void)engine.finish());
+        EXPECT_EQ(engine.map().numKeyframes(), 12u);
+        EXPECT_EQ(neural_calls.load(), 12u);
+    }
+}
+
+TEST(SlamInitializer, SharpnessPreferencePromotesSharpStartAndGuardsCommitBlur) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    const Calibration cal = makePinhole(640, 480, 520.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Rich 3D scene (~220 visible points) so both min_obs (>=100) and commit guard (>=140 pts) trigger cleanly.
+    struct SynthLm {
+        Eigen::Vector3d pos;
+        QuantizedDesc desc;
+    };
+    std::vector<SynthLm> scene;
+    uint64_t rng = 0x51A7F00D12345678ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+    };
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -8; ix <= 8; ++ix) {
+            SynthLm lm;
+            const double z = 3.2 + double((std::abs(ix * 11 + iy * 17)) % 7) * 0.65;
+            lm.pos = Eigen::Vector3d(double(ix) * 0.22, double(iy) * 0.20, z);
+            std::array<float, kRootSiftDim> raw{};
+            float sum_sq = 0.0f;
+            for (size_t d = 0; d < kRootSiftDim; ++d) {
+                raw[d] = float(next_u32() & 0xFFFFu) + 1.0f;
+                sum_sq += raw[d] * raw[d];
+            }
+            const float inv_n = 1.0f / std::sqrt(sum_sq);
+            for (size_t d = 0; d < kRootSiftDim; ++d) {
+                lm.desc[d] = static_cast<uint8_t>(
+                    std::clamp(int(std::lround(raw[d] * inv_n * float(kRootSiftQuantScale))), 0, 255));
+            }
+            scene.push_back(lm);
+        }
+    }
+
+    auto make_frame = [&](uint64_t fid, double ts, const SE3& pose_cw, float sharpness) {
+        FrameData f;
+        f.frame_id = fid;
+        f.timestamp = ts;
+        f.source_local_timestamp = ts;
+        f.sharpness = sharpness;
+        for (size_t i = 0; i < scene.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, pose_cw * scene[i].pos, uv, true, 6.0))
+                continue;
+            const auto b = cam.unprojectSensor(0, uv);
+            if (!b)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *b;
+            obs.rig_dir = *b;
+            obs.octave = 0;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            obs.physical_group = uint32_t(f.observations.size());
+            obs.raw_index = uint32_t(f.observations.size());
+            f.observations.push_back(obs);
+            f.descriptors.insert(f.descriptors.end(), scene[i].desc.begin(), scene[i].desc.end());
+        }
+        f.landmark_ids.assign(f.observations.size(), 0);
+        f.grids[0].build(f.observations, 0, cal.width, cal.height);
+        return f;
+    };
+
+    // 1. Blurry start frames (0..2) followed by a sharp frame (3) while stationary must promote frame 3 as KF 1.
+    {
+        Initializer init(cam);
+        for (uint64_t fid = 0; fid < 3; ++fid) {
+            SE3 p;
+            p.t = Eigen::Vector3d(-0.002 * double(fid), 0.0, 0.0);
+            const auto r = init.tryInitialize(make_frame(fid, double(fid) / 30.0, p, 20.0f));
+            EXPECT_FALSE(r.initialized);
+        }
+        EXPECT_EQ(init.referenceFrame().frame_id, 0u);
+
+        SE3 p_sharp_start;
+        p_sharp_start.t = Eigen::Vector3d(-0.006, 0.0, 0.0);
+        const auto r_prom = init.tryInitialize(make_frame(3, 3.0 / 30.0, p_sharp_start, 120.0f));
+        EXPECT_FALSE(r_prom.initialized);
+        EXPECT_EQ(r_prom.status, InitStatus::RefPromotedSharper);
+        EXPECT_EQ(r_prom.sharp_promotions, 1u);
+        EXPECT_EQ(init.referenceFrame().frame_id, 3u);
+
+        InitResult committed;
+        for (uint64_t fid = 4; fid < 24 && !committed.initialized; ++fid) {
+            SE3 p;
+            p.t = Eigen::Vector3d(-0.006 - 0.08 * double(fid - 3), 0.005 * double(fid - 3), 0.0);
+            committed = init.tryInitialize(make_frame(fid, double(fid) / 30.0, p, 120.0f));
+        }
+        ASSERT_TRUE(committed.initialized);
+        EXPECT_EQ(committed.status, InitStatus::Initialized);
+        EXPECT_EQ(committed.ref_frame.frame_id, 3u);
+    }
+
+    // 2. When frame 0 is already sharp, initialization incurs zero latency penalty vs unset sharpness (-1).
+    uint64_t commit_frame_unset = 0;
+    uint64_t commit_frame_sharp = 0;
+    {
+        Initializer init_unset(cam);
+        Initializer init_sharp(cam);
+        for (uint64_t fid = 0; fid < 24; ++fid) {
+            SE3 p;
+            p.t = Eigen::Vector3d(-0.08 * double(fid), 0.005 * double(fid), 0.0);
+            if (commit_frame_unset == 0) {
+                const auto r = init_unset.tryInitialize(make_frame(fid, double(fid) / 30.0, p, -1.0f));
+                if (r.initialized)
+                    commit_frame_unset = fid;
+            }
+            if (commit_frame_sharp == 0) {
+                const auto r = init_sharp.tryInitialize(make_frame(fid, double(fid) / 30.0, p, 120.0f));
+                if (r.initialized) {
+                    commit_frame_sharp = fid;
+                    EXPECT_EQ(r.sharp_promotions, 0u);
+                    EXPECT_EQ(r.ref_frame.frame_id, 0u);
+                }
+            }
+        }
+        ASSERT_GT(commit_frame_unset, 0u);
+        EXPECT_EQ(commit_frame_sharp, commit_frame_unset);
+    }
+
+    // 3. Transient blur dip on the committing frame defers KF 2 by 1 frame to lock the sharper follow-up frame.
+    {
+        Initializer init(cam);
+        bool saw_wait_sharp_commit = false;
+        uint64_t committed_fid = 0;
+        for (uint64_t fid = 0; fid < 24; ++fid) {
+            SE3 p;
+            p.t = Eigen::Vector3d(-0.08 * double(fid), 0.005 * double(fid), 0.0);
+            const float sharp = (fid == commit_frame_sharp) ? 50.0f : 120.0f;
+            const auto r = init.tryInitialize(make_frame(fid, double(fid) / 30.0, p, sharp));
+            if (r.status == InitStatus::WaitingForSharperCommit)
+                saw_wait_sharp_commit = true;
+            if (r.initialized) {
+                committed_fid = fid;
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_wait_sharp_commit);
+        EXPECT_EQ(committed_fid, commit_frame_sharp + 1);
+    }
+}
+
+TEST(SlamVideoExtract, WorkerPlanCapsConcurrentDecodersAndSpreadsLargeClipSets) {
+    using lfs::slam::nativeVideoExtractStartGroup;
+    using lfs::slam::NativeVideoExtractWorkerPlan;
+    using lfs::slam::planNativeVideoExtractWorkers;
+
+    // Empty inputs produce zero workers.
+    {
+        const auto plan = planNativeVideoExtractWorkers(0, 10, 100, 16, 0);
+        EXPECT_EQ(plan.num_hw_workers, 0u);
+        EXPECT_EQ(plan.num_cpu_helpers, 0u);
+    }
+    {
+        const auto plan = planNativeVideoExtractWorkers(4, 0, 0, 16, 0);
+        EXPECT_EQ(plan.num_hw_workers, 0u);
+        EXPECT_EQ(plan.num_cpu_helpers, 0u);
+    }
+
+    // Small 1..4 clip captures preserve existing concurrency bounds.
+    EXPECT_EQ(planNativeVideoExtractWorkers(1, 1, 16, 16, 0).num_hw_workers, 1u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(1, 8, 256, 16, 0).num_hw_workers, 2u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(2, 8, 256, 16, 0).num_hw_workers, 2u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(3, 8, 256, 16, 0).num_hw_workers, 3u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(4, 8, 256, 16, 0).num_hw_workers, 4u);
+
+    // Large 88-clip capture caps hardware decode workers at kMaxHwDecodeWorkers (4)
+    // and keeps spare CPU cores available for controlled software helpers instead of underflowing.
+    {
+        const auto plan = planNativeVideoExtractWorkers(88, 650, 20675, 16, 2);
+        EXPECT_EQ(plan.num_hw_workers, NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers);
+        EXPECT_EQ(plan.num_cpu_helpers, 1u);
+        EXPECT_GE(plan.cpu_threads_each, 4);
+        EXPECT_LE(plan.cpu_threads_each, 12);
+    }
+    {
+        const auto plan = planNativeVideoExtractWorkers(88, 650, 20675, 32, 2);
+        EXPECT_EQ(plan.num_hw_workers, NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers);
+        EXPECT_EQ(plan.num_cpu_helpers, 2u);
+        EXPECT_GE(plan.cpu_threads_each, 4);
+        EXPECT_LE(plan.cpu_threads_each, 12);
+    }
+    // Never spawn more workers than chunks even on many clips.
+    EXPECT_EQ(planNativeVideoExtractWorkers(88, 3, 30, 16, 0).num_hw_workers, 3u);
+
+    // Starting groups spread evenly across 88 clips with non-colliding CPU helper offsets.
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 4, 88), 0u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 4, 88), 22u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(2, 4, 88), 44u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(3, 4, 88), 66u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 88, 11), 11u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 88, 11), 55u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 1), 0u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 1), 0u);
+}
+
+TEST(SubmapMerge, SummarizeMergedBaBudgetExhaustedOnlyWarnsWhenRefinementCutShort) {
+    using lfs::slam::MergedBaPassOutcome;
+    using lfs::slam::summarizeMergedBaBudgetExhausted;
+
+    const MergedBaPassOutcome not_run{};
+    const MergedBaPassOutcome converged{.ran = true, .budget_exhausted = false, .skipped_for_budget = false};
+    const MergedBaPassOutcome exhausted{.ran = true, .budget_exhausted = true, .skipped_for_budget = false};
+    const MergedBaPassOutcome skipped{.ran = false, .budget_exhausted = false, .skipped_for_budget = true};
+
+    // Pass 1 hits its 35% sub-budget slice, but Passes 2 & 3 (or Pass 2 alone) converge cleanly:
+    // must NOT raise a false-positive time-limit warning.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, converged, false, false));
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, not_run, false, false));
+
+    // Pass 1 hits its slice and no later BA pass runs: refinement WAS left incomplete.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, not_run, not_run, false, false));
+
+    // Pass 2 hits its budget and Pass 3 does not run, or Pass 3 itself hits budget: warn.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, exhausted, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, exhausted, false, false));
+
+    // Any required enrichment or follow-up BA/retry skipped because budget ran out: warn,
+    // even if earlier passes finished within their slices or never ran (e.g. 0.30 s total budget
+    // where Pass 1 and Pass 2 slices both fall below the 0.2 s solver minimum).
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, not_run, true, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, skipped, converged, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, skipped, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(not_run, skipped, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(skipped, skipped, not_run, false, false));
+
+    // Disabled / zero-budget runs (nothing ran, nothing skipped for budget): do not warn.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(not_run, not_run, not_run, false, false));
+
+    // User cancellation never reports a time-limit warning even if a pass flagged exhaustion.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, skipped, not_run, true, true));
+}
+
+TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    std::mt19937_64 rng(424242);
+    std::uniform_real_distribution<double> ux(-3.2, 5.2);
+    std::uniform_real_distribution<double> uy(-2.0, 2.0);
+    std::uniform_real_distribution<double> uz(4.5, 9.5);
+    std::vector<Eigen::Vector3d> true_pts;
+    true_pts.reserve(120);
+    for (size_t i = 0; i < 120; ++i)
+        true_pts.emplace_back(ux(rng), uy(rng), uz(rng));
+    const auto descs = makeDistinctDescriptors(true_pts.size(), 998877);
+
+    std::vector<SE3> all_poses;
+    for (int k = 0; k < 9; ++k) {
+        const double x = double(k) * 0.45;
+        const double yaw = -0.05 * double(k - 4);
+        const Eigen::Matrix3d R_wc = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        const Eigen::Vector3d center(x, 0.1 * std::sin(double(k)), 0.0);
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        all_poses.push_back(SE3{R_cw, -(R_cw * center)});
+    }
+    const std::vector<SE3> poses_a(all_poses.begin(), all_poses.begin() + 5);
+    const std::vector<SE3> poses_b(all_poses.begin() + 3, all_poses.end());
+
+    Sim3 S_sub1_from_world;
+    S_sub1_from_world.s = 1.45;
+    S_sub1_from_world.R = Eigen::AngleAxisd(
+                              22.0 * std::numbers::pi / 180.0,
+                              Eigen::Vector3d(0.3, 0.8, -0.4).normalized())
+                              .toRotationMatrix();
+    S_sub1_from_world.t = Eigen::Vector3d(1.8, -0.9, 2.3);
+
+    auto run_with_budget = [&](const double budget_s) {
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(buildSyntheticSubmap(0, cam, poses_a, true_pts, descs, Sim3{}, 0.15, 101));
+        submaps.push_back(buildSyntheticSubmap(1, cam, poses_b, true_pts, descs, S_sub1_from_world, 0.15, 202));
+
+        SlamMap merged_map;
+        CameraModel merged_cam = cam;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = false;
+        mopts.min_inliers = 12;
+        mopts.run_global_ba = true;
+        mopts.global_ba_budget_seconds = budget_s;
+        return mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+    };
+
+    // Positive enabled budgets <= 0.25 s and 0.30 s: Pass 1 and Pass 2 slices fall below the
+    // 0.2 s solver minimum (or enrichment <= 0.25 s threshold) and are skipped for budget ->
+    // must report ba_budget_exhausted = true.
+    for (const double tiny_budget : {0.20, 0.25, 0.30}) {
+        const auto rep_tiny = run_with_budget(tiny_budget);
+        EXPECT_EQ(rep_tiny.submaps_merged, 2u) << "budget=" << tiny_budget;
+        EXPECT_TRUE(rep_tiny.ba_budget_exhausted) << "budget=" << tiny_budget;
+    }
+
+    // 0.0 s disabled budget: BA is intentionally off -> must NOT report ba_budget_exhausted.
+    const auto rep_disabled = run_with_budget(0.0);
+    EXPECT_EQ(rep_disabled.submaps_merged, 2u);
+    EXPECT_FALSE(rep_disabled.ba_applied);
+    EXPECT_FALSE(rep_disabled.ba_budget_exhausted);
+}
+
+TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {
+    auto encodeVarint = [](std::string& out, uint64_t v) {
+        while (v >= 0x80u) {
+            out.push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+            v >>= 7;
+        }
+        out.push_back(static_cast<char>(v));
+    };
+    auto appendTag = [&](std::string& out, unsigned num, unsigned wire) {
+        encodeVarint(out, (uint64_t(num) << 3) | uint64_t(wire));
+    };
+    auto appendVarintField = [&](std::string& out, unsigned num, uint64_t v) {
+        appendTag(out, num, 0);
+        encodeVarint(out, v);
+    };
+    auto appendFloatField = [&](std::string& out, unsigned num, float v) {
+        appendTag(out, num, 5);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendDoubleField = [&](std::string& out, unsigned num, double v) {
+        appendTag(out, num, 1);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendBytesField = [&](std::string& out, unsigned num, const std::string& bytes) {
+        appendTag(out, num, 2);
+        encodeVarint(out, bytes.size());
+        out.append(bytes);
+    };
+    auto makeQuatMsg = [&](float w, float x, float y, float z, bool omit_zeros) {
+        std::string m;
+        if (!omit_zeros || w != 0.0f)
+            appendFloatField(m, 1, w);
+        if (!omit_zeros || x != 0.0f)
+            appendFloatField(m, 2, x);
+        if (!omit_zeros || y != 0.0f)
+            appendFloatField(m, 3, y);
+        if (!omit_zeros || z != 0.0f)
+            appendFloatField(m, 4, z);
+        return m;
+    };
+    auto makeDewarpProfile = [&](bool oq102_zero_tan, float fx, float cx) {
+        std::string dp;
+        appendFloatField(dp, 1, fx);
+        appendFloatField(dp, 2, fx);
+        appendFloatField(dp, 3, cx);
+        appendFloatField(dp, 4, cx);
+        appendFloatField(dp, 5, 0.06f);
+        appendFloatField(dp, 6, -0.01f);
+        appendFloatField(dp, 7, 0.005f);
+        appendFloatField(dp, 8, -0.004f);
+        appendFloatField(dp, 15, 0.0007f);
+        appendFloatField(dp, 10, 3840.0f);
+        appendFloatField(dp, 11, 3840.0f);
+        appendFloatField(dp, 24, 8.0f);
+        appendFloatField(dp, 20, -0.0004f);
+        appendFloatField(dp, 20, 0.0003f);
+        if (oq102_zero_tan) {
+            appendFloatField(dp, 27, 0.0f);
+            appendFloatField(dp, 27, 0.0f);
+        } else {
+            appendFloatField(dp, 27, -0.0004f);
+            appendFloatField(dp, 27, 0.0003f);
+        }
+        // Identity quaternion with proto3 omitted zeros must still parse as present.
+        appendBytesField(dp, 28, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, /*omit_zeros=*/true));
+        return dp;
+    };
+    auto makeGpsMsg = [&](double lat_deg, double lon_deg, double alt_m) {
+        std::string ll;
+        appendDoubleField(ll, 2, lat_deg);
+        appendDoubleField(ll, 3, lon_deg);
+        std::string g;
+        appendBytesField(g, 1, ll);
+        appendVarintField(g, 2, static_cast<uint64_t>(std::llround(alt_m * 1000.0)));
+        return g;
+    };
+
+    // 1. Synthetic Osmo 360 v1 (dvtm_oq101.proto): 1000 Hz frame.3.2.1 attitude + 50 Hz cam.10 accel + GPS.
+    constexpr double kOmegaZ = 0.6; // rad/s around IMU +Z
+    constexpr double kLat0 = 35.0116;
+    constexpr double kLon0 = 135.7681;
+    std::vector<std::string> oq101_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_pkts;
+    for (int f = 0; f < 10; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(false, 1042.0f, 1918.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(false, 1048.0f, 1918.0f));
+            std::string st;
+            appendBytesField(st, 6, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f); // Upright in DJI NED IMU frame -> -1g on Z
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0001 * double(f), kLon0, 50.0 + double(f)));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_raw.size(); ++i)
+        oq101_pkts.push_back({double(i) * 0.02, oq101_raw[i]});
+
+    const auto parsed_v1 = osmo::parse(oq101_raw.front(), 3);
+    EXPECT_EQ(parsed_v1.schema, "dvtm_oq101.proto");
+    EXPECT_EQ(parsed_v1.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v1.dewarp_profiles[0].cam_extri_q.present);
+
+    const auto tel_v1 = osmo::parse_telemetry_packets(oq101_pkts, 3);
+    ASSERT_TRUE(tel_v1.has_value());
+    EXPECT_TRUE(tel_v1->has_attitude_imu);
+    EXPECT_FALSE(tel_v1->has_raw_imu);
+    ASSERT_GE(tel_v1->imu.size(), 180u);
+    EXPECT_NEAR(tel_v1->imu[50].gyro_radps[2], kOmegaZ, 0.01);
+    EXPECT_NEAR(tel_v1->imu[50].accel_mps2[2], -9.80665, 1e-3);
+    ASSERT_EQ(tel_v1->gps.size(), 10u);
+
+    // OQ101 alternating-drop regression: when every second 20 ms packet is missing (40 ms spans),
+    // the attitude fallback must honor the clip header's nominal 1000 Hz rate, avoid stretching
+    // within-batch dt to 2 ms, and avoid finite-differencing across dropped-packet gaps.
+    std::vector<std::string> oq101_alt_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_alt_pkts;
+    for (int f = 0; f < 20; f += 2) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_alt_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_alt_raw.size(); ++i)
+        oq101_alt_pkts.push_back({double(i * 2) * 0.02, oq101_alt_raw[i]});
+    const auto tel_v1_alt = osmo::parse_telemetry_packets(oq101_alt_pkts, 3);
+    ASSERT_TRUE(tel_v1_alt.has_value());
+    EXPECT_TRUE(tel_v1_alt->has_attitude_imu);
+    EXPECT_NEAR(tel_v1_alt->imu_rate_hz, 1000.0, 1.0);
+    EXPECT_EQ(tel_v1_alt->imu.size(), 190u); // 10 packets x 19 within-batch diffs, 0 cross-gap diffs
+    for (const auto& s : tel_v1_alt->imu) {
+        EXPECT_NEAR(s.gyro_radps[2], kOmegaZ, 0.02);
+    }
+
+    // 2. Synthetic Osmo 360 II (dvtm_OQ102.proto): dewarp in stream.5, p!=0 & tangent_coeff==0, raw 1000 Hz frame.3.5 IMU.
+    std::vector<std::string> oq102_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq102_pkts;
+    for (int f = 0; f < 6; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_OQ102.proto");
+            appendBytesField(head, 10, "Osmo 360 II");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 8, imu_hz);
+            std::string fps_m;
+            appendFloatField(fps_m, 1, 29.97f);
+            appendBytesField(clip, 9, fps_m);
+            std::string dim_m;
+            appendVarintField(dim_m, 1, 3840);
+            appendVarintField(dim_m, 2, 3840);
+            appendBytesField(clip, 12, dim_m);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(true, 1055.8f, 1917.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(true, 1056.1f, 1921.4f));
+            std::string st;
+            appendBytesField(st, 5, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        std::string cam;
+        appendBytesField(cam, 22, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        appendBytesField(cam, 23, acc_msg);
+
+        std::string raw_imu;
+        appendVarintField(raw_imu, 1, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 2, -0.20f);
+            appendFloatField(s, 3, 0.30f);
+            appendFloatField(s, 4, 0.0f);
+            appendFloatField(s, 5, 0.0f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        std::string sensor;
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0002 * double(f), kLon0 + 0.0001 * double(f), 55.0));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq102_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq102_raw.size(); ++i)
+        oq102_pkts.push_back({double(i) * 0.033, oq102_raw[i]});
+
+    const auto parsed_v2 = osmo::parse(oq102_raw.front(), 3);
+    EXPECT_EQ(parsed_v2.schema, "dvtm_OQ102.proto");
+    EXPECT_EQ(parsed_v2.product, "Osmo 360 II");
+    EXPECT_EQ(parsed_v2.imu_sampling_rate_hz, 1000u);
+    EXPECT_EQ(parsed_v2.sensor_width, 3840u);
+    ASSERT_EQ(parsed_v2.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v2.dewarp_profiles[0].cam_extri_q.present);
+
+    RecordingMetadata meta_v2;
+    meta_v2.dji_osmo.push_back(parsed_v2);
+    const auto profiles_v2 = recordingLensProfiles(meta_v2);
+    ASSERT_EQ(profiles_v2.size(), 2u);
+    EXPECT_TRUE(profiles_v2[0].supported);
+    EXPECT_TRUE(profiles_v2[1].supported);
+    EXPECT_NEAR(profiles_v2[0].calibration.theta_tangential[0], -0.0004, 1e-6);
+
+    const auto tel_v2 = osmo::parse_telemetry_packets(oq102_pkts, 3);
+    ASSERT_TRUE(tel_v2.has_value());
+    EXPECT_TRUE(tel_v2->has_raw_imu);
+    ASSERT_EQ(tel_v2->imu.size(), 198u);
+    // Forward batch timestamping: frame.3.5.1 is sample 0 of each 33 ms batch (not end of batch).
+    EXPECT_NEAR(tel_v2->imu.front().time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[1].time_s, 0.001, 1e-6);
+    EXPECT_NEAR(tel_v2->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2->imu.back().time_s, 5.0 * 0.033 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2->imu[50].gyro_radps[0], 0.10, 1e-4);
+    EXPECT_NEAR(tel_v2->imu[50].accel_mps2[2], -9.80665, 1e-3);
+
+    // Dropped batch gap preservation: removing packet 2 (66 ms gap) must keep nominal 1 ms sample dt
+    // in packet 1 instead of stretching its 33 samples across 66 ms.
+    std::vector<osmo::OsmoTelemetryPacket> gapped_pkts;
+    for (size_t i = 0; i < oq102_pkts.size(); ++i) {
+        if (i != 2)
+            gapped_pkts.push_back(oq102_pkts[i]);
+    }
+    const auto tel_v2_gapped = osmo::parse_telemetry_packets(gapped_pkts, 3);
+    ASSERT_TRUE(tel_v2_gapped.has_value());
+    ASSERT_EQ(tel_v2_gapped->imu.size(), 165u);
+    EXPECT_NEAR(tel_v2_gapped->imu[33].time_s, 0.033, 1e-6);
+    EXPECT_NEAR(tel_v2_gapped->imu[65].time_s, 0.033 + 0.032, 1e-5); // preserves 33 ms gap before 0.099
+    // Repeated dropped batches (100% of inter-batch spans are 66 ms = 2 ms/sample)
+    // must still honor the clip header's nominal 1000 Hz imu_sampling_rate_hz and preserve gaps.
+    std::string pkt6;
+    {
+        std::string fh, raw_imu, sensor, frame;
+        appendVarintField(fh, 1, 7u);
+        appendVarintField(fh, 2, 2'000'000ULL + 6ULL * 33'000ULL);
+        appendVarintField(raw_imu, 1, 2'000'000ULL + 6ULL * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt6, 3, frame);
+    }
+    const std::vector<osmo::OsmoTelemetryPacket> repeated_gap_pkts = {
+        oq102_pkts[0],
+        oq102_pkts[2],
+        oq102_pkts[4],
+        {6.0 * 0.033, pkt6}};
+    const auto tel_v2_rep = osmo::parse_telemetry_packets(repeated_gap_pkts, 3);
+    ASSERT_TRUE(tel_v2_rep.has_value());
+    ASSERT_EQ(tel_v2_rep->imu.size(), 132u);
+    EXPECT_NEAR(tel_v2_rep->imu[0].time_s, 0.0, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[32].time_s, 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[33].time_s, 0.066, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[65].time_s, 0.066 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[66].time_s, 0.132, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[98].time_s, 0.132 + 0.032, 1e-5);
+    EXPECT_NEAR(tel_v2_rep->imu[99].time_s, 0.198, 1e-6);
+    EXPECT_NEAR(tel_v2_rep->imu[131].time_s, 0.198 + 0.032, 1e-5);
+
+    // 3. CaptureMotion builds calibrated IMU (with exact master vs slave R_cam0_imu) and shared-origin GPS.
+    RecordingMetadata meta_v1;
+    meta_v1.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v1);
+    meta_v2.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v2);
+
+    rig::RigFrontendOptions slave_rig;
+    slave_rig.cameras[0].provenance = "clip.osv#CAM3.native_refine_slave";
+    CaptureMotion cm_slave(/*enabled=*/true, &meta_v1, &slave_rig);
+    const auto fm_slave = cm_slave.frame(0.10);
+    ASSERT_NE(fm_slave.source, nullptr);
+    EXPECT_TRUE(fm_slave.source->has_calibrated_accel);
+    EXPECT_TRUE(cm_slave.hasGpsTrack());
+    ASSERT_TRUE(fm_slave.position_enu.has_value());
+    EXPECT_GT(fm_slave.position_enu->y(), 40.0); // Moved north
+    // Slave lens: +X_cam = -Y_imu, +Y_cam = +Z_imu, +Z_cam = -X_imu.
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(0, 1), -1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(2, 0), -1.0, 1e-9);
+    const auto up_slave = cm_slave.imageUp(0.15);
+    ASSERT_TRUE(up_slave.has_value());
+    EXPECT_NEAR(up_slave->y(), -1.0, 0.05); // Upright specific force maps to -Y_cam (image up)
+
+    // Multi-clip reset onto Osmo 360 II with slave cam0 (stream 0) preserves clip-0 GPS origin
+    // and applies Osmo 360 II's 180-deg-yawed IMU mounting (+X_cam = +Y_imu, +Y_cam = +Z_imu, +Z_cam = +X_imu).
+    rig::RigFrontendOptions oq102_slave_rig;
+    oq102_slave_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_slave";
+    cm_slave.resetForClip(10.0, &meta_v2, &oq102_slave_rig);
+    const auto fm_oq102 = cm_slave.frame(10.10);
+    ASSERT_NE(fm_oq102.source, nullptr);
+    EXPECT_TRUE(fm_oq102.source->has_calibrated_accel);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(2, 0), 1.0, 1e-9);
+    ASSERT_TRUE(fm_oq102.position_enu.has_value());
+    EXPECT_GT(fm_oq102.position_enu->x(), 10.0); // Moved east relative to shared Clip 0 origin
+
+    // Master-labeled cam0 on Osmo 360 II must KEEP stream 0's physical (+Y_imu, +Z_imu, +X_imu) mounting
+    // regardless of rig self-calibration's master/slave profile assignment.
+    rig::RigFrontendOptions oq102_master_rig;
+    oq102_master_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_master";
+    cm_slave.resetForClip(20.0, &meta_v2, &oq102_master_rig);
+    const auto fm_oq102_m = cm_slave.frame(20.10);
+    ASSERT_NE(fm_oq102_m.source, nullptr);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(2, 0), 1.0, 1e-9);
 }

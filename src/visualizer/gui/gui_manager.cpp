@@ -1641,7 +1641,8 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::optional<ProjectedWorldPoint> projectWorldPointToPanel(
             const VulkanGuidePanelTarget& panel,
             const RenderSettings& settings,
-            const glm::vec3& world) {
+            const glm::vec3& world,
+            const bool allow_outside_panel = false) {
             const auto& camera = panel.camera_override;
             const bool orthographic = !camera && settings.orthographic;
             const glm::mat3 rotation = camera ? camera->rotation : panel.viewport->getRotationMatrix();
@@ -1678,10 +1679,12 @@ namespace lfs::vis::gui {
             const glm::vec2 screen = renderToPanelScreen(panel, proj);
             if (!std::isfinite(screen.x) || !std::isfinite(screen.y))
                 return std::nullopt;
-            const glm::vec2 pmin = panel.pos - glm::vec2(32.0f);
-            const glm::vec2 pmax = panel.pos + panel.size + glm::vec2(32.0f);
-            if (screen.x < pmin.x || screen.y < pmin.y || screen.x > pmax.x || screen.y > pmax.y)
-                return std::nullopt;
+            if (!allow_outside_panel) {
+                const glm::vec2 pmin = panel.pos - glm::vec2(32.0f);
+                const glm::vec2 pmax = panel.pos + panel.size + glm::vec2(32.0f);
+                if (screen.x < pmin.x || screen.y < pmin.y || screen.x > pmax.x || screen.y > pmax.y)
+                    return std::nullopt;
+            }
             // Orthographic depth keeps its sign for depth-aware overlays.
             return ProjectedWorldPoint{.screen = screen, .depth = orthographic ? depth : std::max(depth, 1e-3f)};
         }
@@ -1717,6 +1720,38 @@ namespace lfs::vis::gui {
                                    depth_aware);
         }
 
+        void appendProjectedRing(VulkanViewportPassParams& params,
+                                 const VulkanGuidePanelTarget& panel,
+                                 const RenderSettings& settings,
+                                 const glm::vec3& world,
+                                 const float radius,
+                                 const float thickness,
+                                 const glm::vec4& color,
+                                 const bool depth_aware = true) {
+            const auto p = projectWorldPointToPanel(panel, settings, world);
+            if (!p || radius <= 0.0f || thickness <= 0.0f || color.a <= 0.0f)
+                return;
+            if (p->screen.x < panel.pos.x || p->screen.y < panel.pos.y ||
+                p->screen.x > panel.pos.x + panel.size.x || p->screen.y > panel.pos.y + panel.size.y) {
+                return;
+            }
+            const float extent = radius + thickness * 0.5f + 2.0f;
+            const float d = depth_aware ? p->depth : 0.0f;
+            appendShapeOverlayQuad(params.shape_overlay_triangles,
+                                   params.viewport_pos,
+                                   params.viewport_size,
+                                   p->screen + glm::vec2(-extent, -extent),
+                                   p->screen + glm::vec2(extent, -extent),
+                                   p->screen + glm::vec2(extent, extent),
+                                   p->screen + glm::vec2(-extent, extent),
+                                   p->screen,
+                                   p->screen,
+                                   color,
+                                   {2.0f, thickness, radius, 1.0f},
+                                   d, d, d, d,
+                                   depth_aware);
+        }
+
         void appendProjectedFilledTriangle(VulkanViewportPassParams& params,
                                            const VulkanGuidePanelTarget& panel,
                                            const RenderSettings& settings,
@@ -1727,18 +1762,132 @@ namespace lfs::vis::gui {
                                            const glm::vec4& color_b,
                                            const glm::vec4& color_c,
                                            const bool depth_aware = true) {
-            const auto pa = projectWorldPointToPanel(panel, settings, wa);
-            const auto pb = projectWorldPointToPanel(panel, settings, wb);
-            const auto pc = projectWorldPointToPanel(panel, settings, wc);
-            if (!pa || !pb || !pc)
-                return;
+            const auto& camera = panel.camera_override;
+            const bool is_equirect = camera ? camera->equirectangular : settings.equirectangular;
+            const bool orthographic = !camera && settings.orthographic;
+            const glm::mat3 rotation = camera ? camera->rotation : panel.viewport->getRotationMatrix();
+            const glm::vec3 translation = camera ? camera->translation : panel.viewport->getTranslation();
+            const glm::mat3 rot_t = glm::transpose(rotation);
+
+            struct WorldVert {
+                glm::vec3 world;
+                glm::vec4 color;
+                float view_depth;
+            };
+            std::array<WorldVert, 4> near_poly{};
+            size_t near_n = 0;
+            const std::array<WorldVert, 3> tri = {{
+                {wa, color_a, -(rot_t * (wa - translation)).z},
+                {wb, color_b, -(rot_t * (wb - translation)).z},
+                {wc, color_c, -(rot_t * (wc - translation)).z},
+            }};
+
+            if (!is_equirect && !orthographic) {
+                constexpr float kNearClip = 1e-2f;
+                for (size_t i = 0; i < 3; ++i) {
+                    const WorldVert& cur = tri[i];
+                    const WorldVert& nxt = tri[(i + 1) % 3];
+                    const bool cur_in = cur.view_depth >= kNearClip;
+                    const bool nxt_in = nxt.view_depth >= kNearClip;
+                    if (cur_in && near_n < near_poly.size())
+                        near_poly[near_n++] = cur;
+                    if (cur_in != nxt_in && near_n < near_poly.size()) {
+                        const float t = (kNearClip - cur.view_depth) / (nxt.view_depth - cur.view_depth);
+                        near_poly[near_n++] = {
+                            glm::mix(cur.world, nxt.world, t),
+                            glm::mix(cur.color, nxt.color, t),
+                            kNearClip,
+                        };
+                    }
+                }
+                if (near_n < 3)
+                    return;
+            } else {
+                near_poly[0] = tri[0];
+                near_poly[1] = tri[1];
+                near_poly[2] = tri[2];
+                near_n = 3;
+            }
+
+            struct ScreenVert {
+                glm::vec2 screen;
+                glm::vec4 color;
+                float depth;
+            };
+            std::array<ScreenVert, 12> poly_a{};
+            std::array<ScreenVert, 12> poly_b{};
+            size_t n = 0;
+            for (size_t i = 0; i < near_n; ++i) {
+                const auto p = projectWorldPointToPanel(panel, settings, near_poly[i].world,
+                                                        /*allow_outside_panel=*/!is_equirect);
+                if (!p)
+                    return;
+                poly_a[n++] = {p->screen, near_poly[i].color, p->depth};
+            }
+            if (is_equirect) {
+                // Skip triangles crossing the panoramic horizontal seam.
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::abs(poly_a[i].screen.x - poly_a[(i + 1) % n].screen.x) > panel.size.x * 0.5f)
+                        return;
+                }
+            } else {
+                // Sutherland-Hodgman clip against panel bounds so wide scan cones never vanish at edges.
+                const float x_min = panel.pos.x;
+                const float x_max = panel.pos.x + panel.size.x;
+                const float y_min = panel.pos.y;
+                const float y_max = panel.pos.y + panel.size.y;
+                const auto clip_plane = [&](const auto& inside, const auto& intersect) {
+                    size_t out_n = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const ScreenVert& cur = poly_a[i];
+                        const ScreenVert& nxt = poly_a[(i + 1) % n];
+                        const bool c_in = inside(cur.screen);
+                        const bool n_in = inside(nxt.screen);
+                        if (c_in && out_n < poly_b.size())
+                            poly_b[out_n++] = cur;
+                        if (c_in != n_in && out_n < poly_b.size()) {
+                            const float t = std::clamp(intersect(cur.screen, nxt.screen), 0.0f, 1.0f);
+                            poly_b[out_n++] = {
+                                glm::mix(cur.screen, nxt.screen, t),
+                                glm::mix(cur.color, nxt.color, t),
+                                glm::mix(cur.depth, nxt.depth, t),
+                            };
+                        }
+                    }
+                    n = out_n;
+                    for (size_t i = 0; i < n; ++i)
+                        poly_a[i] = poly_b[i];
+                };
+                clip_plane([&](const glm::vec2& p) { return p.x >= x_min; },
+                           [&](const glm::vec2& a, const glm::vec2& b) { return (x_min - a.x) / (b.x - a.x); });
+                if (n < 3)
+                    return;
+                clip_plane([&](const glm::vec2& p) { return p.x <= x_max; },
+                           [&](const glm::vec2& a, const glm::vec2& b) { return (x_max - a.x) / (b.x - a.x); });
+                if (n < 3)
+                    return;
+                clip_plane([&](const glm::vec2& p) { return p.y >= y_min; },
+                           [&](const glm::vec2& a, const glm::vec2& b) { return (y_min - a.y) / (b.y - a.y); });
+                if (n < 3)
+                    return;
+                clip_plane([&](const glm::vec2& p) { return p.y <= y_max; },
+                           [&](const glm::vec2& a, const glm::vec2& b) { return (y_max - a.y) / (b.y - a.y); });
+                if (n < 3)
+                    return;
+            }
+
             const glm::vec4 sp{3.0f, 1.0f, 0.0f, 1.0f};
-            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pa->screen, {}, {}, color_a, sp, depth_aware ? pa->depth : 0.0f, depth_aware);
-            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pb->screen, {}, {}, color_b, sp, depth_aware ? pb->depth : 0.0f, depth_aware);
-            appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pc->screen, {}, {}, color_c, sp, depth_aware ? pc->depth : 0.0f, depth_aware);
+            for (size_t i = 1; i + 1 < n; ++i) {
+                const ScreenVert& v0 = poly_a[0];
+                const ScreenVert& v1 = poly_a[i];
+                const ScreenVert& v2 = poly_a[i + 1];
+                appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                           v0.screen, {}, {}, v0.color, sp, depth_aware ? v0.depth : 0.0f, depth_aware);
+                appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                           v1.screen, {}, {}, v1.color, sp, depth_aware ? v1.depth : 0.0f, depth_aware);
+                appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
+                                           v2.screen, {}, {}, v2.color, sp, depth_aware ? v2.depth : 0.0f, depth_aware);
+            }
         }
 
         void appendSlamLiveOverlays(VulkanViewportPassParams& params,
@@ -1750,46 +1899,183 @@ namespace lfs::vis::gui {
                 return;
 
             const float unit = std::max(0.15f, overlay.scale_unit);
+            const float trans_alpha = std::clamp(overlay.transition_alpha, 0.0f, 1.0f);
 
-            // 1. Glowing cyan-to-amber continuous trajectory ribbon.
-            size_t total_segs = 0;
-            if (overlay.options.show_trajectory_ribbon) {
-                for (const auto& seg : overlay.trajectory_segments) {
-                    if (seg.size() >= 2)
+            // 1. Adaptive trajectory ribbon: short fixed-length bright leading head + quieter thin
+            //    historical trail (~1.4 px, no glow overdraw), amber-dashed trouble stretches,
+            //    faint dotted tracking-gap bridges, and legend hover emphasis.
+            if (overlay.options.show_trajectory_ribbon && !overlay.trajectory_segments.empty()) {
+                size_t total_segs = 0;
+                size_t last_non_gap_poly = overlay.trajectory_segments.size();
+                for (size_t poly_idx = 0; poly_idx < overlay.trajectory_segments.size(); ++poly_idx) {
+                    const auto& seg = overlay.trajectory_segments[poly_idx];
+                    const bool is_gap = poly_idx < overlay.trajectory_segment_meta.size() &&
+                                        overlay.trajectory_segment_meta[poly_idx].is_gap_bridge;
+                    if (!is_gap && seg.size() >= 2) {
                         total_segs += seg.size() - 1;
+                        last_non_gap_poly = poly_idx;
+                    }
                 }
-            }
-            if (total_segs > 0) {
-                size_t seg_idx = 0;
+
+                // Precompute backward arc length along the active trailing segment for a fixed-length leading head.
+                std::vector<float> tail_dist_from_end;
+                const float head_len = std::clamp(unit * 2.2f, 0.6f, 6.0f);
+                if (last_non_gap_poly < overlay.trajectory_segments.size()) {
+                    const auto& active_poly = overlay.trajectory_segments[last_non_gap_poly];
+                    if (active_poly.size() >= 2) {
+                        tail_dist_from_end.assign(active_poly.size(), 0.0f);
+                        float acc = 0.0f;
+                        for (size_t i = active_poly.size() - 1; i > 0; --i) {
+                            acc += glm::length(active_poly[i] - active_poly[i - 1]);
+                            tail_dist_from_end[i - 1] = acc;
+                        }
+                    }
+                }
+
+                const glm::vec3 kTroubleAmber(0.96f, 0.65f, 0.14f);
+                const glm::vec3 kHeadHighlight(0.72f, 0.97f, 1.00f);
+                const glm::vec3 kGapDotRgb(0.68f, 0.72f, 0.78f);
                 const float inv_total = 1.0f / static_cast<float>(std::max<size_t>(1, total_segs));
-                for (const auto& poly : overlay.trajectory_segments) {
+                size_t seg_idx = 0;
+
+                for (size_t poly_idx = 0; poly_idx < overlay.trajectory_segments.size(); ++poly_idx) {
+                    const auto& poly = overlay.trajectory_segments[poly_idx];
+                    if (poly.size() < 2)
+                        continue;
+
+                    const bool has_meta = poly_idx < overlay.trajectory_segment_meta.size();
+                    const bool is_gap = has_meta && overlay.trajectory_segment_meta[poly_idx].is_gap_bridge;
+                    const int seg_bucket = has_meta ? overlay.trajectory_segment_meta[poly_idx].color_bucket : -1;
+                    const float color_blend = has_meta ? std::clamp(overlay.trajectory_segment_meta[poly_idx].color_blend, 0.0f, 1.0f) : 1.0f;
+                    const std::optional<glm::vec3> override_rgb =
+                        has_meta ? overlay.trajectory_segment_meta[poly_idx].color
+                                 : ((poly_idx < overlay.trajectory_segment_colors.size())
+                                        ? overlay.trajectory_segment_colors[poly_idx]
+                                        : std::nullopt);
+
+                    const bool hover_active = overlay.hovered_legend_bucket.has_value();
+                    const bool hover_match = hover_active && (seg_bucket == *overlay.hovered_legend_bucket);
+                    const bool hover_dim = hover_active && !hover_match;
+
+                    if (is_gap) {
+                        const glm::vec3& a = poly.front();
+                        const glm::vec3& b = poly.back();
+                        const float edge_len = glm::length(b - a);
+                        const float dot_alpha = (hover_dim ? 0.12f : 0.36f) * trans_alpha;
+                        const int dots = std::clamp(
+                            static_cast<int>(std::round(edge_len / std::max(unit * 0.18f, 0.04f))), 2, 14);
+                        for (int d = 1; d < dots; ++d) {
+                            const float u = static_cast<float>(d) / static_cast<float>(dots);
+                            appendProjectedCircle(params, panel, settings, glm::mix(a, b, u), 1.35f,
+                                                  glm::vec4(kGapDotRgb, dot_alpha), true);
+                        }
+                        continue;
+                    }
+
+                    const bool has_edge_trouble =
+                        poly_idx < overlay.trajectory_edge_trouble.size() &&
+                        overlay.trajectory_edge_trouble[poly_idx].size() + 1 == poly.size();
+                    const bool has_trouble_flags =
+                        poly_idx < overlay.trajectory_vertex_trouble.size() &&
+                        overlay.trajectory_vertex_trouble[poly_idx].size() == poly.size();
+
                     for (size_t i = 1; i < poly.size(); ++i, ++seg_idx) {
                         const float s = static_cast<float>(seg_idx + 1) * inv_total;
-                        const float tail = std::clamp((s - 0.85f) / 0.15f, 0.0f, 1.0f);
-                        const glm::vec3 rgb(
-                            std::clamp(0.05f + 0.15f * s + 0.80f * tail, 0.0f, 1.0f),
-                            std::clamp(0.68f + 0.28f * s - 0.18f * tail, 0.0f, 1.0f),
-                            std::clamp(0.95f + 0.05f * s - 0.72f * tail, 0.0f, 1.0f));
+                        const glm::vec3 calm_rgb(
+                            std::clamp(0.10f + 0.14f * s, 0.0f, 1.0f),
+                            std::clamp(0.68f + 0.22f * s, 0.0f, 1.0f),
+                            std::clamp(0.88f + 0.10f * s, 0.0f, 1.0f));
+                        glm::vec3 rgb = override_rgb.has_value()
+                                            ? glm::mix(calm_rgb, *override_rgb, color_blend)
+                                            : calm_rgb;
+
+                        float head_w = 0.0f;
+                        if (poly_idx == last_non_gap_poly && i < tail_dist_from_end.size()) {
+                            const float dist_end = 0.5f * (tail_dist_from_end[i - 1] + tail_dist_from_end[i]);
+                            const float hu = std::clamp(1.0f - dist_end / head_len, 0.0f, 1.0f);
+                            head_w = hu * hu * (3.0f - 2.0f * hu);
+                        }
+
+                        const bool is_trouble =
+                            has_edge_trouble
+                                ? (overlay.trajectory_edge_trouble[poly_idx][i - 1] != 0)
+                                : (has_trouble_flags &&
+                                   (overlay.trajectory_vertex_trouble[poly_idx][i] != 0 ||
+                                    overlay.trajectory_vertex_trouble[poly_idx][i - 1] != 0));
+
+                        if (is_trouble) {
+                            const glm::vec3 trouble_rgb =
+                                override_rgb.has_value() ? glm::mix(rgb, kTroubleAmber, 0.50f) : kTroubleAmber;
+                            const float trouble_alpha = (hover_dim ? 0.20f : 0.92f) * trans_alpha;
+                            const float trouble_width = hover_match ? 2.6f : (hover_dim ? 1.25f : 2.0f);
+                            const glm::vec3& a = poly[i - 1];
+                            const glm::vec3& b = poly[i];
+                            const float elen = glm::length(b - a);
+                            const float cycle = std::clamp(unit * 0.26f, 0.05f, 0.90f);
+                            const int reps = std::clamp(static_cast<int>(std::ceil(elen / cycle)), 1, 8);
+                            for (int r = 0; r < reps; ++r) {
+                                const float u0 = static_cast<float>(r) / static_cast<float>(reps);
+                                const float u1 = std::min(1.0f, (static_cast<float>(r) + 0.58f) / static_cast<float>(reps));
+                                addProjectedOverlayLine(params, panel, settings, glm::mix(a, b, u0), glm::mix(a, b, u1),
+                                                        glm::vec4(trouble_rgb, trouble_alpha), trouble_width, true);
+                            }
+                            continue;
+                        }
+
+                        if (!override_rgb.has_value() && head_w > 0.01f)
+                            rgb = glm::mix(rgb, kHeadHighlight, 0.35f * head_w);
+
+                        float core_width = glm::mix(1.4f, 2.5f, head_w);
+                        float core_alpha = glm::mix(0.76f, 0.96f, head_w) * trans_alpha;
+                        float glow_alpha = (head_w > 0.05f ? 0.20f * head_w : 0.0f) * trans_alpha;
+                        float glow_width = 4.8f;
+
+                        if (hover_match) {
+                            core_width = std::max(core_width, 2.6f);
+                            core_alpha = 0.98f * trans_alpha;
+                            glow_alpha = 0.22f * trans_alpha;
+                            glow_width = 5.0f;
+                        } else if (hover_dim) {
+                            core_width = 1.15f;
+                            core_alpha *= 0.20f;
+                            glow_alpha = 0.0f;
+                        }
+
+                        if (glow_alpha > 0.01f) {
+                            addProjectedOverlayLine(params, panel, settings, poly[i - 1], poly[i],
+                                                    glm::vec4(rgb, glow_alpha), glow_width, true);
+                        }
                         addProjectedOverlayLine(params, panel, settings, poly[i - 1], poly[i],
-                                                glm::vec4(rgb, 0.22f), 5.6f, true);
-                        addProjectedOverlayLine(params, panel, settings, poly[i - 1], poly[i],
-                                                glm::vec4(rgb, 0.96f), 2.5f, true);
+                                                glm::vec4(rgb, core_alpha), core_width, true);
                     }
                 }
             }
 
-            // 2. Active tracked 3D sparse SLAM sighting rays + delicate glowing emerald landmark sparks.
+            // 2. Evidence-driven sighting rays + support-weighted glowing emerald landmarks.
             if (overlay.options.show_sighting_rays) {
-                const glm::vec4 ray_col(0.16f, 0.96f, 0.62f, 0.24f);
                 for (const auto& ray : overlay.sighting_rays) {
+                    const float sup = std::clamp(ray.support, 0.0f, 1.0f);
+                    const float alpha = (ray.tracked_association ? glm::mix(0.18f, 0.34f, sup)
+                                                                 : glm::mix(0.16f, 0.28f, sup)) *
+                                        trans_alpha;
+                    const float thick = ray.tracked_association ? 1.15f : 1.05f;
+                    const float lum = glm::mix(0.75f, 1.0f, sup);
                     addProjectedOverlayLine(params, panel, settings, ray.origin, ray.target,
-                                            ray_col, 1.05f, true);
+                                            glm::vec4(0.16f * lum, 0.96f * lum, 0.62f * lum, alpha), thick, true);
                 }
             }
             if (overlay.options.show_active_landmarks) {
                 for (const auto& lm : overlay.active_landmarks) {
-                    appendProjectedCircle(params, panel, settings, lm, 3.8f, glm::vec4(0.14f, 0.96f, 0.60f, 0.18f), true);
-                    appendProjectedCircle(params, panel, settings, lm, 1.9f, glm::vec4(0.24f, 1.00f, 0.68f, 0.92f), true);
+                    const float sup = std::clamp(lm.support, 0.0f, 1.0f);
+                    const float lum = glm::mix(0.72f, 1.0f, sup);
+                    const float halo_r = glm::mix(2.8f, 4.4f, sup);
+                    const float halo_a = glm::mix(0.12f, 0.24f, sup) * trans_alpha;
+                    const float core_r = glm::mix(1.4f, 2.2f, sup);
+                    const float core_a = glm::mix(0.55f, 0.96f, sup) * trans_alpha;
+                    appendProjectedCircle(params, panel, settings, lm.position, halo_r,
+                                          glm::vec4(0.14f * lum, 0.96f * lum, 0.60f * lum, halo_a), true);
+                    appendProjectedCircle(params, panel, settings, lm.position, core_r,
+                                          glm::vec4(0.24f * lum, 1.00f * lum, 0.68f * lum, core_a), true);
                 }
             }
 
@@ -1802,16 +2088,19 @@ namespace lfs::vis::gui {
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count();
                 const bool lost = overlay.tracking_lost;
+                const bool ghost = overlay.live_camera_ghost;
+                const float cam_alpha = trans_alpha * (ghost ? 0.36f : 1.0f);
                 const bool show_body = overlay.options.show_camera_frustum;
-                const bool show_wash = overlay.options.show_scan_beam && !lost;
+                const bool show_wash = overlay.options.show_scan_beam && overlay.running && !lost && !ghost;
                 const bool multi_lens = overlay.live_frustums.size() > 1;
 
-                const glm::vec3 kBodyRgb(0.16f, 0.18f, 0.21f);
-                const glm::vec3 kEdgeRgb = lost ? glm::vec3(0.90f, 0.40f, 0.35f)
-                                                : glm::vec3(0.56f, 0.60f, 0.65f);
-                const glm::vec3 kBezelRgb = lost ? glm::vec3(0.90f, 0.40f, 0.35f)
-                                                 : glm::vec3(0.80f, 0.83f, 0.86f);
-                const glm::vec4 kSpecular(1.0f, 1.0f, 1.0f, 0.88f);
+                const glm::vec3 kBodyRgb = ghost ? glm::vec3(0.42f, 0.16f, 0.16f)
+                                                 : glm::vec3(0.16f, 0.18f, 0.21f);
+                const glm::vec3 kEdgeRgb = (lost || ghost) ? glm::vec3(0.92f, 0.36f, 0.32f)
+                                                           : glm::vec3(0.56f, 0.60f, 0.65f);
+                const glm::vec3 kBezelRgb = (lost || ghost) ? glm::vec3(0.92f, 0.36f, 0.32f)
+                                                            : glm::vec3(0.80f, 0.83f, 0.86f);
+                const glm::vec4 kSpecular(1.0f, 1.0f, 1.0f, 0.88f * cam_alpha);
                 const glm::vec3 kAmber(0.91f, 0.66f, 0.29f);
                 const glm::vec3 kCyan(0.36f, 0.78f, 0.88f);
                 const glm::vec3 kNeutral(0.86f, 0.88f, 0.90f);
@@ -1824,6 +2113,13 @@ namespace lfs::vis::gui {
                     if (lens_index == 1)
                         return kCyan;
                     return kNeutral;
+                };
+
+                const auto beam_color_for = [&](const unsigned lens_index, const float scale) -> glm::vec4 {
+                    const glm::vec3 rgb =
+                        lens_index == 0 ? glm::vec3(0.14f, 0.92f, 1.00f) : glm::vec3(0.32f, 0.85f, 1.00f);
+                    const float base_a = lens_index == 0 ? 0.21f : 0.16f;
+                    return glm::vec4(rgb, base_a * scale * cam_alpha);
                 };
 
                 const auto safe_normalize = [](const glm::vec3& v, const glm::vec3& fallback) -> glm::vec3 {
@@ -1849,7 +2145,7 @@ namespace lfs::vis::gui {
                     if (glm::dot(n, view_pos - tri_c) <= 0.0f)
                         return;
                     const float shade = 0.50f + 0.50f * std::max(0.0f, glm::dot(n, light_dir));
-                    const glm::vec4 col(base_rgb * shade, alpha);
+                    const glm::vec4 col(base_rgb * shade, alpha * cam_alpha);
                     appendProjectedFilledTriangle(params, panel, settings, a, b, c, col, col, col, true);
                 };
 
@@ -1869,20 +2165,21 @@ namespace lfs::vis::gui {
                     const float ndv = std::clamp(std::abs(glm::dot(normal, vdir)), 0.0f, 1.0f);
                     const float fresnel = std::pow(1.0f - ndv, 2.6f);
                     const glm::vec3 rgb = glm::mix(tint * 0.55f, tint * 0.92f + glm::vec3(0.08f), fresnel) * ndl;
-                    const float a = std::clamp((base_alpha + 0.34f * fresnel) * (lost ? 0.5f : 1.0f), 0.05f, 0.88f);
+                    const float a = std::clamp((base_alpha + 0.34f * fresnel) * (lost ? 0.5f : 1.0f) * cam_alpha, 0.04f, 0.88f);
                     return glm::vec4(rgb, a);
                 };
 
                 const auto draw_ring = [&](const glm::vec3& center, const glm::vec3& u_ax, const glm::vec3& v_ax,
                                            const float radius, const int segs, const glm::vec4& col,
                                            const float thick, const bool dashed = false) {
+                    const glm::vec4 scaled_col(col.r, col.g, col.b, col.a * cam_alpha);
                     const float step = 2.0f * glm::pi<float>() / static_cast<float>(segs);
                     glm::vec3 prev = center + u_ax * radius;
                     for (int i = 1; i <= segs; ++i) {
                         const float a = static_cast<float>(i) * step;
                         const glm::vec3 cur = center + (u_ax * std::cos(a) + v_ax * std::sin(a)) * radius;
                         if (!dashed || (i % 2 == 1))
-                            addProjectedOverlayLine(params, panel, settings, prev, cur, col, thick, true);
+                            addProjectedOverlayLine(params, panel, settings, prev, cur, scaled_col, thick, true);
                         prev = cur;
                     }
                 };
@@ -1955,7 +2252,7 @@ namespace lfs::vis::gui {
                     emit_solid_quad(c[2], c[3], c[7], c[6], box_center, light_dir, kBodyRgb, 0.94f);
                     emit_solid_quad(c[1], c[2], c[6], c[5], box_center, light_dir, kBodyRgb, 0.94f);
                     emit_solid_quad(c[3], c[0], c[4], c[7], box_center, light_dir, kBodyRgb, 0.94f);
-                    const glm::vec4 edge_col(kEdgeRgb, 0.90f);
+                    const glm::vec4 edge_col(kEdgeRgb, 0.90f * cam_alpha);
                     constexpr std::array<std::pair<int, int>, 12> kBoxEdges = {{
                         {0, 1},
                         {1, 2},
@@ -2010,21 +2307,40 @@ namespace lfs::vis::gui {
                         const float theta_wash = std::min(theta_max, 1.309f); // <= 75 deg, never flares backwards
 
                         if (show_wash && wash_scale > 0.0f) {
-                            constexpr int kWashSegs = 20;
-                            const float wash_len = sc * 3.8f;
+                            constexpr int kBeamSegs = 24;
+                            const float beam_near = sc * 0.38f;
+                            const float beam_far = std::max(sc * 8.0f, unit * 1.48f);
                             const float st = std::sin(theta_wash);
                             const float ct = std::cos(theta_wash);
-                            const glm::vec4 c_near(tint, 0.055f * wash_scale);
-                            const glm::vec4 c_far(tint, 0.0f);
-                            for (int i = 0; i < kWashSegs; ++i) {
-                                const float ph0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kWashSegs);
-                                const float ph1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kWashSegs);
-                                const glm::vec3 p0 = fr.center +
-                                                     (fr.forward * ct + (fr.right * std::cos(ph0) + fr.down * std::sin(ph0)) * st) * wash_len;
-                                const glm::vec3 p1 = fr.center +
-                                                     (fr.forward * ct + (fr.right * std::cos(ph1) + fr.down * std::sin(ph1)) * st) * wash_len;
-                                appendProjectedFilledTriangle(params, panel, settings, fr.center, p0, p1,
+                            const float st_mid = std::sin(theta_wash * 0.55f);
+                            const float ct_mid = std::cos(theta_wash * 0.55f);
+                            const glm::vec4 c_near = beam_color_for(fr.lens_index, wash_scale);
+                            const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
+                            const glm::vec4 dome_sheen(c_near.r, c_near.g, c_near.b, c_near.a * 0.55f);
+                            const glm::vec4 dome_mid(c_near.r, c_near.g, c_near.b, c_near.a * 0.30f);
+                            const glm::vec3 pole_near = fr.center + fr.forward * beam_near;
+                            for (int i = 0; i < kBeamSegs; ++i) {
+                                const float ph0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const float ph1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const glm::vec3 d0 =
+                                    fr.forward * ct + (fr.right * std::cos(ph0) + fr.down * std::sin(ph0)) * st;
+                                const glm::vec3 d1 =
+                                    fr.forward * ct + (fr.right * std::cos(ph1) + fr.down * std::sin(ph1)) * st;
+                                const glm::vec3 m0 =
+                                    fr.forward * ct_mid + (fr.right * std::cos(ph0) + fr.down * std::sin(ph0)) * st_mid;
+                                const glm::vec3 m1 =
+                                    fr.forward * ct_mid + (fr.right * std::cos(ph1) + fr.down * std::sin(ph1)) * st_mid;
+                                const glm::vec3 n0 = fr.center + d0 * beam_near;
+                                const glm::vec3 n1 = fr.center + d1 * beam_near;
+                                const glm::vec3 f0 = fr.center + d0 * beam_far;
+                                const glm::vec3 f1 = fr.center + d1 * beam_far;
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f0, f1,
                                                               c_near, c_far, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f1, n1,
+                                                              c_near, c_far, c_near, true);
+                                appendProjectedFilledTriangle(params, panel, settings, pole_near,
+                                                              fr.center + m0 * beam_near, fr.center + m1 * beam_near,
+                                                              dome_sheen, dome_mid, dome_mid, true);
                             }
                         }
 
@@ -2045,12 +2361,30 @@ namespace lfs::vis::gui {
                         }
                     } else if (shape == lfs::core::CameraLensShape::Equirectangular) {
                         const float sphere_r = sc * 0.48f;
-                        if (show_wash && overlay.running && wash_scale > 0.0f) {
-                            const float k = static_cast<float>(std::fmod(anim_t / 1.8, 1.0));
-                            const float pulse_r = glm::mix(sc * 0.65f, sc * 3.4f, k);
-                            const float alpha = 0.16f * (1.0f - k) * (1.0f - k) * wash_scale;
-                            draw_ring(fr.center, fr.right, fr.forward, pulse_r, 40,
-                                      glm::vec4(kNeutral, alpha), 1.0f);
+                        if (show_wash && wash_scale > 0.0f) {
+                            constexpr int kHaloSegs = 24;
+                            const float r_far = std::max(sc * 8.0f, unit * 1.20f);
+                            const glm::vec4 c_near = beam_color_for(fr.lens_index, wash_scale * 0.90f);
+                            const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
+                            for (int i = 0; i < kHaloSegs; ++i) {
+                                const float ph0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kHaloSegs);
+                                const float ph1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kHaloSegs);
+                                const glm::vec3 d0 = fr.right * std::sin(ph0) + fr.forward * std::cos(ph0);
+                                const glm::vec3 d1 = fr.right * std::sin(ph1) + fr.forward * std::cos(ph1);
+                                appendProjectedFilledTriangle(params, panel, settings,
+                                                              fr.center + d0 * sphere_r, fr.center + d0 * r_far,
+                                                              fr.center + d1 * r_far, c_near, c_far, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings,
+                                                              fr.center + d0 * sphere_r, fr.center + d1 * r_far,
+                                                              fr.center + d1 * sphere_r, c_near, c_far, c_near, true);
+                            }
+                            if (overlay.running) {
+                                const float k = static_cast<float>(std::fmod(anim_t / 1.8, 1.0));
+                                const float pulse_r = glm::mix(sphere_r * 1.2f, r_far, k);
+                                const float alpha = 0.24f * (1.0f - k) * (1.0f - k) * wash_scale;
+                                draw_ring(fr.center, fr.right, fr.forward, pulse_r, 40,
+                                          glm::vec4(c_near.r, c_near.g, c_near.b, alpha), 1.2f);
+                            }
                         }
                         if (show_body) {
                             // Sleek Fresnel glass sphere (front-facing bands only).
@@ -2093,13 +2427,13 @@ namespace lfs::vis::gui {
                             const glm::vec3 tip = fr.center + fr.forward * (sphere_r + sc * 0.20f);
                             const glm::vec3 base_l = fr.center + fr.forward * sphere_r - fr.right * (sc * 0.11f);
                             const glm::vec3 base_r = fr.center + fr.forward * sphere_r + fr.right * (sc * 0.11f);
-                            const glm::vec4 chev_col(lost ? kEdgeRgb : kAmber, 0.95f);
+                            const glm::vec4 chev_col(lost ? kEdgeRgb : kAmber, 0.95f * cam_alpha);
                             appendProjectedFilledTriangle(params, panel, settings, tip, base_l, base_r,
                                                           chev_col, chev_col, chev_col, true);
                             addProjectedOverlayLine(params, panel, settings,
                                                     fr.center - fr.down * sphere_r,
                                                     fr.center - fr.down * (sphere_r + sc * 0.20f),
-                                                    glm::vec4(kEdgeRgb, 0.90f), 1.1f, true);
+                                                    glm::vec4(kEdgeRgb, 0.90f * cam_alpha), 1.1f, true);
                         }
                     } else if (shape == lfs::core::CameraLensShape::Orthographic) {
                         const float depth = sc * 1.6f;
@@ -2115,13 +2449,13 @@ namespace lfs::vis::gui {
                         const glm::vec3 p_bl = b_bl + fr.forward * depth;
 
                         if (show_wash && wash_scale > 0.0f) {
-                            const float wash_d = sc * 5.2f;
+                            const float wash_d = std::max(sc * 9.0f, unit * 1.65f);
                             const glm::vec3 f_tl = b_tl + fr.forward * wash_d;
                             const glm::vec3 f_tr = b_tr + fr.forward * wash_d;
                             const glm::vec3 f_br = b_br + fr.forward * wash_d;
                             const glm::vec3 f_bl = b_bl + fr.forward * wash_d;
-                            const glm::vec4 c_near(tint, 0.055f * wash_scale);
-                            const glm::vec4 c_far(tint, 0.0f);
+                            const glm::vec4 c_near = beam_color_for(fr.lens_index, wash_scale * 0.90f);
+                            const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
                             const auto emit_w = [&](const glm::vec3& a, const glm::vec3& b,
                                                     const glm::vec3& c, const glm::vec3& d) {
                                 appendProjectedFilledTriangle(params, panel, settings, a, b, c, c_near, c_near, c_far, true);
@@ -2135,8 +2469,8 @@ namespace lfs::vis::gui {
                         if (show_body) {
                             draw_box_body(fr.center - fr.forward * (sc * 0.15f), fr.right, fr.down, fr.forward,
                                           hw, hh, sc * 0.15f, light_dir);
-                            const glm::vec4 rim_col(lost ? kEdgeRgb : tint, 0.88f);
-                            const glm::vec4 rib_col(lost ? kEdgeRgb : tint, 0.72f);
+                            const glm::vec4 rim_col(lost ? kEdgeRgb : tint, 0.88f * cam_alpha);
+                            const glm::vec4 rib_col(lost ? kEdgeRgb : tint, 0.72f * cam_alpha);
                             addProjectedOverlayLine(params, panel, settings, b_tl, p_tl, rib_col, 1.0f, true);
                             addProjectedOverlayLine(params, panel, settings, b_tr, p_tr, rib_col, 1.0f, true);
                             addProjectedOverlayLine(params, panel, settings, b_br, p_br, rib_col, 1.0f, true);
@@ -2146,7 +2480,7 @@ namespace lfs::vis::gui {
                             addProjectedOverlayLine(params, panel, settings, p_br, p_bl, rim_col, 1.45f, true);
                             addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, rim_col, 1.45f, true);
                             const glm::vec3 up_mid = (p_tl + p_tr) * 0.5f;
-                            const glm::vec4 up_col(lost ? kEdgeRgb : tint, 0.72f);
+                            const glm::vec4 up_col(lost ? kEdgeRgb : tint, 0.72f * cam_alpha);
                             appendProjectedFilledTriangle(params, panel, settings,
                                                           up_mid - fr.down * (sc * 0.24f),
                                                           up_mid - fr.right * (hw * 0.28f),
@@ -2164,15 +2498,15 @@ namespace lfs::vis::gui {
                         const glm::vec3 p_bl = fr.center + fr.forward * fr_d - fr.right * fw + fr.down * fh;
 
                         if (show_wash && wash_scale > 0.0f) {
-                            const float wash_d = sc * 5.5f;
+                            const float wash_d = std::max(sc * 10.0f, unit * 1.65f);
                             const float bw = wash_d * std::clamp(fr.half_w_ratio, 0.25f, 1.35f);
                             const float bh = wash_d * std::clamp(fr.half_h_ratio, 0.18f, 1.05f);
                             const glm::vec3 b_tl = fr.center + fr.forward * wash_d - fr.right * bw - fr.down * bh;
                             const glm::vec3 b_tr = fr.center + fr.forward * wash_d + fr.right * bw - fr.down * bh;
                             const glm::vec3 b_br = fr.center + fr.forward * wash_d + fr.right * bw + fr.down * bh;
                             const glm::vec3 b_bl = fr.center + fr.forward * wash_d - fr.right * bw + fr.down * bh;
-                            const glm::vec4 c_near(tint, 0.065f * wash_scale);
-                            const glm::vec4 c_far(tint, 0.0f);
+                            const glm::vec4 c_near = beam_color_for(fr.lens_index, wash_scale);
+                            const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
                             appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tl, b_tr, c_near, c_far, c_far, true);
                             appendProjectedFilledTriangle(params, panel, settings, fr.center, b_tr, b_br, c_near, c_far, c_far, true);
                             appendProjectedFilledTriangle(params, panel, settings, fr.center, b_br, b_bl, c_near, c_far, c_far, true);
@@ -2200,8 +2534,8 @@ namespace lfs::vis::gui {
                                                       fr.center + fr.forward * (sc * 0.14f) - fr.right * (sc * 0.07f) - fr.down * (sc * 0.07f),
                                                       1.6f, kSpecular, true);
                             }
-                            const glm::vec4 rib_col(lost ? kEdgeRgb : tint, 0.78f);
-                            const glm::vec4 rim_col(lost ? kEdgeRgb : tint, 0.92f);
+                            const glm::vec4 rib_col(lost ? kEdgeRgb : tint, 0.78f * cam_alpha);
+                            const glm::vec4 rim_col(lost ? kEdgeRgb : tint, 0.92f * cam_alpha);
                             addProjectedOverlayLine(params, panel, settings, fr.center, p_tl, rib_col, 1.0f, true);
                             addProjectedOverlayLine(params, panel, settings, fr.center, p_tr, rib_col, 1.0f, true);
                             addProjectedOverlayLine(params, panel, settings, fr.center, p_br, rib_col, 1.0f, true);
@@ -2211,7 +2545,7 @@ namespace lfs::vis::gui {
                             addProjectedOverlayLine(params, panel, settings, p_br, p_bl, rim_col, 1.45f, true);
                             addProjectedOverlayLine(params, panel, settings, p_bl, p_tl, rim_col, 1.45f, true);
                             const glm::vec3 up_mid = (p_tl + p_tr) * 0.5f;
-                            const glm::vec4 up_col(lost ? kEdgeRgb : tint, 0.72f);
+                            const glm::vec4 up_col(lost ? kEdgeRgb : tint, 0.72f * cam_alpha);
                             appendProjectedFilledTriangle(params, panel, settings,
                                                           up_mid - fr.down * (sc * 0.24f),
                                                           up_mid - fr.right * (fw * 0.22f),
@@ -2243,27 +2577,48 @@ namespace lfs::vis::gui {
                     const float t = std::clamp(baseline, S * 0.45f, S * 1.10f);
                     const glm::vec3 light_dir = key_light_for(z, y, x);
 
-                    // 1. Subtle 60-deg capped washes (never meet or flare backwards).
+                    // 1. Translucent forward/rear cyan scanning cones (capped at 65 deg so they stay crisp).
                     if (show_wash) {
-                        constexpr int kWashSegs = 20;
-                        constexpr float kWashTheta = 1.0472f; // 60 deg
-                        const float st = std::sin(kWashTheta);
-                        const float ct = std::cos(kWashTheta);
-                        const float wash_len = S * 2.4f;
-                        const auto emit_face_wash = [&](const glm::vec3& origin, const glm::vec3& fwd, const glm::vec3& tint) {
-                            const glm::vec4 c_near(tint, 0.045f);
-                            const glm::vec4 c_far(tint, 0.0f);
-                            for (int i = 0; i < kWashSegs; ++i) {
-                                const float ph0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kWashSegs);
-                                const float ph1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kWashSegs);
-                                const glm::vec3 p0 = origin + (fwd * ct + (z * std::cos(ph0) + y * std::sin(ph0)) * st) * wash_len;
-                                const glm::vec3 p1 = origin + (fwd * ct + (z * std::cos(ph1) + y * std::sin(ph1)) * st) * wash_len;
-                                appendProjectedFilledTriangle(params, panel, settings, origin, p0, p1,
+                        constexpr int kBeamSegs = 24;
+                        constexpr float kBeamTheta = 1.1345f; // 65 deg
+                        const float st = std::sin(kBeamTheta);
+                        const float ct = std::cos(kBeamTheta);
+                        const float st_mid = std::sin(kBeamTheta * 0.55f);
+                        const float ct_mid = std::cos(kBeamTheta * 0.55f);
+                        const float beam_near = S * 0.34f;
+                        const float beam_far = std::max(S * 8.0f, unit * 1.35f);
+                        const auto emit_face_beam = [&](const SlamLiveOverlayData::LiveFrustum& fr) {
+                            const glm::vec4 c_near = beam_color_for(fr.lens_index, 1.0f);
+                            const glm::vec4 c_far(c_near.r, c_near.g, c_near.b, 0.0f);
+                            const glm::vec4 dome_sheen(c_near.r, c_near.g, c_near.b, c_near.a * 0.55f);
+                            const glm::vec4 dome_mid(c_near.r, c_near.g, c_near.b, c_near.a * 0.30f);
+                            const glm::vec3 pole_near = fr.center + fr.forward * beam_near;
+                            for (int i = 0; i < kBeamSegs; ++i) {
+                                const float ph0 = static_cast<float>(i) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const float ph1 = static_cast<float>(i + 1) * (2.0f * glm::pi<float>() / kBeamSegs);
+                                const glm::vec3 d0 =
+                                    fr.forward * ct + (fr.right * std::cos(ph0) + fr.down * std::sin(ph0)) * st;
+                                const glm::vec3 d1 =
+                                    fr.forward * ct + (fr.right * std::cos(ph1) + fr.down * std::sin(ph1)) * st;
+                                const glm::vec3 m0 =
+                                    fr.forward * ct_mid + (fr.right * std::cos(ph0) + fr.down * std::sin(ph0)) * st_mid;
+                                const glm::vec3 m1 =
+                                    fr.forward * ct_mid + (fr.right * std::cos(ph1) + fr.down * std::sin(ph1)) * st_mid;
+                                const glm::vec3 n0 = fr.center + d0 * beam_near;
+                                const glm::vec3 n1 = fr.center + d1 * beam_near;
+                                const glm::vec3 f0 = fr.center + d0 * beam_far;
+                                const glm::vec3 f1 = fr.center + d1 * beam_far;
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f0, f1,
                                                               c_near, c_far, c_far, true);
+                                appendProjectedFilledTriangle(params, panel, settings, n0, f1, n1,
+                                                              c_near, c_far, c_near, true);
+                                appendProjectedFilledTriangle(params, panel, settings, pole_near,
+                                                              fr.center + m0 * beam_near, fr.center + m1 * beam_near,
+                                                              dome_sheen, dome_mid, dome_mid, true);
                             }
                         };
-                        emit_face_wash(o + x * (t * 0.5f), x, kAmber);
-                        emit_face_wash(o - x * (t * 0.5f), -x, kCyan);
+                        emit_face_beam(l0);
+                        emit_face_beam(l1);
                     }
 
                     // 2. Delicate optical-overlap stitch seam band on sphere 1.32*S.
@@ -2336,7 +2691,7 @@ namespace lfs::vis::gui {
                         }
                         const glm::vec3 f_cap_c = face0 + y * ((y_top + y_bot) * 0.5f);
                         const glm::vec3 b_cap_c = face1 + y * ((y_top + y_bot) * 0.5f);
-                        const glm::vec4 edge_col(kEdgeRgb, 0.90f);
+                        const glm::vec4 edge_col(kEdgeRgb, 0.90f * cam_alpha);
                         for (size_t i = 0; i < 8; ++i) {
                             const size_t j = (i + 1) % 8;
                             emit_solid_tri(f_cap_c, f_pts[i], f_pts[j], body_center, light_dir, kBodyRgb, 0.95f);
@@ -2346,10 +2701,24 @@ namespace lfs::vis::gui {
                             addProjectedOverlayLine(params, panel, settings, b_pts[i], b_pts[j], edge_col, 1.35f, true);
                             addProjectedOverlayLine(params, panel, settings, f_pts[i], b_pts[i], edge_col, 1.15f, true);
                         }
-                        // Crisp top orientation tick.
-                        addProjectedOverlayLine(params, panel, settings,
-                                                o + y * y_top, o + y * (y_top - S * 0.22f),
-                                                glm::vec4(kEdgeRgb, 0.90f), 1.1f, true);
+                        // Crisp top orientation tick (or LiDAR puck when a LiDAR rig uses back-to-back fisheyes).
+                        if (overlay.has_lidar) {
+                            const glm::vec3 lid_bot = o + y * y_top;
+                            const glm::vec3 lid_top = lid_bot - y * (S * 0.38f);
+                            const float lid_r = S * 0.30f;
+                            draw_cylinder_body(lid_bot, lid_top, z, x, lid_r, 16, light_dir, true);
+                            const glm::vec3 lid_mid = (lid_bot + lid_top) * 0.5f;
+                            for (int i = 0; i < 12; ++i) {
+                                const float a = static_cast<float>(i) * (2.0f * glm::pi<float>() / 12.0f);
+                                const glm::vec3 p = lid_mid + (z * std::cos(a) + x * std::sin(a)) * (lid_r * 1.02f);
+                                appendProjectedCircle(params, panel, settings, p, 1.3f,
+                                                      glm::vec4(kNeutral, 0.65f * cam_alpha), true);
+                            }
+                        } else {
+                            addProjectedOverlayLine(params, panel, settings,
+                                                    o + y * y_top, o + y * (y_top - S * 0.22f),
+                                                    glm::vec4(kEdgeRgb, 0.90f * cam_alpha), 1.1f, true);
+                        }
 
                         draw_face_lens(near_idx);
                     }
@@ -2396,7 +2765,7 @@ namespace lfs::vis::gui {
                             addProjectedOverlayLine(params, panel, settings,
                                                     overlay.live_frustums.front().center,
                                                     overlay.live_frustums.back().center,
-                                                    glm::vec4(kEdgeRgb, 0.55f), 1.0f, true);
+                                                    glm::vec4(kEdgeRgb, 0.55f * cam_alpha), 1.0f, true);
                         } else {
                             // Compact graphite octahedron hub + struts to each lens back.
                             const float hr = S * 0.22f;
@@ -2423,7 +2792,7 @@ namespace lfs::vis::gui {
                             for (const auto& fr : overlay.live_frustums) {
                                 addProjectedOverlayLine(params, panel, settings,
                                                         centroid, fr.center - fr.forward * (s_lens * 0.45f),
-                                                        glm::vec4(kEdgeRgb, 0.85f), 1.1f, true);
+                                                        glm::vec4(kEdgeRgb, 0.85f * cam_alpha), 1.1f, true);
                             }
                         }
 
@@ -2436,7 +2805,7 @@ namespace lfs::vis::gui {
                             for (int i = 0; i < 12; ++i) {
                                 const float a = static_cast<float>(i) * (2.0f * glm::pi<float>() / 12.0f);
                                 const glm::vec3 p = lid_mid + (rig_r * std::cos(a) + f_mean * std::sin(a)) * (lid_r * 1.02f);
-                                appendProjectedCircle(params, panel, settings, p, 1.3f, glm::vec4(kNeutral, 0.65f), true);
+                                appendProjectedCircle(params, panel, settings, p, 1.3f, glm::vec4(kNeutral, 0.65f * cam_alpha), true);
                             }
                         }
                     }
@@ -2451,37 +2820,85 @@ namespace lfs::vis::gui {
                     });
                     for (const size_t idx : order) {
                         const auto& fr = overlay.live_frustums[idx];
-                        draw_single_lens_glyph(fr, s_lens, fr.lens_index == 0 ? 1.0f : 0.45f);
+                        draw_single_lens_glyph(fr, s_lens, fr.lens_index == 0 ? 1.0f : 0.78f);
                     }
                 } else {
-                    draw_single_lens_glyph(overlay.live_frustums.front(), S, 1.0f);
+                    const auto& fr = overlay.live_frustums.front();
+                    draw_single_lens_glyph(fr, S, 1.0f);
+                    if (overlay.has_lidar && show_body) {
+                        const glm::vec3 light_dir = key_light_for(fr.right, fr.down, fr.forward);
+                        const glm::vec3 lid_bot = fr.center - fr.down * (S * 0.36f);
+                        const glm::vec3 lid_top = fr.center - fr.down * (S * 0.70f);
+                        const float lid_r = S * 0.30f;
+                        draw_cylinder_body(lid_bot, lid_top, fr.right, fr.forward, lid_r, 16, light_dir, true);
+                        const glm::vec3 lid_mid = (lid_bot + lid_top) * 0.5f;
+                        for (int i = 0; i < 12; ++i) {
+                            const float a = static_cast<float>(i) * (2.0f * glm::pi<float>() / 12.0f);
+                            const glm::vec3 p =
+                                lid_mid + (fr.right * std::cos(a) + fr.forward * std::sin(a)) * (lid_r * 1.02f);
+                            appendProjectedCircle(params, panel, settings, p, 1.3f,
+                                                  glm::vec4(kNeutral, 0.65f * cam_alpha), true);
+                        }
+                    }
                 }
             }
 
-            // 4. Expanding emerald loop-closure pulse rings on the floor plane.
-            if (overlay.options.show_loop_rings && !overlay.loop_rings.empty()) {
+            // 4. Paired emerald loop-closure endpoint cues + fleeting thin connecting line (~1.05 s fade).
+            if (overlay.options.show_loop_rings && !overlay.loop_cues.empty()) {
                 const double now_s = std::chrono::duration<double>(
                                          std::chrono::steady_clock::now().time_since_epoch())
                                          .count();
-                for (const auto& ring : overlay.loop_rings) {
-                    const double dt = now_s - ring.start_sec;
-                    if (dt < 0.0 || dt > 5.0)
+                const auto draw_endpoint_pulse = [&](const glm::vec3& pos, const float progress, const bool steady) {
+                    const float fade = steady ? 0.92f : std::pow(std::clamp(1.0f - progress, 0.0f, 1.0f), 1.35f);
+                    if (fade <= 0.02f)
+                        return;
+                    const float ring_r = steady ? 9.5f : glm::mix(5.0f, 14.5f, progress);
+                    const float core_r = steady ? 3.2f : glm::mix(3.6f, 1.8f, progress);
+                    const float alpha = fade * trans_alpha;
+                    appendProjectedRing(params, panel, settings, pos, ring_r, 1.8f,
+                                        glm::vec4(0.20f, 0.96f, 0.64f, 0.88f * alpha), true);
+                    appendProjectedCircle(params, panel, settings, pos, core_r,
+                                          glm::vec4(0.55f, 1.00f, 0.80f, 0.95f * alpha), true);
+                };
+
+                for (const auto& cue : overlay.loop_cues) {
+                    if (cue.persistent_hover) {
+                        if (cue.has_paired_endpoints) {
+                            addProjectedOverlayLine(params, panel, settings, cue.earlier_pos, cue.current_pos,
+                                                    glm::vec4(0.22f, 0.96f, 0.64f, 0.72f * trans_alpha), 1.6f, true);
+                            draw_endpoint_pulse(cue.earlier_pos, 0.25f, true);
+                        }
+                        draw_endpoint_pulse(cue.current_pos, 0.25f, true);
                         continue;
-                    const float p = static_cast<float>(dt / 5.0);
-                    const float radius = unit * 0.25f + ring.max_radius * p;
-                    const float alpha = std::pow(1.0f - p, 1.3f) * 0.95f;
-                    const glm::vec4 rcol(0.18f, 0.98f, 0.62f, alpha);
-                    const glm::vec3 u(0.0f, 0.0f, -1.0f);
-                    const glm::vec3 v(-1.0f, 0.0f, 0.0f);
-                    constexpr int kSegs = 48;
-                    glm::vec3 prev = ring.center + u * radius;
-                    for (int s = 1; s <= kSegs; ++s) {
-                        const float ang = static_cast<float>(s) * (6.2831853f / kSegs);
-                        const glm::vec3 cur = ring.center + (u * std::cos(ang) + v * std::sin(ang)) * radius;
-                        addProjectedOverlayLine(params, panel, settings, prev, cur, rcol, 3.0f, true);
-                        prev = cur;
+                    }
+                    const double dt = now_s - cue.start_sec;
+                    const double dur = std::max(0.25, static_cast<double>(cue.duration_sec));
+                    if (dt < 0.0 || dt > dur)
+                        continue;
+                    const float p_early = static_cast<float>(std::clamp(dt / dur, 0.0, 1.0));
+                    const float p_curr = static_cast<float>(std::clamp((dt - 0.12) / std::max(0.2, dur - 0.12), 0.0, 1.0));
+                    if (cue.has_paired_endpoints) {
+                        const float line_fade = std::pow(1.0f - p_early, 1.4f) * trans_alpha;
+                        if (line_fade > 0.02f) {
+                            addProjectedOverlayLine(params, panel, settings, cue.earlier_pos, cue.current_pos,
+                                                    glm::vec4(0.20f, 0.96f, 0.64f, 0.56f * line_fade), 1.35f, true);
+                        }
+                        draw_endpoint_pulse(cue.earlier_pos, p_early, false);
+                        if (dt >= 0.10)
+                            draw_endpoint_pulse(cue.current_pos, p_curr, false);
+                    } else {
+                        draw_endpoint_pulse(cue.current_pos, p_early, false);
                     }
                 }
+            }
+
+            // 5. Crisp timeline hover marker ring on the 3D trajectory.
+            if (overlay.timeline_hover_point.has_value()) {
+                const glm::vec3& hp = *overlay.timeline_hover_point;
+                appendProjectedRing(params, panel, settings, hp, 6.8f, 1.7f,
+                                    glm::vec4(0.82f, 0.95f, 1.00f, 0.94f * trans_alpha), true);
+                appendProjectedCircle(params, panel, settings, hp, 2.2f,
+                                      glm::vec4(1.00f, 1.00f, 1.00f, 0.96f * trans_alpha), true);
             }
         }
 
@@ -4205,8 +4622,17 @@ namespace lfs::vis::gui {
                             disabled,
                             emphasized);
                         if (style.color) {
-                            color = glm::vec4(glm::vec3(*style.color),
-                                              style.color->a * (style.always_visible ? 1.0f : alpha));
+                            glm::vec3 styled_rgb = glm::vec3(*style.color);
+                            float styled_alpha = style.color->a * (style.always_visible ? 1.0f : alpha);
+                            if (emphasized) {
+                                styled_rgb = glm::mix(styled_rgb, glm::vec3(1.0f), 0.28f);
+                                styled_alpha = std::min(1.0f, styled_alpha + 0.35f);
+                            }
+                            if (focused) {
+                                styled_rgb = glm::mix(styled_rgb, glm::vec3(1.0f, 0.92f, 0.65f), 0.45f);
+                                styled_alpha = std::min(1.0f, styled_alpha + 0.35f);
+                            }
+                            color = glm::vec4(styled_rgb, std::clamp(styled_alpha, 0.0f, 1.0f));
                         }
                         if (color.a <= 0.01f)
                             return FrustumEmit::None;
@@ -4397,6 +4823,8 @@ namespace lfs::vis::gui {
                                                       cache.positions[camera_index], view_position,
                                                       style.displayScale(settings.camera_frustum_scale), disabled,
                                                       settings.orthographic && !settings.equirectangular);
+                        const bool cam_focused = cache.uids[camera_index] == hovered_camera_id;
+                        const bool cam_emphasized = cache.emphasized_cameras[camera_index] != 0;
                         cache.camera_colors[panel_index * camera_count + camera_index] =
                             cachedCameraFrustumColor(
                                 cache.validation_cameras[camera_index] != 0,
@@ -4404,13 +4832,22 @@ namespace lfs::vis::gui {
                                 camera_index,
                                 settings,
                                 alpha,
-                                cache.uids[camera_index] == hovered_camera_id,
+                                cam_focused,
                                 disabled,
-                                cache.emphasized_cameras[camera_index] != 0);
+                                cam_emphasized);
                         if (style.color) {
+                            glm::vec3 styled_rgb = glm::vec3(*style.color);
+                            float styled_alpha = style.color->a * (style.always_visible ? 1.0f : alpha);
+                            if (cam_emphasized) {
+                                styled_rgb = glm::mix(styled_rgb, glm::vec3(1.0f), 0.28f);
+                                styled_alpha = std::min(1.0f, styled_alpha + 0.35f);
+                            }
+                            if (cam_focused) {
+                                styled_rgb = glm::mix(styled_rgb, glm::vec3(1.0f, 0.92f, 0.65f), 0.45f);
+                                styled_alpha = std::min(1.0f, styled_alpha + 0.35f);
+                            }
                             cache.camera_colors[panel_index * camera_count + camera_index] =
-                                glm::vec4(glm::vec3(*style.color),
-                                          style.color->a * (style.always_visible ? 1.0f : alpha));
+                                glm::vec4(styled_rgb, std::clamp(styled_alpha, 0.0f, 1.0f));
                         }
                     }
                 }
@@ -4959,7 +5396,8 @@ namespace lfs::vis::gui {
                             addProjectedOverlayLine(params, panel, settings,
                                                     glm::vec3(0.0f),
                                                     axes[axis] * settings.axes_size,
-                                                    axis_colors[axis], 3.0f);
+                                                    axis_colors[axis], 3.0f,
+                                                    /*depth_aware=*/true);
                         }
                     }
                 }
@@ -7011,6 +7449,7 @@ namespace lfs::vis::gui {
                         lfs::rendering::defaultNearPlane(settings.orthographic),
                         settings.depth_clip_enabled ? settings.depth_clip_far : lfs::rendering::DEFAULT_FAR_PLANE);
                     VulkanViewportGridOverlay grid{};
+                    grid.panel = panel.panel;
                     grid.viewport_pos = panel.pos;
                     grid.viewport_size = panel.size;
                     grid.render_size = panel.render_size;

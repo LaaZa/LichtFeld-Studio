@@ -282,6 +282,12 @@ target_link_libraries(lichtfeld_apriltag_scaling_tests PRIVATE
 add_test(NAME lichtfeld.apriltag_scaling COMMAND lichtfeld_apriltag_scaling_tests)
 set_tests_properties(lichtfeld.apriltag_scaling PROPERTIES LABELS "fast;cpu;geometry" TIMEOUT 30)
 
+add_executable(lichtfeld_model_registration_tests test_model_registration.cpp)
+target_compile_features(lichtfeld_model_registration_tests PRIVATE cxx_std_23)
+target_link_libraries(lichtfeld_model_registration_tests PRIVATE lfs_geometry GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.model_registration COMMAND lichtfeld_model_registration_tests)
+set_tests_properties(lichtfeld.model_registration PROPERTIES LABELS "cpu;geometry" TIMEOUT 300)
+
 # =============================================================================
 # CPU-only visualizer tests (no LibTorch)
 # =============================================================================
@@ -2599,6 +2605,16 @@ if(TARGET lfs_slam)
     add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)
     set_tests_properties(slam_gravity_tests PROPERTIES LABELS "slam;fast;cpu" TIMEOUT 60)
 
+    add_executable(slam_sky_mask_tests test_slam_sky_mask.cpp)
+    target_include_directories(slam_sky_mask_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/slam/include
+        ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_sky_mask_tests PRIVATE lfs_slam lfs_core GTest::gtest_main)
+    target_compile_features(slam_sky_mask_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_sky_mask_tests COMMAND $<TARGET_FILE:slam_sky_mask_tests> --gtest_color=no)
+    set_tests_properties(slam_sky_mask_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 60)
+
     add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
     target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
     target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam lfs_video lfs_preprocessing GTest::gtest_main CUDA::cudart)
@@ -2655,9 +2671,10 @@ if(TARGET lfs_slam)
     add_test(NAME slam_lidar_tests COMMAND $<TARGET_FILE:slam_lidar_tests> --gtest_color=no)
     set_tests_properties(slam_lidar_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
 
+    find_package(BZip2 REQUIRED)
     add_executable(slam_vi_mcap_tests test_slam_vi_mcap.cpp)
     target_include_directories(slam_vi_mcap_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
-    target_link_libraries(slam_vi_mcap_tests PRIVATE lfs_slam lfs_io GTest::gtest_main)
+    target_link_libraries(slam_vi_mcap_tests PRIVATE lfs_slam lfs_io BZip2::BZip2 GTest::gtest_main)
     target_compile_features(slam_vi_mcap_tests PRIVATE cxx_std_23)
     add_test(NAME slam_vi_mcap_tests COMMAND $<TARGET_FILE:slam_vi_mcap_tests> --gtest_color=no)
     set_tests_properties(slam_vi_mcap_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)

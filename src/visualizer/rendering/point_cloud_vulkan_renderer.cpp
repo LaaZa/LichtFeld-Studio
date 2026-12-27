@@ -2285,7 +2285,7 @@ namespace lfs::vis {
                 idx_dtype == cache.cached_transform_indices_dtype;
             const bool indices_changed =
                 has_indices
-                    ? (!idx_same_identity || cache.cached_transform_indices_count != n_points)
+                    ? (req.force_full_upload || !idx_same_identity || cache.cached_transform_indices_count != n_points)
                     : (cache.cached_transform_indices_count != 0);
 
             const void* pos_key = req.positions->ptr<float>();
@@ -2313,15 +2313,21 @@ namespace lfs::vis {
             const bool is_partial_dirty =
                 !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty() &&
                 dirty_total < n_points;
+            const bool pos_incremental_ok =
+                !pos_changed ||
+                (cache.cached_positions_revision > 0 &&
+                 req.positions_revision == cache.cached_positions_revision + 1);
+            const bool col_incremental_ok =
+                !col_changed ||
+                (cache.cached_colors_revision > 0 &&
+                 req.colors_revision == cache.cached_colors_revision + 1);
             const bool incremental =
                 !cache.cached_spatial_chunked &&
                 pos_same_identity && col_same_identity &&
                 cache.cached_positions_count == cache.cached_colors_count &&
                 cache.cached_positions_count <= n_points &&
-                cache.cached_positions_revision > 0 &&
-                cache.cached_colors_revision > 0 &&
-                req.positions_revision == cache.cached_positions_revision + 1 &&
-                req.colors_revision == cache.cached_colors_revision + 1 &&
+                (pos_changed || col_changed) &&
+                pos_incremental_ok && col_incremental_ok &&
                 !req.force_full_upload && req.dirty_ranges && !req.dirty_ranges->empty();
 
             const auto now = std::chrono::steady_clock::now();
@@ -2346,6 +2352,7 @@ namespace lfs::vis {
             const bool can_spatial_chunk =
                 !device_copy_failed && context->externalMemoryInteropEnabled() &&
                 context->multiDrawIndirectEnabled() &&
+                !req.prefer_linear_streaming &&
                 !is_partial_dirty && !incremental && !cache.streaming_linear_mode &&
                 n_points >= lfs::core::cuda::kPointCloudChunkThreshold;
             const bool spatial_needs_rebuild =
@@ -3002,9 +3009,10 @@ namespace lfs::vis {
                                                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
             VkClearValue color_clear{};
-            color_clear.color = {{req.background_color.r, req.background_color.g,
-                                  req.background_color.b,
-                                  req.transparent_background ? 0.0f : 1.0f}};
+            color_clear.color = req.transparent_background
+                                    ? VkClearColorValue{{0.0f, 0.0f, 0.0f, 0.0f}}
+                                    : VkClearColorValue{{req.background_color.r, req.background_color.g,
+                                                         req.background_color.b, 1.0f}};
             VkClearValue depth_clear{};
             depth_clear.depthStencil = {1.0f, 0};
 

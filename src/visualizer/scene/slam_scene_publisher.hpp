@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lfs::core {
@@ -66,6 +67,7 @@ namespace lfs::vis {
         uint64_t trajectory_generation = 0;
         uint64_t trajectory_append_publications = 0;
         uint64_t trajectory_reset_publications = 0;
+        uint64_t trajectory_decimation_builds = 0;
         size_t trajectory_update_points = 0;
         size_t trajectory_upload_bytes = 0;
         size_t trajectory_upload_bytes_total = 0;
@@ -96,7 +98,23 @@ namespace lfs::vis {
         std::string root_uuid;
     };
 
+    enum class SlamCameraColorMode : uint8_t {
+        Default = 0,
+        ByClip = 1,
+        ByGroup = 2,
+    };
+
     LFS_VIS_API std::array<std::array<float, 3>, 2> slamPointBounds(const core::Tensor& points);
+    // O(N log N) curvature-preserving trajectory decimation (spatial anchors + Visvalingam-Whyatt)
+    // keeping <= budget vertices.
+    LFS_VIS_API std::vector<size_t> decimateSlamTrajectoryIndices(
+        const std::vector<glm::vec3>& points,
+        const std::vector<uint8_t>& forced_keep,
+        size_t budget = 900);
+    // Monotonic [0.42, 1.0] sparse point brightness modulation from track length & parallax.
+    LFS_VIS_API float slamSparseSupportFactor(int32_t track_length, float parallax_deg) noexcept;
+    // Normalized [0.0, 1.0] landmark support score from track length & parallax.
+    LFS_VIS_API float slamLandmarkSupportScore(int32_t track_length, float parallax_deg) noexcept;
 
     // GUI-thread publisher bridging immutable SLAM worker snapshots into the visualizer Scene.
     class LFS_VIS_API SlamScenePublisher {
@@ -144,6 +162,13 @@ namespace lfs::vis {
 
         [[nodiscard]] SlamVisualOptions visualOptions() const;
         void setVisualOptions(const SlamVisualOptions& options);
+
+        [[nodiscard]] SlamCameraColorMode cameraColorMode() const;
+        void setCameraColorMode(SlamCameraColorMode mode);
+
+        void setTimelineHoverTime(std::optional<double> timestamp);
+        void setHoveredLoopArc(std::optional<std::pair<double, double>> arc);
+        void setHoveredLegendBucket(std::optional<int> bucket);
 
         [[nodiscard]] std::vector<SlamPresentationReceipt> presentationReceipts() const;
         [[nodiscard]] SlamRenderCacheStats renderCacheStats() const;

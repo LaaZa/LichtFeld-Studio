@@ -9,6 +9,7 @@
 
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <slam/session.hpp>
@@ -139,6 +140,22 @@ namespace lfs::python {
                      default: return std::string("auto");
                      } })
             .def("ceiling_cutaway_active", &vis::SlamScenePublisher::ceilingCutawayActive)
+            .def("set_camera_color_mode", [](vis::SlamScenePublisher& self, const std::string& mode) {
+                     if (mode == "clip")
+                         self.setCameraColorMode(vis::SlamCameraColorMode::ByClip);
+                     else if (mode == "group")
+                         self.setCameraColorMode(vis::SlamCameraColorMode::ByGroup);
+                     else
+                         self.setCameraColorMode(vis::SlamCameraColorMode::Default); }, nanobind::arg("mode"))
+            .def("camera_color_mode", [](const vis::SlamScenePublisher& self) {
+                     switch (self.cameraColorMode()) {
+                     case vis::SlamCameraColorMode::ByClip: return std::string("clip");
+                     case vis::SlamCameraColorMode::ByGroup: return std::string("group");
+                     default: return std::string("default");
+                     } })
+            .def("set_timeline_hover_time", &vis::SlamScenePublisher::setTimelineHoverTime, nanobind::arg("timestamp") = std::nullopt)
+            .def("set_hovered_loop_arc", &vis::SlamScenePublisher::setHoveredLoopArc, nanobind::arg("arc") = std::nullopt)
+            .def("set_hovered_legend_bucket", &vis::SlamScenePublisher::setHoveredLegendBucket, nanobind::arg("bucket") = std::nullopt)
             .def("visual_options", [](const vis::SlamScenePublisher& self) {
                      const auto o = self.visualOptions();
                      nanobind::dict d;

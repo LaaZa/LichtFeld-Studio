@@ -18,6 +18,7 @@ add_library(lfs_slam STATIC
     rig_self_calibration.cpp
     insv_metadata.cpp
     gpmf_metadata.cpp
+    companion_telemetry.cpp
     osmo_metadata.cpp
     srt_metadata.cpp
     tersus_mvp_s1.cpp
@@ -54,6 +55,7 @@ add_library(lfs_slam STATIC
     depth.cpp
     depth_sparse_check.cpp
     gpu_service.cpp
+    sky_mask_tracker.cpp
     submap_merge.cpp
     tensor_sift.cpp)
 

@@ -1241,8 +1241,8 @@ namespace lfs::app {
                 if (manager->getStateMachine().getFinishReason() == vis::FinishReason::Error) {
                     LOG_ERROR("Training error: {}", manager->getLastError());
                     if (!params->python_scripts.empty()) {
-                        core::teardown_gpu_before_exit();
                         python::finalize();
+                        core::teardown_gpu_before_exit();
                         core::flush_and_exit(1);
                     }
                     return 1;
@@ -1264,13 +1264,13 @@ namespace lfs::app {
                 LOG_INFO("Headless with TCP training completed");
             }
 
-            core::teardown_gpu_before_exit();
-
             const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             if (!params->python_scripts.empty()) {
                 python::finalize();
+                core::teardown_gpu_before_exit();
                 core::flush_and_exit(exit_code);
             }
+            core::teardown_gpu_before_exit();
             return exit_code;
         }
 
@@ -1289,8 +1289,15 @@ namespace lfs::app {
             slam_options.video = capture_path;
             slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
             slam_options.realtime = false;
+            slam_options.deterministic_ordered_mapping = params.slam_deterministic;
             slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
+            slam_options.ignore_sky = params.slam_ignore_sky;
+            LOG_INFO("SLAM execution policy: mapping={}, pacing=offline, depth_admission={}, klt={}, ignore_sky={}",
+                     slam_options.deterministic_ordered_mapping ? "ordered" : "async",
+                     slam_options.no_dense ? "disabled" : "final_map",
+                     slam_options.deterministic_ordered_mapping ? "off" : "adaptive",
+                     slam_options.ignore_sky ? "on" : "off");
             slam_options.render_live_preview = false;
             if (slam_options.no_dense) {
                 slam_options.bulk_publish_interval = 2.0;
@@ -1441,9 +1448,19 @@ namespace lfs::app {
                 }
             }
             progress_bar.complete();
-            LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
-                     final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
-                     final_snap->image_rmse, final_snap->message);
+            if (final_snap->reprojection_rms_px > 0.0) {
+                LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE (med={:.2f} px, {})",
+                         final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                         final_snap->reprojection_rms_px, final_snap->reprojection_median_px, final_snap->message);
+            } else {
+                LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
+                         final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                         final_snap->image_rmse, final_snap->message);
+            }
+            if (final_snap->sky_masked_keypoints > 0) {
+                LOG_INFO("SLAM sky filter: {} sky keypoints ignored ({:.1f}% sky in last probe)",
+                         final_snap->sky_masked_keypoints, 100.0f * final_snap->sky_fraction);
+            }
             if (will_export_colmap) {
                 LOG_INFO("Exported COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
             }
@@ -1757,8 +1774,8 @@ namespace lfs::app {
                     if (const auto result = trainer->train(coordinator.stop_token()); !result) {
                         LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
                         if (!params->python_scripts.empty()) {
-                            core::teardown_gpu_before_exit();
                             python::finalize();
+                            core::teardown_gpu_before_exit();
                             core::flush_and_exit(1);
                         }
                         return 1;
@@ -1806,8 +1823,8 @@ namespace lfs::app {
                     if (const auto result = trainer->train(coordinator.stop_token()); !result) {
                         LOG_ERROR("Training error: {}", lfs::format_for_developer(result.error()));
                         if (!params->python_scripts.empty()) {
-                            core::teardown_gpu_before_exit();
                             python::finalize();
+                            core::teardown_gpu_before_exit();
                             core::flush_and_exit(1);
                         }
                         return 1;
@@ -1821,13 +1838,13 @@ namespace lfs::app {
                 core::flush_and_exit(0);
             }
 
-            core::teardown_gpu_before_exit();
-
             const int exit_code = coordinator.interrupted() ? coordinator.interrupted_exit_code() : 0;
             if (!params->python_scripts.empty()) {
                 python::finalize();
+                core::teardown_gpu_before_exit();
                 core::flush_and_exit(exit_code);
             }
+            core::teardown_gpu_before_exit();
             return exit_code;
         }
 

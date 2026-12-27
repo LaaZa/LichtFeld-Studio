@@ -86,6 +86,32 @@ def test_close_capture_cancels_native_source_open(capture_modules):
     assert ctrl._source_open_cancel is None
 
 
+@pytest.mark.parametrize(("indices", "full_range", "excluded", "missing"), [
+    ([0, 0, 2], True, set(), ["b/take.mov"]),
+    ([0, 1, 2], True, set(), []),
+    ([0, None, 2], True, set(), []),
+    ([0, -1, 2], True, set(), []),
+    ([0, 3, 2], True, set(), []),
+    ([0, 2], False, set(), []),
+    ([0, 2], True, {1}, []),
+    ([], True, set(), []),
+])
+def test_capture_missing_keyframes_use_slam_order(capture_modules, monkeypatch, indices, full_range, excluded, missing):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.video_paths = ["b/take.mov", "a/take.mov", "last.mov"]
+    ctrl.snap = {"phase": "finished", "source_video_paths": ["a/take.mov", "b/take.mov", "last.mov"]}
+    ctrl.capture_range.is_default = lambda _: full_range
+    ctrl._excluded_clips = excluded
+    ctrl.session = SimpleNamespace(keyframe_samples=lambda: [{"source_video_index": i} for i in indices])
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.lf.ui, "tr", lambda key: "Missing {clips}")
+    ctrl._on_slam_terminal(ctrl.snap)
+    assert ctrl.snap.get("clips_without_keyframes", []) == missing
+    assert capture_modules.rail.CaptureRailPanel._missing_clips() == ("Missing take.mov" if missing else "")
+    assert ctrl.slam_phase == "done" and ctrl.handoff_phase == "ready"
+
+
 @pytest.fixture(scope="module")
 def numpy_arrays():
     return pytest.importorskip("numpy")
@@ -267,6 +293,31 @@ def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capt
     resolve.assert_not_called()
     ctrl.source._validate_packed_calibration.assert_called_once_with("packed.rig.json")
     assert ctrl.calibration_error == ""
+
+
+def test_submap_indicator_is_only_for_pre_start_multi_video_tracking(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    resolve = Mock(return_value=2)
+    monkeypatch.setattr(capture_modules.lf.slam, "_capture_submap_workers", resolve, raising=False)
+    workers = capture_modules.rail.CaptureRailPanel._submap_workers
+    ctrl.stage = 4
+    ctrl.source_kind = "video"
+    ctrl.video_paths = ["a.mov"]
+    assert workers() == 0
+    ctrl.video_paths.append("b.mov")
+    assert workers() == 2
+    resolve.assert_called_once_with(2, ctrl.duration, ctrl.capture_range)
+    ctrl.slam_phase = "running"
+    assert workers() == 0
+    ctrl.slam_phase = "stopped"
+    resolve.return_value = 1
+    assert workers() == 1
+    ctrl.calibration_info = {"cameras": [{}, {}]}
+    assert workers() == 0
+    ctrl.calibration_info = {}
+    ctrl.lens_count = 2
+    assert workers() == 0
 
 
 def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
@@ -2050,19 +2101,25 @@ def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_mod
 
     line1, line2 = hud._lines(s)
     assert "Video 3/5" in line1
-    assert "KF 147" in line2
-    assert "Loops 4" in line2
-    assert "18 ms/frame" in line2
+    assert "KF 147" not in line2
+    assert "Loops 4" not in line2
+    assert "18 ms/frame" not in line2
     assert "ms/scan" not in line2
+    assert line2 == ""
 
-    # Advance counters in snap and verify HUD reflects them immediately with zero timeline involvement.
+    # Advance active video in snap and verify HUD reflects it immediately with zero timeline involvement.
     s.snap["keyframes"] = 212
     s.snap["loop_closures"] = 9
     s.snap["active_video_index"] = 4
     line1, line2 = hud._lines(s)
     assert "Video 5/5" in line1
-    assert "KF 212" in line2
-    assert "Loops 9" in line2
+    assert line2 == ""
+
+    # Exceptional tracking loss surfaces a clear warning on line 2.
+    s.snap["state"] = "Lost"
+    _, line2_lost = hud._lines(s)
+    assert line2_lost != ""
+    s.snap["state"] = "Tracking"
 
     # Finishing video SLAM says "global BA", never "visual-LiDAR BA".
     s.slam_phase = "finishing"
@@ -2070,13 +2127,13 @@ def test_hud_reads_live_kf_and_loops_without_timeline_or_shown_state(capture_mod
     assert "global BA" in line2
     assert "visual-LiDAR BA" not in line2
 
-    # LiDAR SLAM keeps "visual-LiDAR BA" and "ms/scan".
+    # LiDAR SLAM keeps "visual-LiDAR BA" on finishing and stays calm without ms/scan while running.
     s.source_kind = "tersus_mcap"
     _, line2_lidar_fin = hud._lines(s)
     assert "visual-LiDAR BA" in line2_lidar_fin
     s.slam_phase = "running"
     _, line2_lidar_run = hud._lines(s)
-    assert "ms/scan" in line2_lidar_run
+    assert "ms/scan" not in line2_lidar_run
 
     # Ready stage shows multi-video count.
     s.slam_phase = "ready"
@@ -2493,7 +2550,7 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.color_mode == "live_rgb"
     st = ctrl.state()
     assert st["slam_color_mode"] == "live_rgb"
-    assert st["slam_cutaway_mode"] == "off"
+    assert st["slam_cutaway_mode"] == "auto"
     assert isinstance(st["slam_visual_opts"], dict)
     assert st["slam_visual_opts"]["show_trajectory_ribbon"] is True
 
@@ -2538,13 +2595,16 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     assert ctrl.visual_opts["show_camera_frustum"] is init_frustum
     assert settings.show_camera_frustums is init_frustum
 
-    # Toggling cutaway switches off -> on -> off and forwards to publisher
+    # Toggling cutaway cycles auto -> on -> off -> auto and forwards to publisher
     ctrl.toggle_visual_option("cutaway")
     assert ctrl.cutaway_mode == "on"
     assert ("cutaway", "on") in calls
     ctrl.toggle_visual_option("cutaway")
     assert ctrl.cutaway_mode == "off"
     assert ("cutaway", "off") in calls
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "auto"
+    assert ("cutaway", "auto") in calls
 
     # Toggling show_overlays must also hide/restore scene camera frustums cleanly
     assert settings.show_camera_frustums is True
@@ -5555,4 +5615,924 @@ def test_legacy_tracking_allows_blank_bound_project_and_marks_publisher_transien
     session.start.assert_called_once()
     assert len(created_publishers) == 1
     created_publishers[0].set_transient.assert_called_once_with(True)
+
+
+def test_multivideo_take_groups_calib_badges_and_mixed_warning(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [
+        {
+            "path": "/tmp/a1.mp4", "display_name": "a1.mp4", "duration": 45.0,
+            "take_group_index": 0, "take_start_label": "11:43",
+            "tracking_calibration_kind": "embedded_fisheye", "eis_status": 0, "has_attitude": True,
+        },
+        {
+            "path": "/tmp/b1.mp4", "display_name": "b1.mp4", "duration": 44.0,
+            "take_group_index": 0, "take_start_label": "11:43",
+            "tracking_calibration_kind": "auto_pinhole", "eis_status": 1, "has_attitude": False,
+        },
+        {
+            "path": "/tmp/a2.mp4", "display_name": "a2.mp4", "duration": 50.0,
+            "take_group_index": 1, "take_start_label": "11:48",
+            "tracking_calibration_kind": "embedded_fisheye", "eis_status": 0, "has_attitude": True,
+        },
+    ]
+
+    assert ctrl.has_simultaneous_take_groups() is True
+    style0, label0, _ = ctrl.clip_calib_badge(0)
+    style1, label1, _ = ctrl.clip_calib_badge(1)
+    assert style0 == "pill-ok" and label0
+    assert style1 == "pill-warn" and label1
+    assert ctrl.mixed_calibration_warning() != ""
+
+    # User-supplied calibration JSON silences the mixed fallback warning.
+    ctrl.calibration_path = "/tmp/custom_calib.json"
+    assert ctrl.mixed_calibration_warning() == ""
+
+
+def test_slam_execution_mode_and_ignore_sky_toggle(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.lens_count = 1
+    ctrl.duration = 90.0
+    ctrl.range_in = 0.0
+    ctrl.range_out = 90.0
+    ctrl.clips = [
+        {"path": "c1.mp4", "display_name": "c1.mp4", "start_time": 0.0, "duration": 30.0},
+        {"path": "c2.mp4", "display_name": "c2.mp4", "start_time": 30.0, "duration": 30.0},
+        {"path": "c3.mp4", "display_name": "c3.mp4", "start_time": 60.0, "duration": 30.0},
+    ]
+    ctrl.video_paths = ["c1.mp4", "c2.mp4", "c3.mp4"]
+    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: True)
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # 1. Missing/non-callable/non-int/raising _capture_submap_workers falls back cleanly.
+    for bad_resolver in (None, "not-callable", Mock(return_value=True), Mock(return_value=Mock()),
+                         Mock(return_value=0), Mock(side_effect=TypeError("stub range"))):
+        monkeypatch.setattr(lf.slam, "_capture_submap_workers", bad_resolver, raising=False)
+        mode = ctrl.slam_execution_mode()
+        assert mode == {"mode": "parallel", "clips": 3, "workers": 3, "reason_non_default_range": False}
+
+    # 2. Valid C++ _capture_submap_workers binding is honored directly and surfaced via unified pill.
+    resolve_ok = Mock(return_value=2)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_ok, raising=False)
+    mode = ctrl.slam_execution_mode()
+    assert mode == {"mode": "parallel", "clips": 3, "workers": 2, "reason_non_default_range": False}
+    resolve_ok.assert_called_once_with(3, 90.0, ctrl.capture_range)
+    assert "3" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert "2" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() == ""
+
+    resolve_seq = Mock(return_value=1)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_seq, raising=False)
+    seq_mode = ctrl.slam_execution_mode()
+    assert seq_mode == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_text() != ""
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() != ""
+
+    # Fallback sequential path when binding is absent and range is non-default.
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", None, raising=False)
+    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: False)
+    seq_fallback = ctrl.slam_execution_mode()
+    assert seq_fallback == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+
+    # Spherical panorama metadata disables parallel submap indicator.
+    ctrl.metadata = {"spherical_projection": "equirectangular"}
+    assert ctrl.slam_execution_mode() is None
+    ctrl.metadata = {}
+
+    # Ignore sky defaults to True and is passed cleanly to Session.start().
+    assert ctrl.slam_ignore_sky is True
+    ctrl.toggle_slam_ignore_sky()
+    assert ctrl.slam_ignore_sky is False
+
+    fake_session = Mock()
+    monkeypatch.setattr(lf.slam, "Session", lambda: fake_session, raising=False)
+    monkeypatch.setattr(lf.slam, "ScenePublisher", Mock, raising=False)
+    ctrl.build_mask_spec = Mock(return_value={})
+    ctrl._sync_timeline_dock = Mock()
+    ctrl.set_timeline_mode = Mock()
+    ctrl.sam = SimpleNamespace(close=Mock())
+    ctrl.start_slam()
+    fake_session.start.assert_called_once()
+    assert fake_session.start.call_args.kwargs["ignore_sky"] is False
+
+
+def test_parallel_submap_live_workers_follow_and_merge_summary(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.stage = 4
+    ctrl.slam_phase = "running"
+    ctrl.session = Mock()
+    ctrl.publisher = Mock()
+    ctrl.clips = [
+        {"path": "c1.mp4", "display_name": "c1.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        {"path": "c2.mp4", "display_name": "c2.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        {"path": "c3.mp4", "display_name": "c3.mp4", "take_group_index": 1, "take_start_label": "11:48"},
+    ]
+    ctrl.snap = {
+        "phase": "tracking",
+        "parallel_submap_active": True,
+        "followed_submap_index": 1,
+        "followed_submap_label": "Group 1 · c2.mp4",
+        "sky_masked_keypoints": 1240,
+        "sky_fraction": 0.34,
+        "submap_workers": [
+            {
+                "clip_index": 0, "clip_label": "c1.mp4", "take_group_index": 0, "take_label": "Group 1 · 11:43",
+                "state": "done", "progress": 1.0, "keyframes": 47, "median_reproj_px": 0.51,
+                "rot_priors": 120, "orphan_submaps": 0, "has_attitude": True, "warning_text": "",
+            },
+            {
+                "clip_index": 1, "clip_label": "c2.mp4", "take_group_index": 0, "take_label": "Group 1 · 11:43",
+                "state": "tracking", "progress": 0.64, "keyframes": 82, "median_reproj_px": 0.72,
+                "rot_priors": 0, "orphan_submaps": 1, "has_attitude": False, "warning_text": "1 orphan submap(s)",
+            },
+        ],
+        "submap_merge_summary": {
+            "valid": True, "submaps_total": 3, "submaps_merged": 2, "submaps_disconnected": 1,
+            "disconnected_clip_names": ["c3.mp4"], "fused_landmarks": 1480,
+            "global_ba_applied": True, "global_ba_budget_exhausted": True, "merge_seconds": 3.2,
+        },
+    }
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # Timeline LENS 1 preview badge and subtitle surface the followed submap cleanly.
+    tl = capture_modules.timeline.CaptureTimelinePanel
+    assert tl._match_badge(0) == "LENS 1 · Group 1 · c2.mp4"
+    assert "Group 1 · c2.mp4" in tl._match_phase_sub()
+
+    # Clicking a submap row calls Session.set_followed_submap(clip_index).
+    ctrl.set_followed_submap(0)
+    ctrl.session.set_followed_submap.assert_called_once_with(0)
+
+    # Step 5 merge summary surfaces disconnected clips and early BA stop warning,
+    # and suppresses duplicate #4740 clips_without_keyframes banner when already explained.
+    rp = capture_modules.rail.CaptureRailPanel
+    ctrl.snap["clips_without_keyframes"] = ["/tmp/c3.mp4"]
+    assert "2" in rp._merge_summary_line() and "3" in rp._merge_summary_line()
+    assert "c3.mp4" in rp._merge_disconnected_text()
+    assert rp._missing_clips() == ""
+    ba_hint = rp._merge_ba_budget_warning()
+    assert ba_hint != "" and "FPS" in ba_hint
+
+    # Verify Python stub and binding default final_sparse_ba_budget_seconds == 85.0.
+    repo_root = Path(__file__).resolve().parents[2]
+    assert "final_sparse_ba_budget_seconds: float = 85.0" in (
+        repo_root / "src/python/stubs/lichtfeld/slam.pyi"
+    ).read_text(encoding="utf-8")
+    assert 'nb::arg("final_sparse_ba_budget_seconds") = 85.0' in (
+        repo_root / "src/python/lfs/py_slam.cpp"
+    ).read_text(encoding="utf-8")
+
+    # Step 5 camera color mode cycles default -> clip -> group -> default and syncs publisher + legend.
+    monkeypatch.setattr(ctrl, "step5_cameras_visible", lambda: True)
+    ctrl.snap["source_video_paths"] = ["/tmp/c3.mp4", "/tmp/c1.mp4", "/tmp/c2.mp4"]
+    ctrl.snap["clip_take_group_indices"] = [1, 0, -1]
+    ctrl.snap["clip_take_labels"] = ["Group 2 · 11:48", "Group 1 · 11:43", ""]
+    assert ctrl.camera_color_mode == "default"
+    assert ctrl.camera_color_legend_items() == []
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "clip"
+    ctrl.publisher.set_camera_color_mode.assert_called_with("clip")
+    clip_legend = ctrl.camera_color_legend_items()
+    assert [name for _col, name in clip_legend] == ["c3.mp4", "c1.mp4", "c2.mp4"]
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "group"
+    ctrl.publisher.set_camera_color_mode.assert_called_with("group")
+    group_legend = ctrl.camera_color_legend_items()
+    assert len(group_legend) == 3
+    assert group_legend[-1][0] == capture_modules.controller.CAMERA_COLOR_UNGROUPED
+    ctrl.cycle_camera_color_mode()
+    assert ctrl.camera_color_mode == "default"
+
+    # EIS warnings take precedence on dual_fisheye and embedded_pinhole calibration badges too.
+    ctrl.clips = [
+        {"path": "/tmp/d.osv", "display_name": "d.osv", "tracking_calibration_kind": "dual_fisheye",
+         "eis_status": 1, "has_attitude": True},
+        {"path": "/tmp/p.mp4", "display_name": "p.mp4", "tracking_calibration_kind": "embedded_pinhole",
+         "eis_status": 1, "has_attitude": True},
+    ]
+    assert ctrl.clip_calib_badge(0)[0] == "pill-warn"
+    assert ctrl.clip_calib_badge(1)[0] == "pill-warn"
+
+
+def test_grouped_interleaved_clips_reorder_targets_visible_neighbor(capture_modules, monkeypatch):
+    # Interleaved source indices: [A(G0), B(G1), C(G0)] render visually as [0(A), 2(C), 1(B)].
+    reorder_calls = []
+    state = SimpleNamespace(
+        source=object(),
+        clips=[
+            {"path": "a.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+            {"path": "b.mp4", "take_group_index": 1, "take_start_label": "11:48"},
+            {"path": "c.mp4", "take_group_index": 0, "take_start_label": "11:43"},
+        ],
+        can_reorder_videos=lambda: True,
+        move_video=Mock(),
+        reorder_videos=lambda order, on_commit=None: reorder_calls.append(list(order)),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
+    panel = capture_modules.rail.CaptureRailPanel()
+    panel._clip_render_order = [0, 2, 1]
+
+    # 1. Keyboard UP on C (src=2, visual pos=1) moves C directly above visible neighbor A (src=0).
+    up_ev = SimpleNamespace(get_parameter=lambda k, d="0": str(capture_modules.rail.KI_UP), stop_propagation=Mock())
+    panel._reorder_clip_with_key(up_ev, 2)
+    assert reorder_calls[-1] == [2, 0, 1]
+
+    # 2. Keyboard UP on B (src=1, visual pos=2, Group 2) steps cleanly above Group 1 ([0, 2]).
+    panel._reorder_clip_with_key(up_ev, 1)
+    assert reorder_calls[-1] == [1, 0, 2]
+
+    # 3. Dragging visual first clip A (src=0, top=100) onto visual second slot C (src=2, top=130)
+    #    clamps to visual endpoints [slot 0 top=100 .. slot 1 top=160] and swaps A and C in visual order.
+    container = Mock()
+    elements = {
+        "cs-clip-slots": container,
+        "cs-clip-slot-0": SimpleNamespace(absolute_top=100.0),
+        "cs-clip-0": Mock(absolute_top=100.0),
+        "cs-clip-idx-0": Mock(),
+        "cs-clip-slot-2": SimpleNamespace(absolute_top=130.0),
+        "cs-clip-2": Mock(absolute_top=130.0),
+        "cs-clip-idx-2": Mock(),
+        "cs-clip-slot-1": SimpleNamespace(absolute_top=160.0),
+        "cs-clip-1": Mock(absolute_top=160.0),
+        "cs-clip-idx-1": Mock(),
+    }
+    panel._doc = SimpleNamespace(get_element_by_id=elements.get)
+    panel._start_clip_drag(SimpleNamespace(get_parameter={"mouse_y": "105"}.get), 0)
+    panel._move_clip_drag(SimpleNamespace(get_parameter={"mouse_y": "200"}.get))
+    # Clamped to bottommost visual slot (slot-1, top=160) -> offset = 160 - 100 = 60px!
+    elements["cs-clip-0"].set_property.assert_called_with("top", "60px")
+    panel._preview_clip_drop(2)
+    # Clip 2 (visual neighbor) shifts up to slot-0 (100 - 130 = -30px), clip 1 stays untouched.
+    elements["cs-clip-2"].set_property.assert_called_with("top", "-30px")
+    elements["cs-clip-idx-2"].set_inner_rml.assert_called_with("1")
+    elements["cs-clip-idx-0"].set_inner_rml.assert_called_with("2")
+    elements["cs-clip-idx-1"].set_inner_rml.assert_called_with("3")
+    drop_ev = SimpleNamespace(stop_propagation=Mock())
+    panel._drop_clip(drop_ev)
+    assert reorder_calls[-1] == [2, 0, 1]
+
+
+def test_unified_camera_ownership_recenter_and_continuous_azimuth(capture_modules, monkeypatch):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = "/tmp/walk.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.handoff_phase = "locked"
+    ctrl.publisher = SimpleNamespace(
+        name="Camera Tracking",
+        viewport_state=lambda: {
+            "center": (2.0, 0.0, 0.0),
+            "forward": (0.0, 0.0, 1.0),
+            "scene_scale_unit": 1.0,
+            "camera_span": 5.0,
+            "ceiling_cutaway_active": False,
+        },
+    )
+
+    cam_state = {"eye": (0.0, 3.0, -5.0), "target": (0.0, 0.0, 0.0), "fov": 50.0}
+    set_calls = []
+
+    def fake_set_camera(eye, target, up):
+        cam_state["eye"] = tuple(eye)
+        cam_state["target"] = tuple(target)
+        set_calls.append((tuple(eye), tuple(target)))
+
+    monkeypatch.setattr(lf, "get_camera", lambda: SimpleNamespace(**cam_state), raising=False)
+    monkeypatch.setattr(lf, "set_camera", fake_set_camera, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    sync_mock = Mock()
+    monkeypatch.setattr(lf.ui, "request_viewport_overlay_sync", sync_mock, raising=False)
+
+    # 1. Untouched chase moves the camera and keeps the Re-center pill hidden.
+    ctrl.camera.mode = "chase"
+    ctrl._update_slam_camera()
+    assert len(set_calls) == 1
+    assert not ctrl.camera.user_override
+    assert not ctrl.should_show_recenter_pill()
+
+    # 2. User manually orbits camera -> camera ownership flips to user, Re-center pill appears,
+    #    and ALL subsequent automatic moves (chase, collapse overview, training handoff reframe) stay suspended!
+    cam_state["eye"] = (12.0, 7.0, 9.0)
+    ctrl._update_slam_camera()
+    assert ctrl.camera.user_override is True
+    assert ctrl.camera.mode == "idle"
+    assert ctrl.should_show_recenter_pill() is True
+    assert sync_mock.called
+
+    before_auto = len(set_calls)
+    ctrl.frame_bounds(((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)))
+    ctrl._frame_overview(((-1.0, -1.0, -1.0), (1.0, 1.0, 1.0)))
+    assert ctrl.camera.mode == "idle"
+    assert len(set_calls) == before_auto
+
+    # 3. Clicking Re-center seeds chase from the user's current eye/target and eases smoothly back!
+    ctrl.recenter_camera()
+    assert ctrl.camera.user_override is False
+    assert ctrl.camera.mode == "chase"
+    assert not ctrl.should_show_recenter_pill()
+    assert ctrl.chase["eye"] == (12.0, 7.0, 9.0)
+    assert ctrl.chase["target"] == cam_state["target"]
+
+    # 4. For untouched sessions, _frame_overview preserves the current viewing azimuth (never hardcoded 220 deg).
+    cam_state["eye"] = (0.0, 4.0, 10.0)  # azimuth == 0 deg
+    cam_state["target"] = (0.0, 0.0, 0.0)
+    ctrl.camera.reset_state()
+    framed_args = []
+    monkeypatch.setattr(ctrl, "frame_bounds", lambda bounds, **kw: framed_args.append(kw))
+    ctrl._frame_overview(((-2.0, -1.0, -2.0), (2.0, 1.0, 2.0)))
+    assert len(framed_args) == 1
+    assert abs(framed_args[0]["azimuth"]) < 1.0
+    assert 26.0 <= framed_args[0]["elevation"] <= 44.0
+
+
+def test_parallel_worker_fit_trace_isolation_and_local_clock(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = "/tmp/a.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.duration = 120.0
+    ctrl.publisher = SimpleNamespace(name="Camera Tracking", publish=lambda *_: False, tick_visuals=lambda: False, viewport_state=lambda: None)
+    monkeypatch.setattr(ctrl, "_apply_slam_render_settings", Mock())
+
+    snaps = [
+        {
+            "revision": 1, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 30.0, "duration": 120.0, "keyframes": 5, "reprojection_median_px": 0.9,
+            "parallel_submap_active": True, "followed_submap_index": 0,
+            "followed_submap_label": "clip_a.mp4", "followed_submap_state": "Tracking",
+            "followed_submap_timestamp": 4.0, "followed_submap_duration": 20.0,
+            "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
+        },
+        {
+            "revision": 2, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 60.0, "duration": 120.0, "keyframes": 3, "reprojection_median_px": 2.8,
+            "parallel_submap_active": True, "followed_submap_index": 1,
+            "followed_submap_label": "clip_b.mp4", "followed_submap_state": "Lost",
+            "followed_submap_timestamp": 2.0, "followed_submap_duration": 15.0,
+            "followed_submap_loop_closures": 0, "followed_submap_loop_arcs": [],
+        },
+        {
+            "revision": 3, "running": True, "phase": "tracking", "state": "Tracking",
+            "timestamp": 65.0, "duration": 120.0, "keyframes": 6, "reprojection_median_px": 1.1,
+            "parallel_submap_active": True, "followed_submap_index": 0,
+            "followed_submap_label": "clip_a.mp4", "followed_submap_state": "Tracking",
+            "followed_submap_timestamp": 5.0, "followed_submap_duration": 20.0,
+            "followed_submap_loop_closures": 1, "followed_submap_loop_arcs": [(1.0, 3.5)],
+        },
+    ]
+    it = iter(snaps)
+    ctrl.session = SimpleNamespace(snapshot=lambda _rev: next(it, None))
+
+    # Worker 0 receives its own local timestamp & loop arc.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (4.0, 20.0)
+    assert len(ctrl.fit_trace) == 1 and ctrl.fit_trace[0][0] == 4.0
+    assert ctrl.loop_arcs == [(1.0, 3.5)]
+
+    # Switching to Worker 1 MUST isolate fit_trace & loop_arcs instead of splicing Worker 0's points.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (2.0, 15.0)
+    assert len(ctrl.fit_trace) == 1 and ctrl.fit_trace[0][0] == 2.0 and ctrl.fit_trace[0][1] == pytest.approx(2.8)
+    assert ctrl.loop_arcs == []
+
+    # Switching back to Worker 0 restores Worker 0's history seamlessly and appends t=5.0.
+    ctrl._poll_slam()
+    assert ctrl.slam_timeline_clock() == (5.0, 20.0)
+    assert [pt[0] for pt in ctrl.fit_trace] == [4.0, 5.0]
+    assert ctrl.loop_arcs == [(1.0, 3.5)]
+
+
+def test_quiet_hud_declutter_and_exceptional_warnings(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    hud_cls = capture_modules.hud.CaptureHudOverlay
+    ctrl.capture_path = "/tmp/scene.mp4"
+    ctrl.slam_phase = "running"
+    ctrl.duration = 60.0
+
+    # Healthy single-clip live tracking: zero ms/frame, zero redundant KF/Loops/Cloud clutter!
+    ctrl.snap = {
+        "state": "Tracking", "timestamp": 12.0, "duration": 60.0,
+        "keyframes": 42, "loop_closures": 2, "map_points": 120000,
+        "reprojection_median_px": 0.85, "processing_ms": 14.0,
+    }
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "Tracking" in l1
+    assert l2 == ""
+    assert "ms/frame" not in (l1 + l2)
+    assert "KF" not in (l1 + l2)
+    assert "Cloud" not in (l1 + l2)
+
+    # Followed parallel submap shows identity calmly; tracking loss expands warning line!
+    ctrl.snap.update({
+        "parallel_submap_active": True,
+        "followed_submap_label": "clip_02.mp4",
+        "followed_submap_state": "Lost",
+        "live_camera_is_ghost": True,
+    })
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "clip_02.mp4" in l1
+    assert l2 != ""
+    assert hud_cls._line2_alert_level(ctrl) == "error"
+
+    # High fit error expands fit warning line in warning level.
+    ctrl.snap.update({"followed_submap_state": "Tracking", "live_camera_is_ghost": False, "reprojection_median_px": 3.4})
+    l1, l2 = hud_cls._lines(ctrl)
+    assert "3.40 px" in l2
+    assert hud_cls._line2_alert_level(ctrl) == "warning"
+
+
+def test_cutaway_auto_cycle_legend_hover_timeline_hover_and_chip_budget(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.publisher = Mock()
+
+    # 1. Cutaway defaults to "auto" and cycles cleanly auto -> on -> off -> auto without adding any chip!
+    assert ctrl.cutaway_mode == "auto"
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "on"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("on")
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "off"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("off")
+    ctrl.toggle_visual_option("cutaway")
+    assert ctrl.cutaway_mode == "auto"
+    ctrl.publisher.set_cutaway_mode.assert_called_with("auto")
+
+    # Verify capture_rail.rml keeps <= 11 visualization chips in #cs-slam-visuals!
+    rail_rml = (ROOT / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "capture_rail.rml").read_text(encoding="utf-8")
+    vis_start = rail_rml.index('id="cs-slam-visuals"')
+    vis_end = rail_rml.index("</div>\n        </div>", vis_start)
+    chip_count = rail_rml[vis_start:vis_end].count('class="cs-chip"')
+    assert chip_count <= 11
+
+    # 2. Legend hover forwards bucket ID cleanly to publisher and clears on reset.
+    ctrl.set_hovered_legend_bucket(1)
+    ctrl.publisher.set_hovered_legend_bucket.assert_called_with(1)
+    ctrl.set_hovered_legend_bucket(None)
+    ctrl.publisher.set_hovered_legend_bucket.assert_called_with(None)
+
+    # 3. Timeline hover forwards timestamp & hit-tests loop arcs for 3D replay, clearing on mouseout.
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    ctrl.duration = 20.0
+    ctrl.timeline_mode = "match"
+    ctrl.loop_arcs = [(2.0, 10.0)]
+    hit_el = SimpleNamespace(absolute_left=0.0, absolute_width=200.0)
+    loops_el = SimpleNamespace(absolute_top=10.0, absolute_height=60.0)
+    line_el = Mock()
+    chip_el = Mock()
+    elems = {"cs-hit": hit_el, "cs-tex-slam_loops": loops_el, "cs-hover-line": line_el, "cs-hover-chip": chip_el}
+    panel._doc = SimpleNamespace(get_element_by_id=elems.get)
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # Mouse near endpoint t=2.0 (px=20.0) on the loops rail (y_local = 60 - 1 - 6.67 ≈ 52.3 -> my = 62.3)
+    ev = SimpleNamespace(get_parameter=lambda k, d="0": {"mouse_x": "20.0", "mouse_y": "62.0"}.get(k, d))
+    panel._update_match_hover(ctrl, ev)
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(pytest.approx(2.0))
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with((2.0, 10.0))
+
+    panel._hide_match_hover()
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(None)
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with(None)
+
+
+def test_parallel_timeline_uses_local_clock_for_axis_playhead_and_worker_lane_keys(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.session = SimpleNamespace()
+    ctrl.timeline_mode = "match"
+    ctrl.slam_phase = "running"
+    ctrl.frame_count = 1800
+    ctrl.duration = 60.0
+    ctrl.snap = {
+        "state": "Tracking",
+        "timestamp": 60.0,
+        "duration": 60.0,
+        "parallel_submap_active": True,
+        "followed_submap_index": 0,
+        "followed_submap_timestamp": 2.0,
+        "followed_submap_duration": 15.0,
+    }
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    # 1. Axis chip renders local worker time (00:02) at ~13% width (never global 01:00 clamped to right edge).
+    axis_html = {}
+    axis_el = SimpleNamespace(
+        absolute_width=300,
+        set_inner_rml=lambda s: axis_html.__setitem__("rml", s),
+    )
+    ph_props = {}
+    ph_el = SimpleNamespace(
+        remove_property=lambda _k: None,
+        set_property=lambda k, v: ph_props.__setitem__(k, v),
+    )
+    col_el = SimpleNamespace(absolute_width=300.0)
+    doc = SimpleNamespace(
+        get_element_by_id=lambda eid: {"cs-axis": axis_el, "cs-playhead": ph_el, "cs-texcol": col_el}.get(eid)
+    )
+    panel._update_axis(doc, ctrl)
+    assert "00:02" in axis_html["rml"]
+    assert "01:00" not in axis_html["rml"]
+    # Chip left near 40 - 22 = 18px (far from right edge 300 - 48 = 252px)
+    assert "left:18px;" in axis_html["rml"]
+
+    # 2. Playhead and time text also use worker-local 00:02 / 00:15.
+    panel._update_playhead(doc, ctrl)
+    assert ph_props["left"] == "40.0px"
+    assert panel._time_text() == "00:02 / 00:15"
+
+    # 3. Switching followed workers with identically sized histories MUST invalidate lane cache keys!
+    lane_paints = []
+    tex_el = SimpleNamespace(absolute_width=200, absolute_height=40, parent=lambda: None)
+    lane_doc = SimpleNamespace(
+        get_element_by_id=lambda eid: tex_el if eid in ("cs-tex-slam_loops", "cs-tex-slam_fit") else None
+    )
+    panel._renderer = SimpleNamespace(
+        slam_loops_lane=lambda *a: lane_paints.append(("loops", ctrl.snap["followed_submap_index"])) or "t",
+        slam_fit_lane=lambda *a: lane_paints.append(("fit", ctrl.snap["followed_submap_index"])) or "t",
+        fit_scale_and_threshold=lambda _s: (4.0, 2.0, "px"),
+        fit_threshold_y_px=lambda *a: 20,
+    )
+    panel._set_tex = lambda *a: None
+    ctrl.kf_marks = [(1.0, 1)]
+    ctrl.fit_trace = [(1.0, 0.8, 0.8)]
+    panel._update_lanes(lane_doc, ctrl)
+    assert ("loops", 0) in lane_paints and ("fit", 0) in lane_paints
+
+    # Switch to worker 1 with identical history counts & timestamp -> must repaint both lanes!
+    ctrl.snap["followed_submap_index"] = 1
+    panel._update_lanes(lane_doc, ctrl)
+    assert ("loops", 1) in lane_paints and ("fit", 1) in lane_paints
+
+
+def test_shared_finite_positive_fit_resolver_consistency(capture_modules):
+    cam_mod = importlib.import_module(f"{capture_modules.controller.__package__}.camera_director")
+    hud = capture_modules.hud.CaptureHudOverlay
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "running"
+
+    # reproj=0, rmse=3.2 and reproj=NaN, rmse=3.2 MUST behave identically across fit_chip and HUD.
+    for snap in (
+        {"state": "Tracking", "reprojection_median_px": 0.0, "rmse": 3.2, "lidar_rmse_m": 0.0},
+        {"state": "Tracking", "reprojection_median_px": float("nan"), "rmse": 3.2, "lidar_rmse_m": 0.0},
+        {"state": "Tracking", "reprojection_median_px": float("inf"), "rmse": 3.2, "lidar_rmse_m": float("nan")},
+    ):
+        ctrl.snap = snap
+        label, val, text, is_high = cam_mod.resolve_fit_metric(snap)
+        assert label == "Reprojection"
+        assert val == pytest.approx(3.2)
+        assert text == "3.20 px"
+        assert is_high is True
+        assert ctrl.fit_chip() == ("Reprojection", "3.20 px")
+        assert hud._has_high_fit_error(ctrl) is True
+
+    # Finite healthy reproj / rmse -> no warning.
+    ctrl.snap = {"state": "Tracking", "reprojection_median_px": float("nan"), "rmse": 1.1}
+    assert ctrl.fit_chip() == ("Reprojection", "1.10 px")
+    assert hud._has_high_fit_error(ctrl) is False
+
+
+def test_hover_cleanup_on_worker_switch_and_panel_lifecycle(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.publisher = SimpleNamespace(
+        name="Camera Tracking",
+        set_timeline_hover_time=Mock(),
+        set_hovered_loop_arc=Mock(),
+        set_hovered_legend_bucket=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # 1. Worker history switch clears active timeline hover & loop arc.
+    ctrl.set_timeline_hover_time(4.0)
+    ctrl.set_hovered_loop_arc((1.0, 4.0))
+    ctrl._switch_worker_history(1)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(None)
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with(None)
+
+    # 2. Timeline panel hide & unmount clear timeline hover & loop arc even without live doc.
+    tpanel = capture_modules.timeline.CaptureTimelinePanel()
+    ctrl.set_timeline_hover_time(6.0)
+    ctrl.set_hovered_loop_arc((2.0, 6.0))
+    tpanel.on_visibility_changed(False)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+
+    ctrl.set_timeline_hover_time(8.0)
+    ctrl.set_hovered_loop_arc((3.0, 8.0))
+    mock_doc = SimpleNamespace(get_element_by_id=lambda _id: None, remove_data_model=lambda _m: None)
+    tpanel.on_unmount(mock_doc)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+
+    # 3. Rail panel hide & unmount clear hovered legend bucket.
+    rpanel = capture_modules.rail.CaptureRailPanel()
+    ctrl.set_hovered_legend_bucket(2)
+    rpanel.on_visibility_changed(False)
+    assert ctrl._hovered_legend_bucket is None
+    ctrl.set_hovered_legend_bucket(1)
+    rpanel.on_unmount(mock_doc)
+    assert ctrl._hovered_legend_bucket is None
+
+
+def test_chase_34_view_turns_smoothly_across_180_reversal():
+    import math
+    slam_panel = importlib.import_module("lfs_plugins.slam_panel")
+    # Forward pose along +Z, then direct 180-degree reversal along -Z.
+    pose_fwd = {"center": (0.0, 0.0, 5.0), "forward": (0.0, 0.0, 1.0), "scene_scale_unit": 1.0}
+    eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(None, None, None, None, pose_fwd, 0.25, 0.0)
+    assert fwd[2] > 0.8
+
+    # Reversing directly 180 degrees along -Z must smoothly turn via wrapped yaw instead of locking at +Z.
+    pose_rev = {"center": (0.0, 0.0, 4.0), "forward": (0.0, 0.0, -1.0), "scene_scale_unit": 1.0}
+    for i in range(16):
+        eye, tgt, _up, sc, fwd = slam_panel._chase_34_view(eye, tgt, sc, fwd, pose_rev, 0.25, 0.25 * (i + 1))
+        assert math.isfinite(fwd[0]) and math.isfinite(fwd[2])
+    assert fwd[2] < -0.5
+
+
+def test_step5_handoff_respects_show_overlays_and_frustum_toggle(capture_modules, monkeypatch):
+    handoff_mod = importlib.import_module(f"{capture_modules.controller.__package__}.handoff")
+    settings = SimpleNamespace(
+        show_camera_frustums=False,
+        camera_frustum_scale=0.1,
+    )
+    monkeypatch.setattr(handoff_mod.lf, "get_render_settings", lambda: settings, raising=False)
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.session = object()
+    ctrl.publisher = SimpleNamespace(sync_proposed_cameras=lambda *_a: None)
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = False
+    ctrl.visual_opts["show_camera_frustum"] = True
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is False
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = True
+    ctrl.visual_opts["show_camera_frustum"] = False
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is False
+
+    ctrl._step5_frustums_applied = False
+    ctrl.visual_opts["show_overlays"] = True
+    ctrl.visual_opts["show_camera_frustum"] = True
+    ctrl._apply_proposed_cameras_to_viewport([1])
+    assert settings.show_camera_frustums is True
+
+
+def test_capture_controller_shutdown_drains_pools_and_blocks_unmount_recreation(capture_modules, monkeypatch):
+    cmod = capture_modules.controller
+    ctrl = cmod.CaptureController()
+    session_stopped = []
+    ctrl.session = SimpleNamespace(stop=lambda: session_stopped.append(True))
+    scrub_calls = []
+    pool_calls = []
+    ctrl._scrub_pool = SimpleNamespace(shutdown=lambda **kw: scrub_calls.append(kw))
+    ctrl.pool = SimpleNamespace(shutdown=lambda **kw: pool_calls.append(kw))
+    monkeypatch.setattr(cmod, "_CONTROLLER", ctrl)
+    monkeypatch.setattr(cmod, "_SHUTTING_DOWN", False)
+
+    cmod.shutdown()
+    assert session_stopped == [True]
+    assert scrub_calls == [{"wait": True, "cancel_futures": True}]
+    assert pool_calls == [{"wait": True, "cancel_futures": True}]
+    assert cmod.get_existing() is None
+
+    # Unmounting panels after shutdown must NOT recreate a new controller singleton.
+    mock_doc = SimpleNamespace(get_element_by_id=lambda _id: None, remove_data_model=lambda _m: None)
+    expanded_mod = importlib.import_module(f"{cmod.__package__}.expanded_preview")
+    capture_modules.rail.CaptureRailPanel().on_unmount(mock_doc)
+    capture_modules.timeline.CaptureTimelinePanel().on_unmount(mock_doc)
+    expanded_mod.CaptureExpandedPreview().on_unmount(mock_doc)
+    assert cmod._CONTROLLER is None
+    monkeypatch.setattr(cmod, "_SHUTTING_DOWN", False)
+
+
+def test_step5_cancel_button_present_in_capture_rail_rml():
+    import xml.etree.ElementTree as ET
+
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    container = next(
+        el for el in root.iter("div")
+        if "cs-dataset-export-progress" in el.get("class", "").split()
+    )
+    cancel_btns = [
+        btn for btn in container.iter("button")
+        if btn.get("data-event-click") == "cancel_handoff"
+    ]
+    assert len(cancel_btns) == 1
+    assert cancel_btns[0].get("data-if") == "can_cancel_handoff"
+
+
+def test_step5_cancel_transient_handoff_aborts_without_disk_fallback_or_error(
+    capture_modules, monkeypatch,
+):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.status[5] = "ready"
+
+    native_cancelled = []
+
+    class FakeOpenCancellation:
+        def cancel(self):
+            native_cancelled.append(True)
+
+    monkeypatch.setattr(handoff_mod.lf, "capture", SimpleNamespace(OpenCancellation=FakeOpenCancellation), raising=False)
+    entered = Event()
+    release = Event()
+    export_called = []
+
+    def prepare(_frame_sel, _gen, *, progress=None, cancel=None):
+        assert isinstance(cancel, FakeOpenCancellation)
+        if callable(progress):
+            progress(1, 2, 10)
+        entered.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=prepare,
+        export_colmap=lambda *a, **kw: export_called.append((a, kw)),
+    )
+    try:
+        ctrl.train()
+        assert entered.wait(timeout=5)
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl.can_cancel_handoff() is True
+
+        ctrl.cancel_handoff()
+        assert native_cancelled == [True]
+        assert ctrl.handoff_phase == "cancelling"
+        assert ctrl.status[5] == "running"
+        assert ctrl.can_cancel_handoff() is False
+        assert ctrl.source_change_blocked() is True
+        # While still cancelling, polling keeps cancelling state and blocks new exports.
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "cancelling"
+
+        release.set()
+        ctrl.handoff_future.result(timeout=5) if False else None
+        # Wait for worker completion then poll cleanly.
+        fut = ctrl.handoff_future
+        assert fut is not None
+        with pytest.raises(handoff_mod.CancelledError):
+            fut.result(timeout=5)
+        ctrl._poll_handoff()
+
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.status[5] == "ready"
+        assert ctrl.error == ""
+        assert ctrl.session is not None
+        assert export_called == []
+        assert ctrl.dataset_export_only is False
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_step5_cancel_dataset_export_waits_for_worker_and_protects_destination(
+    capture_modules, monkeypatch, tmp_path,
+):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.status[5] = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+
+    native_cancelled = []
+
+    class FakeOpenCancellation:
+        def cancel(self):
+            native_cancelled.append(True)
+
+    monkeypatch.setattr(handoff_mod.lf, "capture", SimpleNamespace(OpenCancellation=FakeOpenCancellation), raising=False)
+    target = tmp_path / "walk_capture_dataset"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+
+    entered = Event()
+    release = Event()
+
+    def export_colmap(staging, *_args, cancel=None, **_kwargs):
+        assert isinstance(cancel, FakeOpenCancellation)
+        (Path(staging) / "images").mkdir()
+        (Path(staging) / "images" / "0001.jpg").write_bytes(b"partial")
+        entered.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _validate_dataset_destination=Mock(),
+        export_colmap=export_colmap,
+    )
+    try:
+        ctrl.export_dataset()
+        assert entered.wait(timeout=5)
+        assert ctrl.handoff_phase == "exporting"
+        assert ctrl.dataset_export_only is True
+        assert ctrl.can_cancel_handoff() is True
+
+        ctrl.cancel_handoff()
+        assert native_cancelled == [True]
+        assert ctrl.handoff_phase == "cancelling"
+        assert ctrl.can_cancel_handoff() is False
+        # Clicking export again while cancelling must be ignored.
+        old_future = ctrl.export_future
+        ctrl.export_dataset()
+        assert ctrl.export_future is old_future
+
+        release.set()
+        with pytest.raises(handoff_mod.CancelledError):
+            old_future.result(timeout=5)
+        ctrl._poll_handoff()
+
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.status[5] == "ready"
+        assert ctrl.dataset_export_only is False
+        assert ctrl.error == ""
+        assert ctrl.exported_dataset_dir == ""
+        # Staging temp directory cleaned up and destination never created.
+        assert list(tmp_path.iterdir()) == []
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_step5_cancel_after_publication_commit_does_not_hide_or_delete_dataset(
+    capture_modules, monkeypatch, tmp_path,
+):
+    handoff_mod = sys.modules[capture_modules.controller.__package__ + ".handoff"]
+    cancel = handoff_mod._HandoffCancel()
+    staging = tmp_path / "staging"
+    (staging / "images").mkdir(parents=True)
+    (staging / "sparse").mkdir(parents=True)
+    (staging / "images" / "a.jpg").write_bytes(b"img")
+    (staging / "sparse" / "cameras.bin").write_bytes(b"cam")
+    dest = tmp_path / "published"
+
+    # Once commit starts, request_cancel() must return False and publication must succeed intact.
+    assert cancel.begin_commit() is True
+    assert cancel.request_cancel() is False
+    assert cancel.is_committed() is True
+
+    # A second _HandoffCancel where cancel arrives before begin_commit() aborts cleanly before touching dest.
+    cancel2 = handoff_mod._HandoffCancel()
+    assert cancel2.request_cancel() is True
+    assert cancel2.begin_commit() is False
+    with pytest.raises(handoff_mod.CancelledError):
+        handoff_mod.SlamHandoffMixin._publish_dataset(staging, dest, cancel=cancel2, exact_path=True)
+    assert not dest.exists()
+
+    # Publishing with an active cancel completes cleanly and marks committed.
+    cancel3 = handoff_mod._HandoffCancel()
+    published_path, backup = handoff_mod.SlamHandoffMixin._publish_dataset(
+        staging, dest, cancel=cancel3, exact_path=True,
+    )
+    assert published_path == str(dest)
+    assert backup is None
+    assert cancel3.is_committed() is True
+    assert cancel3.request_cancel() is False
+    assert (dest / "sparse" / "cameras.bin").read_bytes() == b"cam"
+
+
+def test_step5_native_lf_cancelled_error_never_triggers_disk_fallback(capture_modules, monkeypatch):
+    module = capture_modules.controller
+    handoff_mod = sys.modules[module.__package__ + ".handoff"]
+
+    class FakeLfCancelledError(RuntimeError):
+        pass
+
+    monkeypatch.setattr(handoff_mod.lf, "CancelledError", FakeLfCancelledError, raising=False)
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    export_called = []
+
+    def prepare(*_args, **_kwargs):
+        raise FakeLfCancelledError("Operation cancelled")
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=prepare,
+        export_colmap=lambda *a, **kw: export_called.append(True),
+    )
+    try:
+        ctrl.train()
+        with pytest.raises(handoff_mod.CancelledError):
+            ctrl.handoff_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "ready"
+        assert ctrl.error == ""
+        assert export_called == []
+    finally:
+        ctrl.pool.shutdown(wait=True)
 

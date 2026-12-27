@@ -6222,6 +6222,7 @@ namespace lfs::vis {
                 part.means = point_cloud.means;
                 part.colors = point_cloud.colors;
                 part.revision = point_cloud.render_cache_revision;
+                part.positions_revision = point_cloud.effectivePositionsRevision();
                 part.means_ptr = point_cloud.means.data_ptr();
                 part.colors_ptr = point_cloud.colors.data_ptr();
                 part.means_shape = point_cloud.means.shape();
@@ -6232,6 +6233,7 @@ namespace lfs::vis {
                 part.offset = offset;
                 part.count = static_cast<size_t>(point_cloud.size());
                 part.visible = scene_.isNodeEffectivelyVisible(node->id);
+                part.prefer_linear_streaming = point_cloud.prefer_linear_streaming;
                 offset += part.count;
                 parts.push_back(std::move(part));
             }
@@ -6265,9 +6267,9 @@ namespace lfs::vis {
                                                                  });
                 const core::DataType target_color_dtype =
                     all_u8_colors ? core::DataType::UInt8 : core::DataType::Float32;
-                const size_t target_point_bytes =
-                    3 * sizeof(float) +
-                    (target_color_dtype == core::DataType::UInt8 ? 3 * sizeof(uint8_t) : 3 * sizeof(float));
+                const size_t target_color_bytes =
+                    target_color_dtype == core::DataType::UInt8 ? 3 * sizeof(uint8_t) : 3 * sizeof(float);
+                const size_t target_point_bytes = 3 * sizeof(float) + target_color_bytes;
                 const auto source_identity_matches = [](const MergedPointCloudCachePart& old,
                                                         const MergedPointCloudCachePart& current) {
                     return old.node_uuid == current.node_uuid &&
@@ -6279,13 +6281,16 @@ namespace lfs::vis {
                                            const MergedPointCloudCachePart& part,
                                            size_t source_begin,
                                            size_t destination_begin,
-                                           size_t count) {
+                                           size_t count,
+                                           bool copy_positions = true) {
                     if (count == 0)
                         return;
-                    const auto means = as_cuda_float(
-                        part.source->means.slice(0, source_begin, source_begin + count));
-                    means_destination.slice(0, destination_begin, destination_begin + count)
-                        .copy_from(means);
+                    if (copy_positions) {
+                        const auto means = as_cuda_float(
+                            part.source->means.slice(0, source_begin, source_begin + count));
+                        means_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(means);
+                    }
                     const auto src_colors_slice =
                         part.source->colors.slice(0, source_begin, source_begin + count);
                     if (colors_destination.dtype() == core::DataType::UInt8 &&
@@ -6317,6 +6322,8 @@ namespace lfs::vis {
                         cache.merged->colors = cache.colors_storage.slice(0, 0, cache.logical_points);
                     }
                     cache.merged->render_cache_revision = cache.revision;
+                    cache.merged->positions_revision = cache.positions_revision;
+                    cache.merged->prefer_linear_streaming = cache.prefer_linear_streaming;
                     cache.merged->attribute_names = point_cloud_nodes.front()->point_cloud->attribute_names;
                 };
                 const auto full_rebuild = [&](const bool deletion_rebuild) {
@@ -6343,9 +6350,12 @@ namespace lfs::vis {
                     cache.parts = parts;
                     cache.transforms.clear();
                     cache.visibility.clear();
+                    cache.prefer_linear_streaming = false;
                     for (const auto& part : cache.parts) {
                         cache.transforms.push_back(part.world_transform);
                         cache.visibility.push_back(part.visible);
+                        if (part.visible && part.prefer_linear_streaming)
+                            cache.prefer_linear_streaming = true;
                     }
                     cache.transform_indices =
                         total == 0
@@ -6354,6 +6364,7 @@ namespace lfs::vis {
                             : std::make_shared<core::Tensor>(
                                   cache.transform_indices_storage.slice(0, 0, total));
                     ++cache.revision;
+                    cache.positions_revision = cache.revision;
                     cache.force_full_upload = true;
                     cache.dirty_ranges = total == 0
                                              ? std::vector<std::pair<size_t, size_t>>{}
@@ -6492,16 +6503,20 @@ namespace lfs::vis {
                         layout_changed = true;
                     }
 
+                    bool positions_changed = layout_changed;
                     for (size_t i = 0; i < parts.size(); ++i) {
                         const auto& old = cache.parts[i];
                         const auto& current = parts[i];
-                        const bool content_changed = current.revision == 0 ||
+                        const bool part_pos_changed = current.positions_revision == 0 ||
+                                                      old.positions_revision != current.positions_revision ||
+                                                      old.means_ptr != current.means_ptr ||
+                                                      old.means_shape != current.means_shape ||
+                                                      old.means_dtype != current.means_dtype;
+                        const bool content_changed = part_pos_changed ||
+                                                     current.revision == 0 ||
                                                      old.revision != current.revision ||
-                                                     old.means_ptr != current.means_ptr ||
                                                      old.colors_ptr != current.colors_ptr ||
-                                                     old.means_shape != current.means_shape ||
                                                      old.colors_shape != current.colors_shape ||
-                                                     old.means_dtype != current.means_dtype ||
                                                      old.colors_dtype != current.colors_dtype;
                         if (content_changed && current.count > 0 && !count_changed[i]) {
                             size_t copy_begin = 0;
@@ -6516,10 +6531,12 @@ namespace lfs::vis {
                             if (copy_begin < current.count) {
                                 const size_t copy_count = current.count - copy_begin;
                                 copy_node(cache.means_storage, cache.colors_storage, current,
-                                          copy_begin, current.offset + copy_begin, copy_count);
+                                          copy_begin, current.offset + copy_begin, copy_count,
+                                          /*copy_positions=*/part_pos_changed);
                                 cache.dirty_ranges.emplace_back(current.offset + copy_begin, copy_count);
-                                operation_bytes += copy_count * target_point_bytes;
+                                operation_bytes += copy_count * (part_pos_changed ? target_point_bytes : target_color_bytes);
                                 data_changed = true;
+                                positions_changed = positions_changed || part_pos_changed;
                             }
                         }
                     }
@@ -6552,6 +6569,7 @@ namespace lfs::vis {
                     size_t visibility_changes = 0;
                     cache.transforms.resize(parts.size());
                     cache.visibility.resize(parts.size());
+                    cache.prefer_linear_streaming = false;
                     for (size_t i = 0; i < parts.size(); ++i) {
                         if (!same_matrix(cache.parts[i].world_transform, parts[i].world_transform)) {
                             ++pose_changes;
@@ -6561,6 +6579,8 @@ namespace lfs::vis {
                         }
                         cache.transforms[i] = parts[i].world_transform;
                         cache.visibility[i] = parts[i].visible;
+                        if (parts[i].visible && parts[i].prefer_linear_streaming)
+                            cache.prefer_linear_streaming = true;
                     }
                     if (layout_changed) {
                         cache.transform_indices =
@@ -6576,6 +6596,8 @@ namespace lfs::vis {
                     }
                     if (data_changed) {
                         ++cache.revision;
+                        if (positions_changed)
+                            ++cache.positions_revision;
                         point_cloud_render_cache_stats_.append_device_bytes += operation_bytes;
                         point_cloud_render_cache_stats_.device_bytes_moved += operation_bytes;
                     }
@@ -6666,10 +6688,14 @@ namespace lfs::vis {
                     state.point_cloud_visibility_mask = merged_point_cloud_cache_.visibility;
                     state.point_cloud_dirty_ranges = merged_point_cloud_cache_.dirty_ranges;
                     state.point_cloud_revision = merged_point_cloud_cache_.revision;
+                    state.point_cloud_positions_revision = merged_point_cloud_cache_.positions_revision;
+                    state.point_cloud_prefer_linear_streaming = merged_point_cloud_cache_.prefer_linear_streaming;
                     state.point_cloud_force_full_upload = merged_point_cloud_cache_.force_full_upload;
                 }
             } else if (visible_point_cloud_nodes.size() == 1) {
                 state.point_cloud = visible_point_cloud_nodes.front()->point_cloud.get();
+                state.point_cloud_prefer_linear_streaming =
+                    state.point_cloud && state.point_cloud->prefer_linear_streaming;
                 state.point_cloud_transform = rendering::dataWorldTransformToVisualizerWorld(
                     scene_.getWorldTransform(visible_point_cloud_nodes.front()->id));
             }

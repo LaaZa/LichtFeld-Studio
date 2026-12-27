@@ -24,6 +24,7 @@
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -81,6 +82,18 @@ namespace lfs::slam {
         return "idle";
     }
 
+    // Ordinary video tracking only. Rig, panorama and LiDAR sessions use separate engines.
+    [[nodiscard]] inline int submapWorkers(const size_t clip_count, const double duration,
+                                           const io::CaptureRange& range, const bool realtime,
+                                           const int requested, const double start_timestamp) {
+        const int workers = requested == 0 ? static_cast<int>(std::min<size_t>(4, clip_count))
+                                           : std::clamp(requested, 1, 4);
+        return !realtime && workers >= 2 && start_timestamp <= 0.0 && range.isDefault(duration) &&
+                       (clip_count >= 2 || duration >= 20.0)
+                   ? workers
+                   : 1;
+    }
+
     struct Options {
         std::filesystem::path video;
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.
@@ -136,6 +149,7 @@ namespace lfs::slam {
         std::shared_ptr<const CaptureSource> capture_source;  // Reuse the open panorama timeline while its source is unchanged.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
         bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking for single-lens captures (off by default).
+        bool ignore_sky = true;                               // Strictly SLAM-internal sky keypoint filtering via DA3 sky head; never exported to 3DGS masks/.
         bool operator_mask = true;                            // Find and mask the person carrying a dual-fisheye rig before calibration.
         std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
         std::filesystem::path floorplan_path;                 // Optional 2D architectural floorplan PNG for metric localization.
@@ -262,6 +276,7 @@ namespace lfs::slam {
         std::filesystem::path source_mask_path;  // Original native mask file on disk for image sequences.
         uint32_t source_video_index = 0;         // Clip index for multi-video captures.
         uint64_t source_frame_index = 0;         // Global CaptureSource frame index (used for CaptureMaskSpec lookup).
+        uint64_t source_frame_uid = UINT64_MAX;  // Full 64-bit worker/frame UID (UINT64_MAX = fallback to clip/id).
         std::filesystem::path source_video_path; // Per-sample native video path for multi-video captures.
         double source_local_timestamp = -1.0;    // Per-clip local presentation timestamp (seconds; < 0 if unset).
         int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.
@@ -524,6 +539,77 @@ namespace lfs::slam {
         std::vector<std::string> warnings;
     };
 
+    enum class SubmapWorkerState : uint8_t {
+        Queued = 0,
+        Tracking = 1,
+        Done = 2,
+        Merging = 3,
+        Failed = 4,
+        Cancelled = 5,
+    };
+    inline const char* submapWorkerStateName(const SubmapWorkerState state) noexcept {
+        switch (state) {
+        case SubmapWorkerState::Queued:
+            return "queued";
+        case SubmapWorkerState::Tracking:
+            return "tracking";
+        case SubmapWorkerState::Done:
+            return "done";
+        case SubmapWorkerState::Merging:
+            return "merging";
+        case SubmapWorkerState::Failed:
+            return "failed";
+        case SubmapWorkerState::Cancelled:
+            return "cancelled";
+        }
+        return "queued";
+    }
+
+    struct SubmapWorkerStatus {
+        uint32_t clip_index = 0;
+        uint32_t chunk_index = 0;
+        std::string clip_label;
+        int take_group_index = -1;
+        std::string take_label;
+        SubmapWorkerState state = SubmapWorkerState::Queued;
+        float progress = 0.0f;
+        size_t frames_processed = 0;
+        size_t keyframes = 0;
+        double median_reproj_px = 0.0;
+        size_t rot_priors = 0;
+        size_t orphan_submaps = 0;
+        bool has_attitude = false;
+        bool empty_warning = false;
+        bool high_reproj_warning = false;
+        std::string warning_text;
+    };
+
+    struct ActiveLandmarkSample {
+        uint32_t id = 0;
+        std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+        uint8_t lens_index = 0;
+        uint16_t track_length = 0;
+        float parallax_deg = 0.0f;
+    };
+
+    struct SubmapMergeSummary {
+        bool valid = false;
+        size_t submaps_total = 0;
+        size_t submaps_merged = 0;
+        size_t submaps_disconnected = 0;
+        size_t submaps_empty = 0;
+        size_t submaps_failed = 0;
+        size_t submaps_cancelled = 0;
+        size_t seam_matches = 0;
+        std::vector<std::string> disconnected_clip_names;
+        std::vector<std::string> empty_clip_names;
+        std::vector<std::string> failed_clip_names;
+        size_t fused_landmarks = 0;
+        bool global_ba_applied = false;
+        bool global_ba_budget_exhausted = false;
+        double merge_seconds = 0.0;
+    };
+
     struct Snapshot {
         GravityAlignment gravity_alignment; // All geometry stays raw; consumers apply outputAlignment once.
         bool gravity_leveling = true;       // Output control only. Estimation is identical in both arms.
@@ -547,12 +633,15 @@ namespace lfs::slam {
         size_t frames = 0, tracked_frames = 0, lost_frames = 0, features = 0, inliers = 0, keyframes = 0, map_points = 0;
         size_t masked_keypoints_rejected = 0;
         size_t masked_keypoints_in_mask = 0;
+        size_t sky_masked_keypoints = 0;
+        float sky_fraction = 0.0f;
         size_t orientation_samples = 0, orientation_predictions = 0;
         size_t acceleration_predictions = 0;
         double timestamp = 0, duration = 0, rmse = 0, processing_ms = 0;
         double progress_start_time = 0.0, progress_end_time = -1.0;
         double lidar_rmse_m = 0;
         double reprojection_median_px = 0;
+        double reprojection_rms_px = 0;
         double feature_ms = 0, tracking_ms = 0, publish_ms = 0;
         double decode_ms = 0, conversion_ms = 0, map_lock_wait_ms = 0, jpeg_ms = 0;
         double jpeg_ms_median = 0, jpeg_ms_mean = 0, jpeg_ms_p95 = 0;
@@ -650,6 +739,21 @@ namespace lfs::slam {
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
         size_t video_count = 1;
+        bool parallel_submap_active = false;
+        int followed_submap_index = -1;
+        int requested_submap_index = -1;
+        std::string followed_submap_label;
+        std::string followed_submap_state;
+        size_t followed_submap_loop_closures = 0;
+        std::vector<std::pair<double, double>> followed_submap_loop_arcs;
+        double followed_submap_timestamp = 0.0;
+        double followed_submap_duration = 0.0;
+        bool live_camera_is_ghost = false;
+        std::vector<ActiveLandmarkSample> active_tracked_landmarks;
+        std::vector<SubmapWorkerStatus> submap_workers;
+        SubmapMergeSummary submap_merge_summary;
+        std::vector<int> clip_take_group_indices;
+        std::vector<std::string> clip_take_labels;
         std::string source_color_matrix = "legacy";
         double fx = 0, fy = 0, cx = 0, cy = 0;
         core::Tensor preview; // Immutable CPU uint8 HWC RGB, owned by this snapshot.
@@ -739,6 +843,7 @@ namespace lfs::slam {
         std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
         // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
         std::optional<glm::dmat4> output_transform;
+        std::stop_token stop;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -774,6 +879,8 @@ namespace lfs::slam {
         void start(const Options& options);
         void pause(bool paused);
         void stop();
+        void setFollowedSubmap(int chunk_index);
+        [[nodiscard]] int followedSubmap() const noexcept;
         bool interruptFinalDrain(int signal);
         std::shared_ptr<const Snapshot> depthSnapshot() const;
         std::shared_ptr<const Snapshot> snapshot() const;
@@ -809,7 +916,8 @@ namespace lfs::slam {
             const DatasetFrameSelectionOptions& frame_selection = {},
             const DatasetExportProgress& progress = {},
             bool persist_dataset = false,
-            const std::optional<glm::dmat4>& output_transform = std::nullopt) const;
+            const std::optional<glm::dmat4>& output_transform = std::nullopt,
+            std::stop_token stop = {}) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

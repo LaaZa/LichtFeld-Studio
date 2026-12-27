@@ -42,7 +42,7 @@
 
 namespace lfs::slam {
     namespace {
-        constexpr size_t kMaxSiftBatch = 4;
+        constexpr size_t kMaxSiftBatch = 8;
         constexpr size_t kMaxDepthBatch = 4;
 
         void checkedCuda(const cudaError_t status) {
@@ -117,8 +117,10 @@ namespace lfs::slam {
                                const bool canonical_order,
                                SiftFingerprint* fingerprint,
                                const bool skip_physical_groups = false) {
-            if (features.getDroppedExtremaCount() != 0)
-                throw std::runtime_error("SIFT detector capacity exceeded");
+            if (features.getDroppedExtremaCount() != 0) {
+                LOG_WARN("SIFT detector capacity exceeded ({} extrema dropped); continuing with extracted features",
+                         features.getDroppedExtremaCount());
+            }
             points.clear();
             std::vector<const popsift::Descriptor*> rows;
             size_t extrema = 0;
@@ -736,7 +738,8 @@ namespace lfs::slam {
 
         bool ensureDepthLoadedOnWorker(const std::filesystem::path& requested_weights,
                                        const std::stop_token stop,
-                                       const std::function<void(std::string)>& report_status) {
+                                       const std::function<void(std::string)>& report_status,
+                                       const bool allow_download = true) {
             const auto normalized = canonicalWeightsPath(requested_weights);
             if (depth_model && loaded_depth_weights == normalized)
                 return true;
@@ -751,7 +754,7 @@ namespace lfs::slam {
 
             if (uses_default_cache) {
                 auto prepared = preprocessing::ensure_da3_weights(
-                    true,
+                    allow_download,
                     [stop] { return stop.stop_requested(); },
                     [&](const preprocessing::ModelPreparationPhase phase,
                         const std::uintmax_t done, const std::uintmax_t total) {
@@ -1244,7 +1247,8 @@ namespace lfs::slam {
                     }
                     try {
                         if (job.req.stop.stop_requested() ||
-                            !ensureDepthLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status)) {
+                            !ensureDepthLoadedOnWorker(job.req.weights, job.req.stop, job.req.report_status,
+                                                       job.req.allow_download)) {
                             throw std::runtime_error("DA3METRIC-LARGE inference cancelled");
                         }
                         core::CUDAStreamGuard stream_guard(depth_stream);

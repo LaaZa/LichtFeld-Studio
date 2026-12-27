@@ -1142,6 +1142,129 @@ namespace lfs::vis {
         return projection;
     }
 
+    std::shared_ptr<lfs::core::Tensor> RenderingManager::unpremultiplyRgbaToStraight(
+        const std::shared_ptr<lfs::core::Tensor>& premul_rgba) {
+        if (!premul_rgba || !premul_rgba->is_valid() || premul_rgba->ndim() != 3) {
+            return premul_rgba;
+        }
+        lfs::core::Tensor cpu = premul_rgba->cpu().contiguous();
+        const auto layout = lfs::rendering::detectImageLayout(cpu);
+        if (cpu.dtype() == lfs::core::DataType::Float32 &&
+            layout == lfs::rendering::ImageLayout::HWC && cpu.size(2) >= 4) {
+            const std::size_t count = static_cast<std::size_t>(cpu.size(0)) * cpu.size(1);
+            const std::size_t ch = static_cast<std::size_t>(cpu.size(2));
+            float* p = cpu.ptr<float>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                const float a = std::clamp(p[idx * ch + 3], 0.0f, 1.0f);
+                if (a <= 1e-6f) {
+                    p[idx * ch + 0] = 0.0f;
+                    p[idx * ch + 1] = 0.0f;
+                    p[idx * ch + 2] = 0.0f;
+                } else if (a < 1.0f) {
+                    const float inv = 1.0f / a;
+                    p[idx * ch + 0] = std::max(0.0f, p[idx * ch + 0] * inv);
+                    p[idx * ch + 1] = std::max(0.0f, p[idx * ch + 1] * inv);
+                    p[idx * ch + 2] = std::max(0.0f, p[idx * ch + 2] * inv);
+                }
+                p[idx * ch + 3] = a;
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        if (cpu.dtype() == lfs::core::DataType::Float32 &&
+            layout == lfs::rendering::ImageLayout::CHW && cpu.size(0) >= 4) {
+            const std::size_t plane = static_cast<std::size_t>(cpu.size(1)) * cpu.size(2);
+            float* p = cpu.ptr<float>();
+            for (std::size_t idx = 0; idx < plane; ++idx) {
+                const float a = std::clamp(p[3 * plane + idx], 0.0f, 1.0f);
+                if (a <= 1e-6f) {
+                    p[idx] = 0.0f;
+                    p[plane + idx] = 0.0f;
+                    p[2 * plane + idx] = 0.0f;
+                } else if (a < 1.0f) {
+                    const float inv = 1.0f / a;
+                    p[idx] = std::max(0.0f, p[idx] * inv);
+                    p[plane + idx] = std::max(0.0f, p[plane + idx] * inv);
+                    p[2 * plane + idx] = std::max(0.0f, p[2 * plane + idx] * inv);
+                }
+                p[3 * plane + idx] = a;
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        if (cpu.dtype() == lfs::core::DataType::UInt8 &&
+            layout == lfs::rendering::ImageLayout::HWC && cpu.size(2) >= 4) {
+            const std::size_t count = static_cast<std::size_t>(cpu.size(0)) * cpu.size(1);
+            const std::size_t ch = static_cast<std::size_t>(cpu.size(2));
+            uint8_t* p = cpu.ptr<uint8_t>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                const uint8_t a = p[idx * ch + 3];
+                if (a == 0) {
+                    p[idx * ch + 0] = 0;
+                    p[idx * ch + 1] = 0;
+                    p[idx * ch + 2] = 0;
+                } else if (a < 255) {
+                    const float inv = 255.0f / static_cast<float>(a);
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        p[idx * ch + c] = static_cast<uint8_t>(
+                            std::clamp(std::lround(static_cast<float>(p[idx * ch + c]) * inv), 0L, 255L));
+                    }
+                }
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        return premul_rgba;
+    }
+
+    std::shared_ptr<lfs::core::Tensor> RenderingManager::premultiplyRgba(
+        const std::shared_ptr<lfs::core::Tensor>& straight_rgba) {
+        if (!straight_rgba || !straight_rgba->is_valid() || straight_rgba->ndim() != 3) {
+            return straight_rgba;
+        }
+        lfs::core::Tensor cpu = straight_rgba->cpu().contiguous();
+        const auto layout = lfs::rendering::detectImageLayout(cpu);
+        if (cpu.dtype() == lfs::core::DataType::Float32 &&
+            layout == lfs::rendering::ImageLayout::HWC && cpu.size(2) >= 4) {
+            const std::size_t count = static_cast<std::size_t>(cpu.size(0)) * cpu.size(1);
+            const std::size_t ch = static_cast<std::size_t>(cpu.size(2));
+            float* p = cpu.ptr<float>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                const float a = std::clamp(p[idx * ch + 3], 0.0f, 1.0f);
+                p[idx * ch + 0] = std::max(0.0f, p[idx * ch + 0]) * a;
+                p[idx * ch + 1] = std::max(0.0f, p[idx * ch + 1]) * a;
+                p[idx * ch + 2] = std::max(0.0f, p[idx * ch + 2]) * a;
+                p[idx * ch + 3] = a;
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        if (cpu.dtype() == lfs::core::DataType::Float32 &&
+            layout == lfs::rendering::ImageLayout::CHW && cpu.size(0) >= 4) {
+            const std::size_t plane = static_cast<std::size_t>(cpu.size(1)) * cpu.size(2);
+            float* p = cpu.ptr<float>();
+            for (std::size_t idx = 0; idx < plane; ++idx) {
+                const float a = std::clamp(p[3 * plane + idx], 0.0f, 1.0f);
+                p[idx] = std::max(0.0f, p[idx]) * a;
+                p[plane + idx] = std::max(0.0f, p[plane + idx]) * a;
+                p[2 * plane + idx] = std::max(0.0f, p[2 * plane + idx]) * a;
+                p[3 * plane + idx] = a;
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        if (cpu.dtype() == lfs::core::DataType::UInt8 &&
+            layout == lfs::rendering::ImageLayout::HWC && cpu.size(2) >= 4) {
+            const std::size_t count = static_cast<std::size_t>(cpu.size(0)) * cpu.size(1);
+            const std::size_t ch = static_cast<std::size_t>(cpu.size(2));
+            uint8_t* p = cpu.ptr<uint8_t>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                const float a = static_cast<float>(p[idx * ch + 3]) / 255.0f;
+                for (std::size_t c = 0; c < 3; ++c) {
+                    p[idx * ch + c] = static_cast<uint8_t>(
+                        std::clamp(std::lround(static_cast<float>(p[idx * ch + c]) * a), 0L, 255L));
+                }
+            }
+            return std::make_shared<lfs::core::Tensor>(std::move(cpu));
+        }
+        return straight_rgba;
+    }
+
     std::shared_ptr<lfs::core::Tensor> RenderingManager::composeSplitViewCpu(
         const VulkanSplitViewParams& params, const glm::ivec2& output_size) {
         return composeSplitViewCpuImpl(params, output_size);
@@ -3355,11 +3478,13 @@ namespace lfs::vis {
                 if (!layouts || render_size.y <= 0) {
                     return;
                 }
+                const bool wipe = isSplitWipeActive();
                 frame.panels.clear();
                 const auto append_panel =
                     [&](const Viewport& viewport, const std::size_t index) {
                         const auto& layout = (*layouts)[index];
-                        const glm::ivec2 panel_size{std::max(layout.width, 1), render_size.y};
+                        const glm::ivec2 panel_size =
+                            wipe ? render_size : glm::ivec2{std::max(layout.width, 1), render_size.y};
                         const auto panel_view = frame_ctx.makeViewportData(viewport, panel_size);
                         lfs::vis::VulkanMeshViewportPanel panel{
                             .start_position = layout.start_position,
@@ -3367,6 +3492,7 @@ namespace lfs::vis {
                             .view_projection = panel_view.getProjectionMatrix() * panel_view.getViewMatrix(),
                             .camera_position = panel_view.translation,
                             .camera_backward = panel_view.rotation[2],
+                            .full_viewport_projection = wipe,
                             .orthographic = panel_view.orthographic};
                         if (frame_settings.equirectangular) {
                             panel.view = panel_view.getViewMatrix();
@@ -3376,7 +3502,7 @@ namespace lfs::vis {
                         frame.panels.push_back(panel);
                     };
                 append_panel(context.viewport, 0);
-                append_panel(split_view_service_.secondaryViewport(), 1);
+                append_panel(wipe ? context.viewport : split_view_service_.secondaryViewport(), 1);
             };
 
         struct RenderedPanel {
@@ -3480,9 +3606,11 @@ namespace lfs::vis {
             };
         // Meshes draw over this panel after composition.
         const auto mesh_background_panel = [&]() -> RenderedPanel {
-            const glm::vec4 color{
-                frame_settings.background_color,
-                environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox) ? 0.0f : 1.0f};
+            const bool transparent =
+                environmentBackgroundUsesTransparentViewerCompositing(frame_settings, has_learned_skybox);
+            const glm::vec4 color =
+                transparent ? glm::vec4(0.0f, 0.0f, 0.0f, 0.0f)
+                            : glm::vec4(frame_settings.background_color, 1.0f);
             if (!mesh_only_split_background_ ||
                 glm::any(glm::notEqual(mesh_only_split_background_color_, color))) {
                 auto image = lfs::core::Tensor::from_vector(
@@ -4347,7 +4475,9 @@ namespace lfs::vis {
                                                 *context.vulkan_context,
                                                 VksplatViewportRenderer::OutputSlot::SplitRight);
                                             if (read && *read) {
-                                                rgba_image = std::move(*read);
+                                                // SplitRight stores premultiplied RGBA on GPU; convert once to
+                                                // straight alpha before straight-alpha skybox compositing.
+                                                rgba_image = unpremultiplyRgbaToStraight(*read);
                                             } else {
                                                 LOG_WARN("VkSplat GT comparison skysphere readback failed: {}",
                                                          read ? "missing image payload" : read.error());
@@ -4859,6 +4989,8 @@ namespace lfs::vis {
                 pc_request.scene.node_visibility_mask = frame_ctx.scene_state.point_cloud_visibility_mask;
                 pc_request.scene.dirty_ranges = &frame_ctx.scene_state.point_cloud_dirty_ranges;
                 pc_request.scene.data_revision = frame_ctx.scene_state.point_cloud_revision;
+                pc_request.scene.positions_revision = frame_ctx.scene_state.point_cloud_positions_revision;
+                pc_request.scene.prefer_linear_streaming = frame_ctx.scene_state.point_cloud_prefer_linear_streaming;
                 pc_request.scene.force_full_upload = frame_ctx.scene_state.point_cloud_force_full_upload;
             }
 
@@ -4918,11 +5050,23 @@ namespace lfs::vis {
                        frame_ctx.scene_state.point_cloud->render_cache_revision != 0)
                         ? frame_ctx.scene_state.point_cloud->render_cache_revision
                         : data_revision;
+                const std::uint64_t pc_positions_revision =
+                    pc_request.scene.positions_revision != 0
+                        ? pc_request.scene.positions_revision
+                    : (rendering_standalone_point_cloud &&
+                       frame_ctx.scene_state.point_cloud &&
+                       frame_ctx.scene_state.point_cloud->effectivePositionsRevision() != 0)
+                        ? frame_ctx.scene_state.point_cloud->effectivePositionsRevision()
+                        : pc_content_revision;
                 vk_req.positions = positions_ptr;
                 vk_req.colors = colors_ptr;
-                vk_req.positions_revision = pc_content_revision;
+                vk_req.positions_revision = pc_positions_revision;
                 vk_req.colors_revision = pc_content_revision;
                 vk_req.dirty_ranges = pc_request.scene.dirty_ranges;
+                vk_req.prefer_linear_streaming =
+                    pc_request.scene.prefer_linear_streaming ||
+                    (rendering_standalone_point_cloud && frame_ctx.scene_state.point_cloud &&
+                     frame_ctx.scene_state.point_cloud->prefer_linear_streaming);
                 vk_req.force_full_upload = pc_request.scene.force_full_upload;
                 if (frame_settings.point_cloud_mode && has_visible_gaussian_model &&
                     model->has_deleted_mask() && model->deleted_mask_matches_size()) {
@@ -5000,7 +5144,8 @@ namespace lfs::vis {
                 split_view_service_.updateInfo(FrameResources{});
 
                 if (!frame_ctx.scene_state.meshes.empty() ||
-                    environmentBackgroundEnabled(frame_settings, has_learned_skybox)) {
+                    environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
+                    render_result->depth_image_view != VK_NULL_HANDLE) {
                     auto mesh_frame = populateMeshFrame(
                         frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
                     populate_split_mesh_panels(mesh_frame);
@@ -5390,13 +5535,23 @@ namespace lfs::vis {
                                              : vksplat_viewport_renderer_->readOutputImage(
                                                    *context.vulkan_context, output_slot);
                             if (image && *image) {
-                                auto corrected_image = applyViewportAppearanceCorrection(
-                                    std::move(*image),
+                                // Main slot uses premultiplied RGBA when transparent_viewer_compositing is active;
+                                // unpremultiply once before PPISP and straight-alpha lazy capture, then re-premultiply
+                                // for the premultiplied Vulkan viewport presentation blend.
+                                auto ppisp_input = transparent_viewer_compositing
+                                                       ? unpremultiplyRgbaToStraight(*image)
+                                                       : std::move(*image);
+                                auto corrected_straight = applyViewportAppearanceCorrection(
+                                    std::move(ppisp_input),
                                     scene_manager,
                                     frame_settings,
                                     frame_ctx.current_camera_id);
-                                corrected_image = ensure_cuda_viewport_image(
-                                    std::move(corrected_image),
+                                auto corrected_viewport =
+                                    (transparent_viewer_compositing && corrected_straight && corrected_straight->is_valid())
+                                        ? premultiplyRgba(corrected_straight)
+                                        : corrected_straight;
+                                auto corrected_image = ensure_cuda_viewport_image(
+                                    std::move(corrected_viewport),
                                     "VkSplat viewport PPISP correction");
                                 if (corrected_image && corrected_image->is_valid()) {
                                     if (context.offscreen_capture) {
@@ -5429,7 +5584,7 @@ namespace lfs::vis {
                                              capture_composite_request,
                                              metadata,
                                              render_size = render_result.size,
-                                             corrected_capture_image = corrected_image]()
+                                             corrected_capture_image = std::move(corrected_straight)]()
                                                 -> std::shared_ptr<lfs::core::Tensor> {
                                                 auto* const engine = getRenderingEngine();
                                                 if (!engine) {
@@ -5539,7 +5694,9 @@ namespace lfs::vis {
                                         LOG_ERROR("Failed to composite VkSplat viewport capture: rendering engine unavailable");
                                         return {};
                                     }
-                                    auto frame_image = std::move(*image);
+                                    // OutputSlot::Main stores premultiplied RGBA on GPU; convert once to straight alpha
+                                    // before passing to straight-alpha renderVideoCompositeFrame.
+                                    auto frame_image = unpremultiplyRgbaToStraight(*image);
                                     auto materialized = engine->materializeGpuFrame(
                                         frame_image,
                                         metadata,
@@ -5732,11 +5889,18 @@ namespace lfs::vis {
             clearVulkanMeshFrame();
         }
 
+        const bool has_rendered_depth =
+            (rendered_image || pending_split_view.enabled) &&
+            rendered_metadata.depth_panel_count > 0 &&
+            ((rendered_metadata.depth_panels[0].depth && rendered_metadata.depth_panels[0].depth->is_valid()) ||
+             (rendered_metadata.depth_panel_count > 1 &&
+              rendered_metadata.depth_panels[1].depth && rendered_metadata.depth_panels[1].depth->is_valid()));
         const bool publish_gpu_pass =
             (rendered_image || render_error.empty() || pending_split_view.enabled) &&
             (environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
              !frame_ctx.scene_state.meshes.empty() ||
-             pending_split_view.enabled);
+             pending_split_view.enabled ||
+             has_rendered_depth);
         if (publish_gpu_pass) {
             VulkanMeshFrame gpu_mesh_frame = populateMeshFrame(
                 frame_ctx, frame_settings, pending_split_view, environment_map_path, learned_skybox);
@@ -5813,6 +5977,11 @@ namespace lfs::vis {
                             if (!image) {
                                 LOG_ERROR("Failed to capture VkSplat split-view panel: {}", image.error());
                                 return {};
+                            }
+                            if (transparent_background && *image && (*image)->is_valid() && (*image)->ndim() == 3) {
+                                // SplitLeft/SplitRight store premultiplied RGBA (Float32 HWC) on GPU;
+                                // convert once to straight alpha before straight-alpha composeSplitViewCpu.
+                                return unpremultiplyRgbaToStraight(*image);
                             }
                             return std::move(*image);
                         };
