@@ -110,6 +110,8 @@ namespace lfs::slam {
         int take_group_index = -1;
         std::string take_label;
         std::string clip_label;
+
+        [[nodiscard]] size_t estimatedSamples(size_t source_frames, double target_fps) const;
     };
 
     // Splits a long recording into `worker_count` (clamped to [2, 4]) overlapping time chunks.
@@ -166,7 +168,8 @@ namespace lfs::slam {
                                                               double session_budget_seconds) noexcept;
 
     // Computes the unified merged Global BA time budget (seconds) scaled for large multi-video
-    // keyframe graphs while preserving zero (disabled), normal-sized maps, and tight custom caps.
+    // keyframe graphs while preserving zero (disabled), normal-sized maps, tight custom caps,
+    // and explicit caller budgets above the adaptive cap.
     [[nodiscard]] double computeAdaptiveMergedBaBudgetSeconds(size_t total_keyframes,
                                                               double requested_budget_seconds) noexcept;
 
@@ -189,7 +192,9 @@ namespace lfs::slam {
 
     // Aligns and merges `submaps` into `target_map` / `target_camera` using PlaceDB retrieval,
     // batched GPU SIFT matching, RANSAC Sim(3)/SE(3) verification, duplicate landmark fusion,
-    // and bounded sparse Global BA.
+    // and bounded sparse Global BA. Successfully merged `TrackedSubmap::map` instances are
+    // released once fused into `target_map` to avoid holding duplicate maps during Global BA;
+    // unmerged, disconnected, and cancelled submaps retain their maps.
     [[nodiscard]] SubmapMergeReport mergeSubmaps(
         engine::SlamMap& target_map,
         engine::CameraModel& target_camera,
@@ -225,7 +230,10 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
-        std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
+        using ImagePaths = std::unordered_map<uint64_t, std::filesystem::path>;
+        ImagePaths keyframe_image_paths;
+
+        void finishMerge(std::vector<ImagePaths>& worker_images, std::stop_token stop);
 
         void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts) {
             total_frames_processed += frames;

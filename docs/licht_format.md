@@ -113,6 +113,67 @@ not copied again, because generation 2's table of contents just points back at
 the bytes generation 1 already wrote. The preview thumbnail is a stored `THMB`
 chunk; the head stores only its locator, which updates atomically on publish.
 
+### Preview locator
+
+A file manager can show the thumbnail without parsing chunks or indexes. It reads
+the 256-byte superblock at offset 0 and the two 4096-byte head slots at offsets
+4096 and 8192. All integers are little-endian.
+
+The superblock starts with the magic `89 4C 46 53 0D 0A 1A 0A`, has the major
+format version (1) as a `u16` at offset 8 and the project and file ids at offsets
+24 and 40, and ends with the CRC32c of the bytes before it. Each head slot has
+these fields:
+
+| Offset | Type | Field |
+|--------|------|-------|
+| 0 | 8 bytes | Magic, `LFSHEAD\0` |
+| 8 | `u32` | Slot number, 0 or 1 |
+| 12 | `u32` | Slot size, 4096 |
+| 16 | `u64` | Head sequence, at least 1 |
+| 24 | `u64` | Generation, at least 1 |
+| 32 | 32 bytes | Project and file ids, equal to those in the superblock |
+| 64 | 16 bytes | Commit id, not all zero |
+| 80 | `u64` | Commit record offset, at least 65536 and aligned to 64 bytes |
+| 88 | `u64` | Commit record size, 256 |
+| 96 | `u64` | End of the committed data, equal to the commit record offset plus 256 |
+| 104 | `u32` | Copy of the commit record's CRC32c |
+| 108 | `u32` | Flags, 0 |
+| 112 | `u64` | Preview offset, at least 65600, or 0 when the project has no preview |
+| 120 | `u32` | Preview size in bytes, 1 to 16 MiB, or 0 without a preview |
+| 124 | `u32` | Preview format, 1 for PNG, or 0 without a preview |
+| 128 | 3964 bytes | Reserved, all zero |
+| 4092 | `u32` | CRC32c of the 4092 bytes before it |
+
+Use the valid head with the highest sequence. A head is not valid when its CRC or
+ids do not match, when its committed data ends past the end of the file, or when
+any other field breaks the rules above. A preview must be aligned to 64 bytes, start
+after the reserved 65536 bytes and one 64-byte chunk header, and end inside the
+committed data. If the newest head is not valid, use the other one.
+
+The preview range holds a complete PNG file. The container does not check the
+image, so check its header, dimensions, and chunks before decoding it.
+
+The native C++ thumbnailer in [`src/thumbnail/`](../src/thumbnail/) implements
+these rules across platforms:
+
+- Shared core ([`src/thumbnail/core/`](../src/thumbnail/core/)) validates the
+  superblock and both head slots (rejecting conflicting equal-sequence heads,
+  returning no preview when the newest valid head has no preview, and failing
+  without falling back when the selected head's PNG is invalid), checks IEEE
+  CRC32 on every PNG chunk, strips ancillary metadata, and enforces the
+  admission limits (16 MiB embedded PNG, 32768 max side, 32M max source
+  pixels, 4096 max chunks).
+- Linux CLI [`lichtfeld-thumbnailer`](../src/thumbnail/linux/main.cpp)
+  (`lichtfeld-thumbnailer %i %o %s`) decodes with a bounded allocator,
+  downscales preserving aspect ratio without upscaling (clamped to 16–1024 px,
+  default 512 px), and atomically writes normalized RGBA8 PNG output.
+- Windows COM provider [`LichtFeldThumbnail.dll`](../src/thumbnail/windows/com_provider.cpp)
+  (`IInitializeWithStream` + `IThumbnailProvider`, `ThreadingModel=Apartment`)
+  decodes validated bytes through native WIC (`CLSID_WICPngDecoder`), scales
+  with Fant filtering, and returns a premultiplied 32-bit `HBITMAP`
+  (`WTSAT_ARGB`); LichtFeld Studio stages a SHA-256 verified copy into
+  `%LOCALAPPDATA%\LichtFeld\ThumbnailProvider` and registers it under `HKCU`.
+
 ## Capability bits
 
 Each generation declares required reader and writer capabilities; a reader refuses

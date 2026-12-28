@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "rig_video.hpp"
+#include "dji_wire.hpp"
+#include "io/video/ffmpeg_logging.hpp"
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
@@ -10,14 +12,21 @@ extern "C" {
 #include <libavutil/mathematics.h>
 }
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <exception>
+#include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
+#include <semaphore>
 #include <stdexcept>
 #include <tbb/parallel_invoke.h>
 #include <tbb/task_arena.h>
+#include <thread>
 #include <utility>
 
 namespace lfs::slam {
@@ -53,6 +62,53 @@ namespace lfs::slam {
                 throw std::invalid_argument("Rig video timestamp must be finite and nonnegative");
         }
 
+        uint64_t probe_osmo_djmd_streams(const std::filesystem::path& path) {
+            io::video::install_ffmpeg_log_callback();
+            std::error_code ec;
+            if (path.empty() || !lfs::core::native_fs::is_regular_file(path, ec) || ec)
+                return 0;
+            AVFormatContext* raw = nullptr;
+            if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
+                return 0;
+            const auto close_fmt = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
+            const std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt(raw, close_fmt);
+
+            std::vector<int> djmd_streams;
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                const AVStream* s = fmt->streams[i];
+                if (s && s->codecpar && s->codecpar->codec_type == AVMEDIA_TYPE_DATA &&
+                    s->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd')) {
+                    djmd_streams.push_back(int(i));
+                }
+            }
+            if (djmd_streams.empty())
+                return 0;
+            std::ifstream file;
+            if (!core::open_file_for_read(path, std::ios::binary, file))
+                return 0;
+            uint64_t valid_count = 0;
+            for (const int sidx : djmd_streams) {
+                const AVIndexEntry* entry = avformat_index_get_entry(fmt->streams[sidx], 0);
+                if (!entry || entry->pos < 0 || entry->size <= 0 || entry->size > 16 * 1024 * 1024)
+                    continue;
+                std::string buf(static_cast<size_t>(entry->size), '\0');
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(entry->pos));
+                if (!file.read(buf.data(), static_cast<std::streamsize>(buf.size())))
+                    continue;
+                try {
+                    const auto header = dji::field(dji::field(buf, 1).bytes, 1).bytes;
+                    const auto schema = dji::field(header, 1).bytes;
+                    if (osmo::is_supported_schema(schema))
+                        ++valid_count;
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("Rig video: skipping non-Osmo djmd stream {}: {}", sidx, e.what());
+                    continue;
+                }
+            }
+            return valid_count;
+        }
+
         RigMetadataFormat metadata_format(const RigVideoInput& input) {
             if (input.metadata_format != RigMetadataFormat::Auto)
                 return input.metadata_format;
@@ -62,6 +118,8 @@ namespace lfs::slam {
             if (extension == ".insv")
                 return RigMetadataFormat::Insv;
             if (extension == ".osv")
+                return RigMetadataFormat::Osmo360;
+            if ((extension == ".mp4" || extension == ".mov") && probe_osmo_djmd_streams(input.path) > 0)
                 return RigMetadataFormat::Osmo360;
             return RigMetadataFormat::None;
         }
@@ -87,13 +145,73 @@ namespace lfs::slam {
         RigRecordingMetadata metadata;
         std::array<int64_t, 2> stream_start_ns{};
         std::array<std::optional<int64_t>, 2> previous_pts_ns;
+        std::array<uint64_t, 2> expected_osmo_streams{};
         bool resync_after_seek = false;
         std::chrono::steady_clock::time_point source_epoch{};
+        std::mutex metadata_mutex;
         tbb::task_arena pair_decode_arena{2};
+
+        // One outstanding pair at a time. The caller waits for lens 1 even
+        // when lens 0 fails, so a seek can never race a previous read.
+        std::binary_semaphore start_lens1{0}, done_lens1{0};
+        std::function<void()> read_lens1;
+        std::jthread lens1_worker;
+
+        ~Impl() {
+            if (lens1_worker.joinable()) {
+                lens1_worker.request_stop();
+                start_lens1.release();
+                lens1_worker.join();
+            }
+        }
+
+        void start_keyframe_worker() {
+            lens1_worker = std::jthread([this](std::stop_token shutdown) {
+                for (;;) {
+                    start_lens1.acquire();
+                    if (shutdown.stop_requested())
+                        return;
+                    read_lens1();
+                    read_lens1 = {};
+                    done_lens1.release();
+                }
+            });
+        }
+
+        template <typename Read>
+        void read_pair(const Read& read) {
+            std::array<std::exception_ptr, 2> errors{};
+            int device = -1;
+            const bool has_cuda = cudaGetDevice(&device) == cudaSuccess && device >= 0;
+            const auto read_one = [&](const size_t i) {
+                try {
+                    if (has_cuda && cudaSetDevice(device) != cudaSuccess)
+                        throw std::runtime_error("Cannot select CUDA device for rig video decode");
+                    read(i);
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
+                    errors[i] = std::current_exception();
+                }
+            };
+            if (lens1_worker.joinable()) {
+                read_lens1 = [&] { read_one(1); };
+                start_lens1.release();
+                read_one(0);
+                done_lens1.acquire();
+            } else {
+                pair_decode_arena.execute([&] {
+                    tbb::parallel_invoke([&] { read_one(0); }, [&] { read_one(1); });
+                });
+            }
+            for (const auto& error : errors)
+                if (error)
+                    std::rethrow_exception(error);
+        }
 
         size_t stream_count() const { return options.packed_layout ? 1 : videos.size(); }
 
         void ingest_metadata(const size_t camera, const VideoMetadataPacket& packet) {
+            const std::lock_guard lock(metadata_mutex);
             const auto started = std::chrono::steady_clock::now();
             auto it = std::find_if(metadata.osmo_streams.begin(), metadata.osmo_streams.end(),
                                    [&](const auto& stream) {
@@ -125,11 +243,22 @@ namespace lfs::slam {
                                      .count();
         }
 
-        double camera_timestamp(const size_t camera, const double timestamp) const {
+        double camera_offset(const size_t camera) const {
             const auto offset = checked_difference(
                 counters.rig_time_origin_ns,
                 checked_add(stream_start_ns[camera], counters.source_to_rig_offsets_ns[camera]));
-            return std::max(0.0, timestamp + double(offset) * 1e-9);
+            return double(offset) * 1e-9;
+        }
+
+        double camera_timestamp(const size_t camera, const double timestamp) const {
+            return std::max(0.0, timestamp + camera_offset(camera));
+        }
+
+        void reset_after_seek() {
+            previous_pts_ns = {};
+            resync_after_seek = true;
+            counters.finished = false;
+            counters.unequal_end_of_stream = false;
         }
     };
 
@@ -184,9 +313,16 @@ namespace lfs::slam {
             auto decoding = d.options.decoding;
             decoding.video_stream_index = input.video_stream_index;
             decoding.attitude_stream_index = input.attitude_stream_index;
+            if (decoding.keyframes_only && decoding.metadata_callback) {
+                decoding.metadata_callback = [this](const VideoMetadataPacket& packet) {
+                    const std::lock_guard lock(impl_->metadata_mutex);
+                    impl_->options.decoding.metadata_callback(packet);
+                };
+            }
             const bool metadata_owned_by_first_input = i == 1 && d.counters.shared_container_clock &&
                                                        d.metadata.formats[0] == RigMetadataFormat::Osmo360;
             if (d.metadata.formats[i] == RigMetadataFormat::Osmo360 && !metadata_owned_by_first_input) {
+                d.expected_osmo_streams[i] = probe_osmo_djmd_streams(input.path);
                 const auto user_callback = decoding.metadata_callback;
                 decoding.metadata_callback = [this, i, user_callback](const VideoMetadataPacket& packet) {
                     impl_->ingest_metadata(i, packet);
@@ -250,6 +386,9 @@ namespace lfs::slam {
             std::min(starts_in_rig_clock[0], starts_in_rig_clock[1]));
         if (d.options.decoding.source_epoch.time_since_epoch().count() != 0)
             setSourceEpoch(d.options.decoding.source_epoch);
+        if (d.options.decoding.keyframes_only && d.stream_count() == 2 && !d.options.decoding.causal_replay &&
+            !d.videos[0]->isImageSequence() && !d.videos[1]->isImageSequence())
+            d.start_keyframe_worker();
     }
 
     RigVideo::~RigVideo() = default;
@@ -314,42 +453,13 @@ namespace lfs::slam {
                     }
                     have_frame.fill(true);
                 }
-            } else if (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence()) {
-                std::array<std::exception_ptr, 2> decode_errors{};
-                const double t0 = d.camera_timestamp(0, minimum_timestamp);
-                const double t1 = d.camera_timestamp(1, minimum_timestamp);
-                d.pair_decode_arena.execute([&] {
-                    tbb::parallel_invoke(
-                        [&] {
-                            try {
-                                have_frame[0] = d.videos[0]->next(candidate.cameras[0], t0);
-                            } catch (...) {
-                                // LFS-CENSUS-OK(empty-catch): exception captured via std::current_exception() and rethrown below
-                                decode_errors[0] = std::current_exception();
-                            }
-                        },
-                        [&] {
-                            try {
-                                have_frame[1] = d.videos[1]->next(candidate.cameras[1], t1);
-                            } catch (...) {
-                                // LFS-CENSUS-OK(empty-catch): exception captured via std::current_exception() and rethrown below
-                                decode_errors[1] = std::current_exception();
-                            }
-                        });
+            } else {
+                d.read_pair([&](const size_t i) {
+                    have_frame[i] = d.videos[i]->next(candidate.cameras[i], d.camera_timestamp(i, minimum_timestamp),
+                                                      preview_deadline);
                 });
-                if (decode_errors[0])
-                    std::rethrow_exception(decode_errors[0]);
-                if (decode_errors[1])
-                    std::rethrow_exception(decode_errors[1]);
                 if (d.stop.stop_requested())
                     return false;
-            } else {
-                for (size_t i = 0; i < d.videos.size(); ++i) {
-                    have_frame[i] = d.videos[i]->next(candidate.cameras[i],
-                                                      d.camera_timestamp(i, minimum_timestamp));
-                    if (d.stop.stop_requested())
-                        return false;
-                }
             }
             for (size_t i = 0; i < have_frame.size(); ++i)
                 if (have_frame[i] && past_end(candidate.cameras[i].timestamp))
@@ -426,7 +536,8 @@ namespace lfs::slam {
 
         const int64_t target_ns = static_cast<int64_t>(std::llround(target_timestamp * 1e9));
         if (d.options.packed_layout || (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence())) {
-            while (next(output, 0.0)) {
+            // Packed lenses have one presentation clock and cannot straddle the cutoff.
+            while (next(output, d.options.packed_layout ? target_timestamp : 0.0)) {
                 if (static_cast<int64_t>(std::llround(output.timestamp * 1e9)) >= target_ns)
                     return true;
             }
@@ -437,6 +548,12 @@ namespace lfs::slam {
             return d.options.common_end_time && time + 1e-8 >= *d.options.common_end_time;
         };
         const std::array<double, 2> origin_min = {d.camera_timestamp(0, 0.0), d.camera_timestamp(1, 0.0)};
+        // The later PTS defines rig time. Keep its earliest permitted partner
+        // through conversion, then make the final decision in integer nanoseconds.
+        const double skew_margin = double(d.options.maximum_pair_skew_ns) * 1e-9;
+        std::array<double, 2> target_min{};
+        for (size_t i = 0; i < target_min.size(); ++i)
+            target_min[i] = std::max(origin_min[i], d.camera_timestamp(i, target_timestamp) - skew_margin);
         if (d.options.common_end_time && past_end(origin_min[0]) && past_end(origin_min[1])) {
             d.counters.finished = true;
             return false;
@@ -451,7 +568,7 @@ namespace lfs::slam {
 
             const auto read_stream = [&](const size_t i) -> bool {
                 VideoFrame next_frame;
-                if (!d.videos[i]->next(next_frame, origin_min[i]) || d.stop.stop_requested())
+                if (!d.videos[i]->next(next_frame, target_min[i]) || d.stop.stop_requested())
                     return false;
                 if (past_end(next_frame.timestamp))
                     return false;
@@ -466,8 +583,18 @@ namespace lfs::slam {
                 return true;
             };
 
-            have[0] = read_stream(0);
-            have[1] = read_stream(1);
+            const auto read_both_streams = [&] {
+                d.read_pair([&](const size_t i) { have[i] = read_stream(i); });
+            };
+
+            // A discarded pair can itself straddle target_min. Only its
+            // pre-target tail may be advanced outside post-seek resync.
+            bool aligning_cutoff = true;
+            const auto cutoff_tail = [&](const size_t i) {
+                return aligning_cutoff && target_min[1 - i] > origin_min[1 - i] &&
+                       checked_difference(in_rig_ns[i], d.counters.rig_time_origin_ns) < target_ns;
+            };
+            read_both_streams();
             if (d.stop.stop_requested())
                 return false;
             if (!have[0] && !have[1]) {
@@ -475,7 +602,7 @@ namespace lfs::slam {
                 return false;
             }
             if (have[0] != have[1]) {
-                if (!d.resync_after_seek) {
+                if (!d.resync_after_seek && !cutoff_tail(have[0] ? 0 : 1)) {
                     d.counters.unequal_end_of_stream = true;
                     throw std::runtime_error("Rig camera streams ended at different selected frames");
                 }
@@ -489,9 +616,13 @@ namespace lfs::slam {
                                               ? std::numeric_limits<int64_t>::max()
                                               : std::abs(skew_ns);
                 if (skew_ns == std::numeric_limits<int64_t>::min() || magnitude > d.options.maximum_pair_skew_ns) {
-                    if (d.resync_after_seek) {
-                        const size_t lagging = (in_rig_ns[0] < in_rig_ns[1]) ? 0 : 1;
+                    const size_t lagging = (in_rig_ns[0] < in_rig_ns[1]) ? 0 : 1;
+                    if (d.resync_after_seek || cutoff_tail(lagging)) {
                         if (!read_stream(lagging)) {
+                            if (!d.stop.stop_requested() && !d.resync_after_seek && !cutoff_tail(1 - lagging)) {
+                                d.counters.unequal_end_of_stream = true;
+                                throw std::runtime_error("Rig camera streams ended at different selected frames");
+                            }
                             if (!d.stop.stop_requested())
                                 d.counters.finished = true;
                             return false;
@@ -503,6 +634,7 @@ namespace lfs::slam {
                                              std::to_string(skew_ns) + " ns; no frame was paired or reused");
                 }
 
+                aligning_cutoff = false;
                 d.resync_after_seek = false;
                 d.counters.maximum_pair_skew_ns = std::max(d.counters.maximum_pair_skew_ns, magnitude);
                 const int64_t rig_ns = checked_difference(
@@ -525,8 +657,7 @@ namespace lfs::slam {
                     return true;
                 }
 
-                have[0] = read_stream(0);
-                have[1] = read_stream(1);
+                read_both_streams();
                 if (d.stop.stop_requested())
                     return false;
                 if (!have[0] && !have[1]) {
@@ -563,7 +694,9 @@ namespace lfs::slam {
                     (i == 1 && d.counters.shared_container_clock &&
                      d.metadata.formats[0] == RigMetadataFormat::Osmo360))
                     continue;
-                const auto expected = d.videos[i]->diagnostics().attitude_stream_candidates;
+                const auto expected = d.expected_osmo_streams[i] > 0
+                                          ? d.expected_osmo_streams[i]
+                                          : d.videos[i]->diagnostics().attitude_stream_candidates;
                 const auto known = [&] {
                     return std::count_if(d.metadata.osmo_streams.begin(), d.metadata.osmo_streams.end(),
                                          [i](const auto& stream) { return stream.input_camera_index == i; });
@@ -594,10 +727,43 @@ namespace lfs::slam {
             d.counters.failed = true;
             throw;
         }
-        d.previous_pts_ns = {};
-        d.resync_after_seek = true;
-        d.counters.finished = false;
-        d.counters.unequal_end_of_stream = false;
+        d.reset_after_seek();
+    }
+
+    std::vector<double> RigVideo::keyframeTimestamps(const size_t camera) const {
+        const auto& d = *impl_;
+        if (camera >= d.videos.size())
+            throw std::out_of_range("Invalid rig camera index");
+        auto times = d.videos[d.options.packed_layout ? 0 : camera]->keyframeTimestamps();
+        const double offset = d.camera_offset(camera);
+        for (double& time : times)
+            time -= offset;
+        return times;
+    }
+
+    bool RigVideo::seekForTarget(const double current_timestamp, const double target_timestamp) {
+        auto& d = *impl_;
+        validate_time(target_timestamp);
+        if (d.counters.failed)
+            throw std::runtime_error("Rig video pairing previously failed; reopen the input before seeking");
+        if (d.options.decoding.causal_replay || d.stop.stop_requested())
+            return false;
+        bool sought = false;
+        try {
+            for (size_t i = 0; i < d.stream_count(); ++i) {
+                if (d.metadata.formats[i] != RigMetadataFormat::None || d.videos[i]->isImageSequence())
+                    continue;
+                const double current = current_timestamp < 0.0 ? -1.0 : d.camera_timestamp(i, current_timestamp);
+                if (d.videos[i]->seekForTarget(current, d.camera_timestamp(i, target_timestamp)))
+                    sought = true;
+            }
+        } catch (...) {
+            d.counters.failed = true;
+            throw;
+        }
+        if (sought)
+            d.reset_after_seek();
+        return sought;
     }
 
     void RigVideo::setSourceEpoch(const std::chrono::steady_clock::time_point epoch) {

@@ -19,6 +19,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <istream>
 #include <limits>
 #include <ostream>
@@ -34,9 +35,10 @@ namespace lfs::training {
 
         constexpr size_t kMinCameras = 4;
         constexpr size_t kMinLandmarks = 64;
-        constexpr size_t kLandmarkNeighbors = 32;
-        constexpr float kNearLandmarkFraction = 0.45f; // conservative < half distance to nearest real surface
-        constexpr float kMedLandmarkFraction = 0.25f;
+        constexpr size_t kLandmarkNeighbors = 48;
+        constexpr size_t kMinNearNeighborRank = 4;     // >= 5th nearest landmark (0-indexed) resists isolated outliers
+        constexpr float kNearLandmarkFraction = 0.65f; // clear of nearest real surface while covering near-camera domes
+        constexpr float kMedLandmarkFraction = 0.45f;
         constexpr float kMaxExtentFraction = 0.15f;
         constexpr float kSuppressedSeedLogit = -5.0f;
 
@@ -139,7 +141,8 @@ namespace lfs::training {
 
     bool CameraClearance::build(const std::vector<SupportEnvelopeCameraSample>& cameras,
                                 const lfs::core::Tensor& initial_means,
-                                const lfs::core::Tensor& initial_opacity_raw) {
+                                const lfs::core::Tensor& initial_opacity_raw,
+                                std::string* const last_logged_summary) {
         clear();
         if (cameras.size() < kMinCameras || !initial_means.is_valid() || initial_means.ndim() != 2 ||
             initial_means.shape()[1] != 3 || initial_means.dtype() != lfs::core::DataType::Float32) {
@@ -267,7 +270,9 @@ namespace lfs::training {
         std::vector<float> radii_for_log;
         radii_for_log.reserve(unique_cams.size());
 
-        const size_t idx_p05 = std::min(k - 1u, static_cast<size_t>(std::floor(0.05 * static_cast<double>(k - 1u))));
+        const size_t idx_p10 = std::min(
+            k - 1u,
+            std::max(kMinNearNeighborRank, static_cast<size_t>(std::lround(0.10 * static_cast<double>(k - 1u)))));
         const size_t idx_p50 = k / 2u;
 
         for (const auto& c : unique_cams) {
@@ -275,9 +280,9 @@ namespace lfs::training {
             if (found < std::min<size_t>(8u, k))
                 continue;
             // nanoflann returns neighbors sorted by ascending squared distance.
-            const size_t i05 = std::min(idx_p05, found - 1u);
+            const size_t i10 = std::min(idx_p10, found - 1u);
             const size_t i50 = std::min(idx_p50, found - 1u);
-            const float d_near = std::sqrt(std::max(0.0f, ret_dist_sq[i05]));
+            const float d_near = std::sqrt(std::max(0.0f, ret_dist_sq[i10]));
             const float d_med = std::sqrt(std::max(0.0f, ret_dist_sq[i50]));
             const float r = std::min({kNearLandmarkFraction * d_near, kMedLandmarkFraction * d_med, max_r_cap});
             if (!std::isfinite(r) || r <= min_r)
@@ -296,9 +301,17 @@ namespace lfs::training {
         const float r_p10 = radii_for_log[radii_for_log.size() / 10u];
         const float r_p50 = radii_for_log[radii_for_log.size() / 2u];
         const float r_p90 = radii_for_log[(radii_for_log.size() * 9u) / 10u];
-        LOG_INFO("MRNF CameraClearance: built {} unique camera spheres across {} dyadic levels "
-                 "(r p10/p50/p90 = {:.3f}/{:.3f}/{:.3f}, cam_extent={:.2f})",
-                 _host_spheres.size(), _num_levels, r_p10, r_p50, r_p90, cam_extent);
+        const std::string summary = std::format(
+            "MRNF CameraClearance: built {} unique camera spheres across {} dyadic levels "
+            "(r p10/p50/p90 = {:.3f}/{:.3f}/{:.3f}, cam_extent={:.2f})",
+            _host_spheres.size(), _num_levels, r_p10, r_p50, r_p90, cam_extent);
+        if (last_logged_summary && *last_logged_summary == summary) {
+            LOG_DEBUG("{} (unchanged)", summary);
+        } else {
+            LOG_INFO("{}", summary);
+            if (last_logged_summary)
+                *last_logged_summary = summary;
+        }
         return true;
     }
 

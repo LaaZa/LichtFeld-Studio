@@ -130,6 +130,7 @@ add_library(lfs_video STATIC
         include/io/hdr_tonemap.hpp
         include/io/video/cube_lut.cuh
         include/io/video/cube_lut.hpp
+        include/io/video/ffmpeg_logging.hpp
         include/io/video/log_luts.hpp
         include/io/video/video_color.hpp
         include/io/video/video_encoder_interface.hpp
@@ -139,6 +140,7 @@ add_library(lfs_video STATIC
         include/io/video/video_extensions.hpp
         video/cube_lut.cpp
         video/dji_wire.hpp
+        video/ffmpeg_logging.cpp
         video/log_detection.hpp
         video/log_detection.cpp
         video/log_luts.cpp
@@ -271,6 +273,7 @@ endif()
 
 add_library(lfs_io STATIC
     collision_export.cpp
+    collision_mesh.cpp
     schematic.cpp
         # Implementation file only (header is in include/io/)
         loader.cpp
@@ -486,6 +489,7 @@ target_link_libraries(lfs_io
         assimp::assimp         # Multi-format mesh import
         lfs_tinyusdz           # USDA parser for flat Gaussian ParticleField interchange
         OpenMeshCore
+        OpenMeshTools
         spz_lib                # Niantic SPZ compressed format
 )
 target_compile_definitions(lfs_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)

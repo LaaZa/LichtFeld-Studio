@@ -2864,7 +2864,9 @@ namespace lfs::vis {
         FrameDemand demand;
         demand.viewport_export_locked = viewport_export_locked;
         const bool defer_training_preview = isPreparingTrainingPreview();
-        demand.scene_dirty = (!defer_training_preview && rendering_manager_ && rendering_manager_->pollDirtyState()) ||
+        const bool allow_deferred_pc_preview = shouldRenderDeferredPointCloudPreview();
+        demand.scene_dirty = ((!defer_training_preview || allow_deferred_pc_preview) &&
+                              rendering_manager_ && rendering_manager_->pollDirtyState()) ||
                              (vr_active_ && vr_->mirror().rendered);
         demand.continuous_input = input_controller_ && input_controller_->needsCameraAnimationFrame();
         const bool plugin_preload_running = python::is_plugin_preload_running();
@@ -2930,16 +2932,25 @@ namespace lfs::vis {
             now - display_refresh_queried_at_ < std::chrono::seconds(1))
             return gui_animation_frame_interval_;
 
+        const bool first_query = display_refresh_queried_at_ == std::chrono::steady_clock::time_point{};
         display_refresh_queried_at_ = now;
         float refresh_rate = 60.0f;
+        bool reported = false;
         if (window_manager_ && window_manager_->getWindow()) {
             const SDL_DisplayID display_id = SDL_GetDisplayForWindow(window_manager_->getWindow());
             if (const SDL_DisplayMode* const mode = SDL_GetCurrentDisplayMode(display_id);
-                mode && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f)
+                mode && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f) {
                 refresh_rate = mode->refresh_rate;
+                reported = true;
+            }
         }
         refresh_rate = std::clamp(refresh_rate, 30.0f, 240.0f);
-        gui_animation_frame_interval_ = 1.0 / static_cast<double>(refresh_rate);
+        const double interval = 1.0 / static_cast<double>(refresh_rate);
+        if (first_query || interval != gui_animation_frame_interval_) {
+            LOG_PERF("frame_pacing.display refresh_hz={} interval_ms={} source={}",
+                     refresh_rate, interval * 1000.0, reported ? "SDL" : "fallback");
+        }
+        gui_animation_frame_interval_ = interval;
         if (rendering_manager_) {
             rendering_manager_->frameDemandLedger().setDisplayInterval(
                 std::chrono::duration_cast<FrameClock::duration>(
@@ -3010,7 +3021,7 @@ namespace lfs::vis {
         }
         const bool defer_training_preview = isPreparingTrainingPreview();
         const bool poll_arena_retry = !defer_training_preview && rendering_manager_ &&
-                                      rendering_manager_->hasParkedArenaRetry();
+                                      rendering_manager_->hasParkedTrainingRetry();
         // The window manager ends a wait early for its own work, such as a due swapchain
         // resize, without reporting an event. One frame per display interval picks that up.
         if (poll_arena_retry)
@@ -3036,7 +3047,8 @@ namespace lfs::vis {
         // frame instead of rendering continuously through the hover delay.
         // Also min against RmlUi scheduled-update deadlines (CSS transitions, timers)
         // so finite-delay panels wake on time without gui_animation spin.
-        if (gui_manager_) {
+        // A frame already due cannot be brought forward by another panel walk.
+        if (gui_manager_ && (!wait_seconds || *wait_seconds > 0.0)) {
             if (const auto tooltip_wait = gui_manager_->secondsUntilTooltipReveal())
                 consider_timeout(std::max(kTooltipRevealMinWaitSeconds, *tooltip_wait),
                                  "tooltip_reveal");
@@ -3062,7 +3074,7 @@ namespace lfs::vis {
         }
 
         if (poll_arena_retry) {
-            // Poll only the arena here. A frame starts once it is ready or another wake is due.
+            // Poll only the arena/lock retry here. A frame starts once it is ready or another wake is due.
             const auto wait_started = std::chrono::steady_clock::now();
             const bool was_closing = window_manager_->shouldClose();
             double remaining = *wait_seconds;
@@ -3071,8 +3083,9 @@ namespace lfs::vis {
                 if (window_manager_->frameInput().had_event || hasPendingWork() ||
                     (!was_closing && window_manager_->shouldClose()))
                     break;
-                rendering_manager_->pollParkedArenaRetry();
-                if (!rendering_manager_->hasParkedArenaRetry()) {
+                rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+                rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
+                if (!rendering_manager_->hasParkedTrainingRetry()) {
                     timeout_source = kArenaReadyWake;
                     break;
                 }
@@ -3506,6 +3519,14 @@ namespace lfs::vis {
                trainer_manager_ &&
                trainer_manager_->isWaitingForFirstTrainingProgress();
     }
+
+    bool VisualizerImpl::shouldRenderDeferredPointCloudPreview() const {
+        return !vr_active_ &&
+               trainingPreviewDeferred() &&
+               startup_phase_ != StartupPhase::RestoringCheckpoint &&
+               rendering_manager_ &&
+               rendering_manager_->canRenderCachedPointCloudPreview();
+    }
     void VisualizerImpl::render() {
         if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
             return;
@@ -3560,10 +3581,11 @@ namespace lfs::vis {
                     std::chrono::duration<double>(ready_at - std::chrono::steady_clock::now()).count();
                 if (remaining <= 0.0)
                     break;
-                if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry() &&
+                if (rendering_manager_ && rendering_manager_->hasParkedTrainingRetry() &&
                     !isPreparingTrainingPreview()) {
-                    rendering_manager_->pollParkedArenaRetry();
-                    if (!rendering_manager_->hasParkedArenaRetry())
+                    rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+                    rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
+                    if (!rendering_manager_->hasParkedTrainingRetry())
                         break;
                     remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
                 }
@@ -3589,6 +3611,7 @@ namespace lfs::vis {
 
         // Tick Python frame callback for animations
         if (!python::is_plugin_preload_running() && python::has_frame_callback()) {
+            LOG_TIMER_THRESHOLD("frame_pacing.python_frame_callback", 2.0);
             python::tick_frame_callback(delta_time);
             if (rendering_manager_) {
                 rendering_manager_->markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
@@ -3708,6 +3731,7 @@ namespace lfs::vis {
 
         const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
         const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool deferred_pc_preview = shouldRenderDeferredPointCloudPreview();
         const bool preview_was_deferred = std::exchange(training_preview_deferred_, defer_training_preview);
         if (rendering_manager_) {
             if (preview_was_deferred && !defer_training_preview)
@@ -3717,7 +3741,8 @@ namespace lfs::vis {
             rendering_manager_->pollTrainingRefresh(
                 trainer_manager_ && trainer_manager_->isRunning(),
                 trainer_manager_ ? trainer_manager_->getCurrentIteration() : 0);
-            rendering_manager_->pollParkedArenaRetry();
+            rendering_manager_->pollParkedLockRetry(scene_manager_.get());
+            rendering_manager_->pollParkedArenaRetry(scene_manager_.get());
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
         auto* const window = window_manager_->getWindow();
@@ -3742,9 +3767,10 @@ namespace lfs::vis {
         // Reactive state updates can change view inputs without publishing a
         // render event. Reconcile those inputs before planning the frame, while
         // preserving existing surgical invalidations and deliberate deferrals.
-        if (has_rendered_view_fingerprint_ && !defer_training_preview &&
+        if (has_rendered_view_fingerprint_ && (!defer_training_preview || deferred_pc_preview) &&
             current_view_fingerprint != last_rendered_view_fingerprint_ &&
             rendering_manager_->pendingDirtyMask() == 0 &&
+            !rendering_manager_->hasParkedTrainingRetry() &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring) {
             rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::SceneChange, "view_inputs_changed");
         }
@@ -3778,7 +3804,7 @@ namespace lfs::vis {
             ledger_plan.view_flags[0] |= rendering_manager_->pendingDirtyMask();
             ledger_plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
         }
-        if (defer_training_preview)
+        if (defer_training_preview && !deferred_pc_preview)
             ledger_plan.render_views = 0;
         // Idle scratch maintenance can release CUDA allocations.
         // Leave it until the warmup worker releases the driver.
@@ -3788,6 +3814,7 @@ namespace lfs::vis {
         }
         if (has_rendered_view_fingerprint_ && !defer_training_preview && ledger_plan.present &&
             ledger_plan.render_views == 0 &&
+            !rendering_manager_->hasParkedTrainingRetry() &&
             !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring &&
             current_view_fingerprint != last_rendered_view_fingerprint_) {
             rendering_manager_->frameDemandLedger().countStaleView();
@@ -3869,20 +3896,30 @@ namespace lfs::vis {
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
             viewport_presentations = python::capture_viewport_presentations();
-            const auto vulkan_frame = vr_active_ ? vr_->mirror() : rendering_manager_->renderVulkanFrame(context);
+            const auto vulkan_frame = [&] {
+                LOG_TIMER_THRESHOLD("frame_pacing.render_view", 2.0);
+                return vr_active_
+                           ? vr_->mirror()
+                           : (deferred_pc_preview
+                                  ? rendering_manager_->renderCachedPointCloudPreview(context)
+                                  : rendering_manager_->renderVulkanFrame(context));
+            }();
             capture_view_rendered = vulkan_frame.rendered;
             if (!vulkan_frame.rendered)
                 viewport_presentations.clear();
             // Passive training previews must not restart the idle scratch release timer.
-            if (!(is_training && preview_refresh_only))
+            if (!deferred_pc_preview && !(is_training && preview_refresh_only))
                 rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
-            last_rendered_view_fingerprint_ = current_view_fingerprint;
-            has_rendered_view_fingerprint_ = true;
-            // A preview refresh parked until training frees the shared scratch
-            // changed nothing on screen; present once it has rendered.
-            if (preview_refresh_only && rendering_manager_->hasParkedArenaRetry()) {
+            if (vulkan_frame.rendered ||
+                (!vulkan_frame.deferred && !rendering_manager_->hasParkedTrainingRetry())) {
+                last_rendered_view_fingerprint_ = current_view_fingerprint;
+                has_rendered_view_fingerprint_ = true;
+            }
+            // A preview refresh parked until training frees the shared scratch or
+            // model locks changed nothing on screen; present once it has rendered.
+            if (preview_refresh_only && rendering_manager_->hasParkedTrainingRetry()) {
                 if (scene_capture_jobs_.hasActive())
                     scene_capture_jobs_.cancelActive();
                 waitForNextEvent(is_training);
@@ -3999,8 +4036,10 @@ namespace lfs::vis {
         // Every autonomous frame waits for its actual animation cadence. Input and
         // worker events wake the same blocking wait immediately.
         if (presented_gui_frame && !vr_active_) {
-            if (auto* const vulkan_context = window_manager_->getVulkanContext())
+            if (auto* const vulkan_context = window_manager_->getVulkanContext()) {
+                LOG_TIMER_THRESHOLD("frame_pacing.wait_for_next_frame_slot", 1.0);
                 static_cast<void>(vulkan_context->waitForNextFrameSlot());
+            }
         }
         if (presented_gui_frame)
             startStartupGpuPreparation();

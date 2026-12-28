@@ -158,6 +158,7 @@ namespace lfs::vis {
             // may differ from that extent.
             bool matches_viewport_extent = false;
             bool rendered = false; // Fresh output; cached and deferred results stay false.
+            bool deferred = false; // Contended, throttled, or parked retry; cached output may be stale.
             bool offscreen_unsupported = false;
 
             // Split-view right panel. The left panel reuses the `image` slot above
@@ -186,6 +187,10 @@ namespace lfs::vis {
 
         // Main render function
         VulkanFrameResult renderVulkanFrame(const RenderContext& context);
+        // Pure-Vulkan re-render of already uploaded point-cloud geometry for
+        // interactive camera motion during training initialization / PTX JIT.
+        [[nodiscard]] bool canRenderCachedPointCloudPreview() const;
+        VulkanFrameResult renderCachedPointCloudPreview(const RenderContext& context);
         // Stereo eyes at the given poses, one output slot per eye.
         [[nodiscard]] lfs::Result<std::array<VulkanFrameResult, 2>> renderVrEyes(
             VulkanContext& context, SceneManager& scene,
@@ -344,13 +349,20 @@ namespace lfs::vis {
         // The training preview refreshes on its own cadence, not only when an
         // unrelated redraw happens to notice it is due.
         void pollTrainingRefresh(bool is_training, int current_iteration);
+        void commitTrainingPreview(int current_iteration, bool restart_clock = false);
         [[nodiscard]] double secondsUntilTrainingRefresh() const;
         // Seconds until an over-budget navigation render may run (camera at
         // rest); +inf when no settle is pending.
         [[nodiscard]] double secondsUntilCameraSettle() const;
         // Re-arms a parked passive training refresh once its render can claim the arena.
-        void pollParkedArenaRetry();
+        void pollParkedArenaRetry(const SceneManager* scene_manager = nullptr);
         [[nodiscard]] bool hasParkedArenaRetry() const { return parked_arena_retry_ != 0; }
+        // Re-arms a parked render once trainer model/render locks are uncontended.
+        void pollParkedLockRetry(const SceneManager* scene_manager);
+        [[nodiscard]] bool hasParkedLockRetry() const { return parked_lock_retry_ != 0; }
+        [[nodiscard]] bool hasParkedTrainingRetry() const {
+            return parked_arena_retry_ != 0 || parked_lock_retry_ != 0;
+        }
         void retainVksplatScratch();
         [[nodiscard]] double secondsUntilVksplatScratchRelease() const;
 
@@ -498,11 +510,17 @@ namespace lfs::vis {
 
         // Entering computes ortho_scale so the view at the pivot matches the current
         // lens. Leaving ortho keeps the focal length the user set.
-        void setOrthographic(bool enabled, float viewport_height, float distance_to_pivot);
+        void setOrthographic(bool enabled, float viewport_height, float distance_to_pivot,
+                             bool preserve_camera_view_projection = false);
         // Projection switch for the live viewport. Entering derives each panel's scale from
         // the axial depth of its pivot; leaving moves each eye along its view axis so the
         // pivot plane keeps its on-screen size. Clears the primary panel's scale override.
-        void setOrthographic(bool enabled, Viewport& primary_viewport);
+        void setOrthographic(bool enabled, Viewport& primary_viewport,
+                             bool preserve_camera_view_projection = false);
+        // Saves the current viewport projection/focal settings before a training-camera jump
+        // temporarily overrides them, and restores them once normal navigation resumes.
+        void capturePreCameraViewProjection();
+        void restorePreCameraViewProjection();
         // Orthographic scale (raster pixels per world unit) at which a target of
         // target_height pixels shows the world extent of the live panel (focused panel
         // in independent split by default, or primary panel otherwise).
@@ -1205,11 +1223,18 @@ namespace lfs::vis {
         static constexpr auto GT_COMPARISON_IMAGE_RETRY_COOLDOWN = std::chrono::seconds(2);
 
         void applySplitModeChange(const SplitViewService::ModeChangeResult& result);
+        void syncPreCameraViewProjectionFlagLocked() noexcept {
+            has_pre_camera_view_projection_.store(
+                split_view_service_.hasPreCameraViewProjection(), std::memory_order_release);
+        }
         void queueCameraMetricsRefreshIfStale(SceneManager* scene_manager);
         void invalidateCameraMetricsRequests(bool clear_latest = false);
         void requestRenderFollowUp();
         // The frame renderVulkanFrame draws; that notes the custom effects it ran.
         VulkanFrameResult drawVulkanFrame(const RenderContext& context);
+        VulkanFrameResult renderCachedPointCloudPreviewImpl(
+            const RenderContext& context,
+            std::optional<DirtyMask> explicit_dirty = std::nullopt);
         // Execution facts only; host demand is resolved before submission.
         // Gives `state` the custom effect of the displayed bindings, or of an
         // export's, at timeline `time`, if one applies.
@@ -1218,6 +1243,8 @@ namespace lfs::vis {
         [[nodiscard]] static Error shaderWaitError(const Error& error, const std::stop_token& stop);
         [[nodiscard]] static Error shadersNotReady();
         void queueSharedScratchRetry(DirtyMask retry_dirty);
+        void queueLockRetry(DirtyMask retry_dirty);
+        void noteTrainingPreviewDeferred(DirtyMask frame_dirty);
         void notifyAsyncLodResultsReady();
         void requestResizeTrainingPause(TrainerManager* trainer_manager);
         void releaseResizeTrainingPause();
@@ -1307,6 +1334,7 @@ namespace lfs::vis {
         std::optional<std::string> import_render_result_;
         StaleFrameGuard vksplat_stale_frame_guard_;
         DirtyMask parked_arena_retry_ = 0;
+        DirtyMask parked_lock_retry_ = 0;
         bool last_trainer_actively_running_ = false;
         // Over-budget navigation: render when the camera has rested.
         bool camera_settle_pending_ = false;
@@ -1343,6 +1371,38 @@ namespace lfs::vis {
         // Submit serial of the last frame that drew the point cloud; its buffers
         // are released only after that frame has retired on the GPU.
         std::uint64_t point_cloud_last_frame_serial_ = 0;
+        struct CachedPointCloudFilters {
+            struct CropBox {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 min{0.0f};
+                glm::vec3 max{0.0f};
+                bool inverse = false;
+                bool desaturate = false;
+            };
+            struct CropEllipsoid {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 radii{1.0f};
+                bool inverse = false;
+                bool desaturate = false;
+            };
+            struct ViewVolume {
+                glm::mat4 to_local{1.0f};
+                glm::vec3 min{0.0f};
+                glm::vec3 max{0.0f};
+                bool cull_outside = false;
+            };
+            std::optional<CropBox> crop;
+            std::optional<CropEllipsoid> crop_ellipsoid;
+            std::vector<glm::vec2> crop_polygon_vertices;
+            bool has_crop_polygon = false;
+            glm::mat4 crop_polygon_to_local{1.0f};
+            float crop_polygon_half_depth = 1.0f;
+            bool crop_polygon_inverse = false;
+            bool crop_polygon_desaturate = false;
+            std::optional<ViewVolume> view_volume;
+        };
+        CachedPointCloudFilters cached_point_cloud_filters_;
+        bool cached_point_cloud_preview_active_ = false;
         // Advanced by every markDirty carrying SPLATS (SELECTION for the selection
         // revision) for a reason other than SettingsChange, from any thread: the
         // data may have changed in place, so the point cloud uploads it again.
@@ -1460,6 +1520,9 @@ namespace lfs::vis {
         std::atomic<uint32_t> dirty_mask_{DirtyFlag::ALL};
         int last_training_preview_iteration_ = -1;
         bool has_training_preview_iteration_ = false;
+        int pending_training_preview_iteration_ = -1;
+        bool has_pending_training_preview_iteration_ = false;
+        bool training_preview_deferred_ = false;
 
         RenderAnimationState animation_state_;
         std::optional<lfs::rendering::GaussianRevealState> sequencer_reveal_;
@@ -1522,6 +1585,7 @@ namespace lfs::vis {
 
         CameraInteractionService camera_interaction_service_;
         SplitViewService split_view_service_;
+        std::atomic<bool> has_pre_camera_view_projection_{false};
         std::optional<IndependentSplitOverrides> independent_panel_overrides_;
         ViewportFrameLifecycleService frame_lifecycle_service_;
 

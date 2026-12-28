@@ -31,6 +31,7 @@
 #include <core/native_fs.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/path_utils.hpp>
+#include <core/uuid.hpp>
 #include <cstdio>
 #include <format>
 #include <limits>
@@ -909,6 +910,12 @@ namespace lfs::slam {
                     ba_poses.push_back({kid, kf->pose_cw, idx == 0});
                 }
                 ba_points.reserve(target_map.landmarks.size());
+                size_t estimated_edges = 0;
+                for (const auto& [lm_id, lm] : target_map.landmarks) {
+                    if (lm && !lm->erased && lm->observations.size() >= 2 && lm->position.allFinite())
+                        estimated_edges += lm->observations.size();
+                }
+                ba_edges.reserve(estimated_edges);
                 for (const auto& [lm_id, lm] : target_map.landmarks) {
                     if (!lm || lm->erased || lm->observations.size() < 2 || !lm->position.allFinite())
                         continue;
@@ -2609,6 +2616,32 @@ namespace lfs::slam {
         return inputs;
     }
 
+    constexpr double kSubmapTimestampTolerance = 0.001;
+
+    // Use the same timestamp tolerance for the worker and its frame-budget estimate.
+    [[nodiscard]] static double nextSubmapSampleTime(double timestamp, double target_fps) {
+        return timestamp + 1.0 / std::max(1.0, target_fps) - kSubmapTimestampTolerance;
+    }
+
+    size_t VideoChunkPlan::estimatedSamples(const size_t source_frames, const double target_fps) const {
+        // Count source frame indices, not rounded durations. Interior ends are inclusive,
+        // but even the terminal split cannot sample the frame past EOF.
+        const double fps = clock.fps;
+        const double step = nextSubmapSampleTime(0.0, target_fps);
+        if (!source_frames || !(fps > 0.0 && std::isfinite(fps) && step > 0.0))
+            return std::numeric_limits<size_t>::max();
+        constexpr double decode_tolerance = 1e-6; // Video::next minimum timestamp comparison.
+        const auto bounded = [source_frames](double index) {
+            return index >= double(source_frames) ? source_frames : static_cast<size_t>(index);
+        };
+        const size_t first = bounded(std::ceil(std::max(0.0, local_start_s - decode_tolerance) * fps));
+        const size_t end = local_end_s > 0.0
+                               ? bounded(1.0 + std::floor((local_end_s + kSubmapTimestampTolerance) * fps))
+                               : source_frames;
+        const size_t stride = bounded(std::max(1.0, std::ceil((step - decode_tolerance) * fps)));
+        return first < end ? 1 + (end - first - 1) / stride : 0;
+    }
+
     std::vector<VideoChunkPlan> planOverlappingChunks(
         const std::filesystem::path& video_path,
         const double total_duration_s,
@@ -2652,7 +2685,8 @@ namespace lfs::slam {
             const bool allow_cluster_rescue,
             const bool start_relaxed,
             std::unordered_map<uint32_t, uint32_t>* out_kf_to_submap,
-            std::vector<uint8_t>* out_merged_flags) {
+            std::vector<uint8_t>* out_merged_flags,
+            const bool release_merged_submaps) {
             const auto merge_start = std::chrono::steady_clock::now();
             SubmapMergeReport report;
             if (submaps.empty())
@@ -2954,331 +2988,338 @@ namespace lfs::slam {
                     }
 
                     // 4. Fuse submap into target_map under lock: remap IDs, warp poses & landmarks, fuse duplicates.
+                    // Keep the scoped_lock in its own block so sub_map.mutex is unlocked before
+                    // releasing sub.map below.
                     const engine::Sim3 S_ts =
                         best_seam.valid ? best_seam.S_target_from_sub : (gps_seeded ? S_gps_ts : engine::Sim3{});
-                    std::scoped_lock lock(target_map.mutex, sub_map.mutex);
+                    {
+                        std::scoped_lock lock(target_map.mutex, sub_map.mutex);
 
-                    // Register submap's monocular calibrations into target_camera if heterogeneous.
-                    std::unordered_map<uint8_t, uint8_t> cam_idx_remap;
-                    if (!target_camera.isRig() && !sub.camera.isRig()) {
-                        for (unsigned m = 0; m < sub.camera.monoCameraCount(); ++m) {
-                            cam_idx_remap[uint8_t(m)] = target_camera.addMonoCalibration(sub.camera.monoCalibration(m));
-                        }
-                    }
-
-                    std::unordered_map<uint32_t, uint32_t> kf_id_remap;
-                    kf_id_remap.reserve(sub_map.keyframes.size());
-                    uint32_t merged_root = 1;
-                    if (best_seam.valid) {
-                        if (const auto tkf = target_map.getKeyframe(best_seam.target_kf_id))
-                            merged_root = tkf->spanning_root;
-                    } else if (gps_seeded && !target_map.keyframe_order.empty()) {
-                        if (const auto tkf = target_map.getKeyframe(target_map.keyframe_order.front()))
-                            merged_root = tkf->spanning_root;
-                    }
-
-                    // Clone & add keyframes with transformed poses.
-                    for (const uint32_t old_kf_id : sub_map.keyframe_order) {
-                        const auto old_kf = sub_map.getKeyframe(old_kf_id);
-                        if (!old_kf)
-                            continue;
-                        auto new_kf = std::make_shared<engine::Keyframe>(*old_kf);
-                        new_kf->pose_cw = transformPoseBySim3(old_kf->pose_cw, S_ts);
-                        if (!target_camera.isRig()) {
-                            if (auto it = cam_idx_remap.find(old_kf->mono_camera_index); it != cam_idx_remap.end())
-                                new_kf->mono_camera_index = it->second;
-                            // Keep mono obs.sensor synchronized with mono_camera_index; mono keyframes
-                            // keep their prebuilt spatial grid in grids[0].
-                            for (auto& obs : new_kf->observations)
-                                obs.sensor = new_kf->mono_camera_index;
-                        }
-                        new_kf->landmark_ids.assign(old_kf->observations.size(), 0);
-                        new_kf->covisibility.clear();
-                        new_kf->ordered_covisibles.clear();
-                        new_kf->spanning_children.clear();
-                        new_kf->loop_edges.clear();
-                        new_kf->spanning_parent = 0;
-                        new_kf->spanning_root = merged_root;
-                        new_kf->compacted = false;
-                        auto added = target_map.addKeyframe(new_kf);
-                        kf_id_remap[old_kf_id] = added->id;
-                        const uint32_t sub_tag =
-                            out_kf_to_submap ? (0x40000000u ^ uint32_t(new_kf->clip_id)) : uint32_t(si);
-                        kf_to_submap[added->id] = sub_tag;
-                        if (out_kf_to_submap)
-                            (*out_kf_to_submap)[added->id] = sub_tag;
-                    }
-
-                    // Reconstruct internal spanning tree, re-rooting at the matched seam keyframe
-                    // when attaching to a non-empty target map so the unified spanning tree stays
-                    // fully connected and acyclic even when the seam hits a non-root submap keyframe.
-                    std::unordered_map<uint32_t, uint32_t> remapped_parent;
-                    remapped_parent.reserve(kf_id_remap.size());
-                    for (const uint32_t old_kf_id : sub_map.keyframe_order) {
-                        const auto old_kf = sub_map.getKeyframe(old_kf_id);
-                        const auto it_new = kf_id_remap.find(old_kf_id);
-                        if (!old_kf || it_new == kf_id_remap.end())
-                            continue;
-                        uint32_t parent_new = 0;
-                        if (old_kf->spanning_parent != 0) {
-                            if (const auto pit = kf_id_remap.find(old_kf->spanning_parent); pit != kf_id_remap.end())
-                                parent_new = pit->second;
-                        }
-                        remapped_parent[it_new->second] = parent_new;
-                    }
-                    if (best_seam.valid) {
-                        if (const auto sit = kf_id_remap.find(best_seam.sub_kf_id); sit != kf_id_remap.end()) {
-                            std::vector<uint32_t> chain;
-                            std::unordered_set<uint32_t> seen;
-                            uint32_t cur = sit->second;
-                            while (cur != 0 && seen.insert(cur).second) {
-                                chain.push_back(cur);
-                                const auto pit = remapped_parent.find(cur);
-                                cur = (pit != remapped_parent.end()) ? pit->second : 0;
-                            }
-                            for (size_t ci = chain.size(); ci-- > 1;) {
-                                remapped_parent[chain[ci]] = chain[ci - 1];
-                            }
-                            remapped_parent[sit->second] = best_seam.target_kf_id;
-                        }
-                    }
-                    for (const auto& [new_id, parent_id] : remapped_parent) {
-                        if (parent_id == 0)
-                            continue;
-                        auto new_kf = target_map.getKeyframe(new_id);
-                        auto parent_kf = target_map.getKeyframe(parent_id);
-                        if (!new_kf || !parent_kf)
-                            continue;
-                        new_kf->spanning_parent = parent_id;
-                        parent_kf->spanning_children.insert(new_id);
-                    }
-
-                    // Clone & transform landmarks and attach observations.
-                    std::unordered_map<uint32_t, uint32_t> lm_id_remap;
-                    lm_id_remap.reserve(sub_map.landmarks.size());
-                    for (const auto& [old_lm_id, old_lm] : sub_map.landmarks) {
-                        if (!old_lm || old_lm->erased || !old_lm->position.allFinite())
-                            continue;
-                        const Eigen::Vector3d new_pos = S_ts * old_lm->position;
-                        if (!new_pos.allFinite())
-                            continue;
-                        uint32_t new_creator = 0;
-                        if (const auto cit = kf_id_remap.find(old_lm->created_kf_id); cit != kf_id_remap.end())
-                            new_creator = cit->second;
-                        auto new_lm = target_map.createLandmark(new_pos, new_creator, old_lm->color);
-                        new_lm->descriptor = old_lm->descriptor;
-                        lm_id_remap[old_lm_id] = new_lm->id;
-                        for (const auto& [okf, oidx] : old_lm->observations) {
-                            const auto kit = kf_id_remap.find(okf);
-                            if (kit != kf_id_remap.end())
-                                target_map.addObservation(kit->second, oidx, new_lm->id);
-                        }
-                        target_map.updateLandmarkGeometry(*new_lm);
-                    }
-
-                    // Append transformed trajectory records with remapped tracking anchors.
-                    const auto sub_resolved = sub_map.resolveTrajectoryPoses();
-                    bool pending_segment_break = true;
-                    for (size_t ti = 0; ti < sub_map.trajectory.size(); ++ti) {
-                        const auto& rec = sub_map.trajectory[ti];
-                        if (rec.pruned) {
-                            pending_segment_break = pending_segment_break || rec.starts_segment;
-                            continue;
-                        }
-                        const bool starts_seg = pending_segment_break || rec.starts_segment;
-                        pending_segment_break = false;
-                        const engine::SE3 world_pose = transformPoseBySim3(sub_resolved[ti], S_ts);
-                        uint32_t new_ref = 0;
-                        if (const auto rit = kf_id_remap.find(rec.ref_kf_id); rit != kf_id_remap.end())
-                            new_ref = rit->second;
-                        uint8_t new_cam = rec.mono_camera_index;
-                        if (!target_camera.isRig()) {
-                            if (const auto cit = cam_idx_remap.find(rec.mono_camera_index); cit != cam_idx_remap.end())
-                                new_cam = cit->second;
-                        }
-                        std::vector<engine::TrackedPoseAnchor> remapped_anchors;
-                        if (!rec.anchors.empty()) {
-                            remapped_anchors.reserve(rec.anchors.size());
-                            for (const auto& a : rec.anchors) {
-                                uint32_t lid = a.lm_id;
-                                for (int hop = 0; hop < 32; ++hop) {
-                                    const auto rep = sub_map.landmark_replacements.find(lid);
-                                    if (rep == sub_map.landmark_replacements.end() || rep->second == lid)
-                                        break;
-                                    lid = rep->second;
-                                }
-                                if (const auto lit = lm_id_remap.find(lid); lit != lm_id_remap.end()) {
-                                    auto copy = a;
-                                    copy.lm_id = lit->second;
-                                    if (!target_camera.isRig())
-                                        copy.sensor = new_cam;
-                                    remapped_anchors.push_back(copy);
-                                }
+                        // Register submap's monocular calibrations into target_camera if heterogeneous.
+                        std::unordered_map<uint8_t, uint8_t> cam_idx_remap;
+                        if (!target_camera.isRig() && !sub.camera.isRig()) {
+                            for (unsigned m = 0; m < sub.camera.monoCameraCount(); ++m) {
+                                cam_idx_remap[uint8_t(m)] = target_camera.addMonoCalibration(sub.camera.monoCalibration(m));
                             }
                         }
-                        const engine::TrackedPoseMeta meta{rec.source_local_timestamp, rec.source_pts,
-                                                           rec.source_image_width, rec.source_image_height,
-                                                           rec.display_rotation, rec.sharpness,
-                                                           rec.source_image_path, rec.source_mask_path};
-                        target_map.recordTrackedPose(rec.frame_id, rec.timestamp, new_ref, world_pose,
-                                                     starts_seg, rec.clip_id, new_cam, &meta,
-                                                     std::move(remapped_anchors));
-                    }
 
-                    // Append internal provenance links.
-                    for (const auto& prov : sub_map.provenance) {
-                        const auto ita = kf_id_remap.find(prov.kf_a);
-                        const auto itb = kf_id_remap.find(prov.kf_b);
-                        if (ita != kf_id_remap.end() && itb != kf_id_remap.end()) {
-                            target_map.recordProvenance(ita->second, prov.obs_a, itb->second, prov.obs_b,
-                                                        prov.origin, prov.sigma_a, prov.sigma_b);
+                        std::unordered_map<uint32_t, uint32_t> kf_id_remap;
+                        kf_id_remap.reserve(sub_map.keyframes.size());
+                        uint32_t merged_root = 1;
+                        if (best_seam.valid) {
+                            if (const auto tkf = target_map.getKeyframe(best_seam.target_kf_id))
+                                merged_root = tkf->spanning_root;
+                        } else if (gps_seeded && !target_map.keyframe_order.empty()) {
+                            if (const auto tkf = target_map.getKeyframe(target_map.keyframe_order.front()))
+                                merged_root = tkf->spanning_root;
                         }
-                    }
 
-                    // Fuse duplicate landmarks across verified seam pairs and nearby projected landmarks.
-                    std::unordered_set<uint32_t> touched_kfs;
-                    std::unordered_set<uint32_t> seam_modified_lms;
-                    for (const auto& [old_id, new_id] : kf_id_remap)
-                        touched_kfs.insert(new_id);
-
-                    // Compute submap anchor center in target frame so secondary seams in all_seams
-                    // are checked for geometric consistency against best_seam before fusing landmarks.
-                    Eigen::Vector3d best_seam_sub_center_tgt = Eigen::Vector3d::Zero();
-                    double sub_depth_scale_tgt = 3.0;
-                    if (best_seam.valid) {
-                        if (const auto bkf = sub_map.getKeyframe(best_seam.sub_kf_id))
-                            best_seam_sub_center_tgt = S_ts * bkf->pose_cw.center();
-                        std::vector<double> dsamples;
-                        dsamples.reserve(256);
+                        // Clone & add keyframes with transformed poses.
                         for (const uint32_t old_kf_id : sub_map.keyframe_order) {
-                            const auto okf = sub_map.getKeyframe(old_kf_id);
-                            if (!okf || okf->erased)
+                            const auto old_kf = sub_map.getKeyframe(old_kf_id);
+                            if (!old_kf)
                                 continue;
-                            for (size_t i = 0; i < okf->landmark_ids.size() && dsamples.size() < 256; i += 16) {
-                                if (const uint32_t lid = okf->landmark_ids[i]; lid != 0) {
-                                    if (const auto lm = sub_map.getLandmark(lid); lm && !lm->erased) {
-                                        const double d = (okf->pose_cw * lm->position).norm() * S_ts.s;
-                                        if (std::isfinite(d) && d > 1e-3)
-                                            dsamples.push_back(d);
+                            auto new_kf = std::make_shared<engine::Keyframe>(*old_kf);
+                            new_kf->pose_cw = transformPoseBySim3(old_kf->pose_cw, S_ts);
+                            if (!target_camera.isRig()) {
+                                if (auto it = cam_idx_remap.find(old_kf->mono_camera_index); it != cam_idx_remap.end())
+                                    new_kf->mono_camera_index = it->second;
+                                // Keep mono obs.sensor synchronized with mono_camera_index; mono keyframes
+                                // keep their prebuilt spatial grid in grids[0].
+                                for (auto& obs : new_kf->observations)
+                                    obs.sensor = new_kf->mono_camera_index;
+                            }
+                            new_kf->landmark_ids.assign(old_kf->observations.size(), 0);
+                            new_kf->covisibility.clear();
+                            new_kf->ordered_covisibles.clear();
+                            new_kf->spanning_children.clear();
+                            new_kf->loop_edges.clear();
+                            new_kf->spanning_parent = 0;
+                            new_kf->spanning_root = merged_root;
+                            new_kf->compacted = false;
+                            auto added = target_map.addKeyframe(new_kf);
+                            kf_id_remap[old_kf_id] = added->id;
+                            const uint32_t sub_tag =
+                                out_kf_to_submap ? (0x40000000u ^ uint32_t(new_kf->clip_id)) : uint32_t(si);
+                            kf_to_submap[added->id] = sub_tag;
+                            if (out_kf_to_submap)
+                                (*out_kf_to_submap)[added->id] = sub_tag;
+                        }
+
+                        // Reconstruct internal spanning tree, re-rooting at the matched seam keyframe
+                        // when attaching to a non-empty target map so the unified spanning tree stays
+                        // fully connected and acyclic even when the seam hits a non-root submap keyframe.
+                        std::unordered_map<uint32_t, uint32_t> remapped_parent;
+                        remapped_parent.reserve(kf_id_remap.size());
+                        for (const uint32_t old_kf_id : sub_map.keyframe_order) {
+                            const auto old_kf = sub_map.getKeyframe(old_kf_id);
+                            const auto it_new = kf_id_remap.find(old_kf_id);
+                            if (!old_kf || it_new == kf_id_remap.end())
+                                continue;
+                            uint32_t parent_new = 0;
+                            if (old_kf->spanning_parent != 0) {
+                                if (const auto pit = kf_id_remap.find(old_kf->spanning_parent); pit != kf_id_remap.end())
+                                    parent_new = pit->second;
+                            }
+                            remapped_parent[it_new->second] = parent_new;
+                        }
+                        if (best_seam.valid) {
+                            if (const auto sit = kf_id_remap.find(best_seam.sub_kf_id); sit != kf_id_remap.end()) {
+                                std::vector<uint32_t> chain;
+                                std::unordered_set<uint32_t> seen;
+                                uint32_t cur = sit->second;
+                                while (cur != 0 && seen.insert(cur).second) {
+                                    chain.push_back(cur);
+                                    const auto pit = remapped_parent.find(cur);
+                                    cur = (pit != remapped_parent.end()) ? pit->second : 0;
+                                }
+                                for (size_t ci = chain.size(); ci-- > 1;) {
+                                    remapped_parent[chain[ci]] = chain[ci - 1];
+                                }
+                                remapped_parent[sit->second] = best_seam.target_kf_id;
+                            }
+                        }
+                        for (const auto& [new_id, parent_id] : remapped_parent) {
+                            if (parent_id == 0)
+                                continue;
+                            auto new_kf = target_map.getKeyframe(new_id);
+                            auto parent_kf = target_map.getKeyframe(parent_id);
+                            if (!new_kf || !parent_kf)
+                                continue;
+                            new_kf->spanning_parent = parent_id;
+                            parent_kf->spanning_children.insert(new_id);
+                        }
+
+                        // Clone & transform landmarks and attach observations.
+                        std::unordered_map<uint32_t, uint32_t> lm_id_remap;
+                        lm_id_remap.reserve(sub_map.landmarks.size());
+                        for (const auto& [old_lm_id, old_lm] : sub_map.landmarks) {
+                            if (!old_lm || old_lm->erased || !old_lm->position.allFinite())
+                                continue;
+                            const Eigen::Vector3d new_pos = S_ts * old_lm->position;
+                            if (!new_pos.allFinite())
+                                continue;
+                            uint32_t new_creator = 0;
+                            if (const auto cit = kf_id_remap.find(old_lm->created_kf_id); cit != kf_id_remap.end())
+                                new_creator = cit->second;
+                            auto new_lm = target_map.createLandmark(new_pos, new_creator, old_lm->color);
+                            new_lm->descriptor = old_lm->descriptor;
+                            lm_id_remap[old_lm_id] = new_lm->id;
+                            for (const auto& [okf, oidx] : old_lm->observations) {
+                                const auto kit = kf_id_remap.find(okf);
+                                if (kit != kf_id_remap.end())
+                                    target_map.addObservation(kit->second, oidx, new_lm->id);
+                            }
+                            target_map.updateLandmarkGeometry(*new_lm);
+                        }
+
+                        // Append transformed trajectory records with remapped tracking anchors.
+                        const auto sub_resolved = sub_map.resolveTrajectoryPoses();
+                        bool pending_segment_break = true;
+                        for (size_t ti = 0; ti < sub_map.trajectory.size(); ++ti) {
+                            const auto& rec = sub_map.trajectory[ti];
+                            if (rec.pruned) {
+                                pending_segment_break = pending_segment_break || rec.starts_segment;
+                                continue;
+                            }
+                            const bool starts_seg = pending_segment_break || rec.starts_segment;
+                            pending_segment_break = false;
+                            const engine::SE3 world_pose = transformPoseBySim3(sub_resolved[ti], S_ts);
+                            uint32_t new_ref = 0;
+                            if (const auto rit = kf_id_remap.find(rec.ref_kf_id); rit != kf_id_remap.end())
+                                new_ref = rit->second;
+                            uint8_t new_cam = rec.mono_camera_index;
+                            if (!target_camera.isRig()) {
+                                if (const auto cit = cam_idx_remap.find(rec.mono_camera_index); cit != cam_idx_remap.end())
+                                    new_cam = cit->second;
+                            }
+                            std::vector<engine::TrackedPoseAnchor> remapped_anchors;
+                            if (!rec.anchors.empty()) {
+                                remapped_anchors.reserve(rec.anchors.size());
+                                for (const auto& a : rec.anchors) {
+                                    uint32_t lid = a.lm_id;
+                                    for (int hop = 0; hop < 32; ++hop) {
+                                        const auto rep = sub_map.landmark_replacements.find(lid);
+                                        if (rep == sub_map.landmark_replacements.end() || rep->second == lid)
+                                            break;
+                                        lid = rep->second;
+                                    }
+                                    if (const auto lit = lm_id_remap.find(lid); lit != lm_id_remap.end()) {
+                                        auto copy = a;
+                                        copy.lm_id = lit->second;
+                                        if (!target_camera.isRig())
+                                            copy.sensor = new_cam;
+                                        remapped_anchors.push_back(copy);
                                     }
                                 }
                             }
-                            if (dsamples.size() >= 256)
-                                break;
+                            const engine::TrackedPoseMeta meta{rec.source_local_timestamp, rec.source_pts,
+                                                               rec.source_image_width, rec.source_image_height,
+                                                               rec.display_rotation, rec.sharpness,
+                                                               rec.source_image_path, rec.source_mask_path};
+                            target_map.recordTrackedPose(rec.frame_id, rec.timestamp, new_ref, world_pose,
+                                                         starts_seg, rec.clip_id, new_cam, &meta,
+                                                         std::move(remapped_anchors));
                         }
-                        if (!dsamples.empty()) {
-                            const size_t mid = dsamples.size() / 2;
-                            std::nth_element(dsamples.begin(), dsamples.begin() + mid, dsamples.end());
-                            sub_depth_scale_tgt = std::max(0.25, dsamples[mid]);
-                        }
-                    }
 
-                    for (const auto& seam : all_seams) {
-                        const auto skf_it = kf_id_remap.find(seam.sub_kf_id);
-                        if (skf_it == kf_id_remap.end())
-                            continue;
-                        const uint32_t new_sub_kf_id = skf_it->second;
-                        const auto skf = target_map.getKeyframe(new_sub_kf_id);
-                        const auto tkf = target_map.getKeyframe(seam.target_kf_id);
-                        if (!skf || !tkf)
-                            continue;
-                        if (best_seam.valid &&
-                            (seam.sub_kf_id != best_seam.sub_kf_id || seam.target_kf_id != best_seam.target_kf_id)) {
-                            constexpr double kRadToDeg = 180.0 / std::numbers::pi;
-                            const double d_rot =
-                                Eigen::AngleAxisd(seam.S_target_from_sub.R * S_ts.R.transpose()).angle() * kRadToDeg;
-                            const double s_ratio = seam.S_target_from_sub.s / std::max(1e-6, S_ts.s);
-                            if (!std::isfinite(d_rot) || d_rot > 25.0 ||
-                                !std::isfinite(s_ratio) || s_ratio < 0.75 || s_ratio > 1.35) {
-                                continue;
+                        // Append internal provenance links.
+                        for (const auto& prov : sub_map.provenance) {
+                            const auto ita = kf_id_remap.find(prov.kf_a);
+                            const auto itb = kf_id_remap.find(prov.kf_b);
+                            if (ita != kf_id_remap.end() && itb != kf_id_remap.end()) {
+                                target_map.recordProvenance(ita->second, prov.obs_a, itb->second, prov.obs_b,
+                                                            prov.origin, prov.sigma_a, prov.sigma_b);
                             }
-                            if (const auto old_skf = sub_map.getKeyframe(seam.sub_kf_id)) {
-                                const Eigen::Vector3d c_sub = old_skf->pose_cw.center();
-                                const Eigen::Vector3d c_by_best = S_ts * c_sub;
-                                const Eigen::Vector3d c_by_seam = seam.S_target_from_sub * c_sub;
-                                const double span = (c_by_best - best_seam_sub_center_tgt).norm();
-                                const double max_disp = std::max(0.5 * sub_depth_scale_tgt, 0.35 * span);
-                                const double disp = (c_by_seam - c_by_best).norm();
-                                if (!std::isfinite(disp) || disp > max_disp)
+                        }
+
+                        // Fuse duplicate landmarks across verified seam pairs and nearby projected landmarks.
+                        std::unordered_set<uint32_t> touched_kfs;
+                        std::unordered_set<uint32_t> seam_modified_lms;
+                        for (const auto& [old_id, new_id] : kf_id_remap)
+                            touched_kfs.insert(new_id);
+
+                        // Compute submap anchor center in target frame so secondary seams in all_seams
+                        // are checked for geometric consistency against best_seam before fusing landmarks.
+                        Eigen::Vector3d best_seam_sub_center_tgt = Eigen::Vector3d::Zero();
+                        double sub_depth_scale_tgt = 3.0;
+                        if (best_seam.valid) {
+                            if (const auto bkf = sub_map.getKeyframe(best_seam.sub_kf_id))
+                                best_seam_sub_center_tgt = S_ts * bkf->pose_cw.center();
+                            std::vector<double> dsamples;
+                            dsamples.reserve(256);
+                            for (const uint32_t old_kf_id : sub_map.keyframe_order) {
+                                const auto okf = sub_map.getKeyframe(old_kf_id);
+                                if (!okf || okf->erased)
                                     continue;
-                            }
-                        }
-                        skf->loop_edges.insert(tkf->id);
-                        tkf->loop_edges.insert(skf->id);
-                        skf->loop_anchor = true;
-                        tkf->loop_anchor = true;
-                        touched_kfs.insert(tkf->id);
-
-                        for (const auto& [sub_obs, tgt_obs] : seam.matched_obs) {
-                            if (sub_obs >= skf->landmark_ids.size() || tgt_obs >= tkf->landmark_ids.size())
-                                continue;
-                            const uint32_t sub_lm = skf->landmark_ids[sub_obs];
-                            const uint32_t tgt_lm = tkf->landmark_ids[tgt_obs];
-                            if (tgt_lm != 0 && sub_lm != 0 && tgt_lm != sub_lm) {
-                                if (target_map.getLandmark(sub_lm) && target_map.getLandmark(tgt_lm)) {
-                                    target_map.replaceLandmark(sub_lm, tgt_lm);
-                                    ++report.landmarks_fused;
+                                for (size_t i = 0; i < okf->landmark_ids.size() && dsamples.size() < 256; i += 16) {
+                                    if (const uint32_t lid = okf->landmark_ids[i]; lid != 0) {
+                                        if (const auto lm = sub_map.getLandmark(lid); lm && !lm->erased) {
+                                            const double d = (okf->pose_cw * lm->position).norm() * S_ts.s;
+                                            if (std::isfinite(d) && d > 1e-3)
+                                                dsamples.push_back(d);
+                                        }
+                                    }
                                 }
-                            } else if (tgt_lm != 0 && sub_lm == 0) {
-                                if (addObservationIfNotDuplicate(target_map, target_camera, *skf, sub_obs, tgt_lm)) {
-                                    seam_modified_lms.insert(tgt_lm);
-                                    ++report.landmarks_fused;
-                                }
+                                if (dsamples.size() >= 256)
+                                    break;
                             }
-                            target_map.recordProvenance(tkf->id, tgt_obs, skf->id, sub_obs,
-                                                        engine::LinkOrigin::Loop,
-                                                        tkf->observations[tgt_obs].sigma_px,
-                                                        skf->observations[sub_obs].sigma_px);
+                            if (!dsamples.empty()) {
+                                const size_t mid = dsamples.size() / 2;
+                                std::nth_element(dsamples.begin(), dsamples.begin() + mid, dsamples.end());
+                                sub_depth_scale_tgt = std::max(0.25, dsamples[mid]);
+                            }
                         }
 
-                        // Projection-guided landmark fusion across the seam keyframe.
-                        for (size_t oi = 0; oi < tkf->landmark_ids.size(); ++oi) {
-                            const uint32_t tgt_lm_id = tkf->landmark_ids[oi];
-                            if (tgt_lm_id == 0)
+                        for (const auto& seam : all_seams) {
+                            const auto skf_it = kf_id_remap.find(seam.sub_kf_id);
+                            if (skf_it == kf_id_remap.end())
                                 continue;
-                            const auto lm = target_map.getLandmark(tgt_lm_id);
-                            if (!lm)
+                            const uint32_t new_sub_kf_id = skf_it->second;
+                            const auto skf = target_map.getKeyframe(new_sub_kf_id);
+                            const auto tkf = target_map.getKeyframe(seam.target_kf_id);
+                            if (!skf || !tkf)
                                 continue;
-                            const Eigen::Vector3d p_rig = skf->pose_cw * lm->position;
-                            const auto [s_begin, s_end] = target_camera.activeSensorRange(skf->mono_camera_index);
-                            for (unsigned s = s_begin; s < s_end; ++s) {
-                                if (!target_camera.usesSensor(s))
+                            if (best_seam.valid &&
+                                (seam.sub_kf_id != best_seam.sub_kf_id || seam.target_kf_id != best_seam.target_kf_id)) {
+                                constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+                                const double d_rot =
+                                    Eigen::AngleAxisd(seam.S_target_from_sub.R * S_ts.R.transpose()).angle() * kRadToDeg;
+                                const double s_ratio = seam.S_target_from_sub.s / std::max(1e-6, S_ts.s);
+                                if (!std::isfinite(d_rot) || d_rot > 25.0 ||
+                                    !std::isfinite(s_ratio) || s_ratio < 0.75 || s_ratio > 1.35) {
                                     continue;
-                                Eigen::Vector2d uv;
-                                if (!target_camera.projectRig(s, p_rig, uv, true, 3.0))
+                                }
+                                if (const auto old_skf = sub_map.getKeyframe(seam.sub_kf_id)) {
+                                    const Eigen::Vector3d c_sub = old_skf->pose_cw.center();
+                                    const Eigen::Vector3d c_by_best = S_ts * c_sub;
+                                    const Eigen::Vector3d c_by_seam = seam.S_target_from_sub * c_sub;
+                                    const double span = (c_by_best - best_seam_sub_center_tgt).norm();
+                                    const double max_disp = std::max(0.5 * sub_depth_scale_tgt, 0.35 * span);
+                                    const double disp = (c_by_seam - c_by_best).norm();
+                                    if (!std::isfinite(disp) || disp > max_disp)
+                                        continue;
+                                }
+                            }
+                            skf->loop_edges.insert(tkf->id);
+                            tkf->loop_edges.insert(skf->id);
+                            skf->loop_anchor = true;
+                            tkf->loop_anchor = true;
+                            touched_kfs.insert(tkf->id);
+
+                            for (const auto& [sub_obs, tgt_obs] : seam.matched_obs) {
+                                if (sub_obs >= skf->landmark_ids.size() || tgt_obs >= tkf->landmark_ids.size())
                                     continue;
-                                const int hit = searchGridForDescriptor(
-                                    *skf, target_camera.isRig() ? s : 0u, uv, options.fuse_radius_px,
-                                    lm->descriptor.data(), kFuseMatchDot, 0.85);
-                                if (hit < 0)
-                                    continue;
-                                const uint32_t cur_lm = skf->landmark_ids[size_t(hit)];
-                                if (cur_lm == 0) {
-                                    if (addObservationIfNotDuplicate(target_map, target_camera, *skf, uint32_t(hit), tgt_lm_id)) {
-                                        seam_modified_lms.insert(tgt_lm_id);
+                                const uint32_t sub_lm = skf->landmark_ids[sub_obs];
+                                const uint32_t tgt_lm = tkf->landmark_ids[tgt_obs];
+                                if (tgt_lm != 0 && sub_lm != 0 && tgt_lm != sub_lm) {
+                                    if (target_map.getLandmark(sub_lm) && target_map.getLandmark(tgt_lm)) {
+                                        target_map.replaceLandmark(sub_lm, tgt_lm);
                                         ++report.landmarks_fused;
                                     }
-                                } else if (cur_lm != tgt_lm_id) {
-                                    if (target_map.getLandmark(cur_lm) && target_map.getLandmark(tgt_lm_id)) {
-                                        target_map.replaceLandmark(cur_lm, tgt_lm_id);
+                                } else if (tgt_lm != 0 && sub_lm == 0) {
+                                    if (addObservationIfNotDuplicate(target_map, target_camera, *skf, sub_obs, tgt_lm)) {
+                                        seam_modified_lms.insert(tgt_lm);
                                         ++report.landmarks_fused;
                                     }
                                 }
-                                break;
+                                target_map.recordProvenance(tkf->id, tgt_obs, skf->id, sub_obs,
+                                                            engine::LinkOrigin::Loop,
+                                                            tkf->observations[tgt_obs].sigma_px,
+                                                            skf->observations[sub_obs].sigma_px);
                             }
+
+                            // Projection-guided landmark fusion across the seam keyframe.
+                            for (size_t oi = 0; oi < tkf->landmark_ids.size(); ++oi) {
+                                const uint32_t tgt_lm_id = tkf->landmark_ids[oi];
+                                if (tgt_lm_id == 0)
+                                    continue;
+                                const auto lm = target_map.getLandmark(tgt_lm_id);
+                                if (!lm)
+                                    continue;
+                                const Eigen::Vector3d p_rig = skf->pose_cw * lm->position;
+                                const auto [s_begin, s_end] = target_camera.activeSensorRange(skf->mono_camera_index);
+                                for (unsigned s = s_begin; s < s_end; ++s) {
+                                    if (!target_camera.usesSensor(s))
+                                        continue;
+                                    Eigen::Vector2d uv;
+                                    if (!target_camera.projectRig(s, p_rig, uv, true, 3.0))
+                                        continue;
+                                    const int hit = searchGridForDescriptor(
+                                        *skf, target_camera.isRig() ? s : 0u, uv, options.fuse_radius_px,
+                                        lm->descriptor.data(), kFuseMatchDot, 0.85);
+                                    if (hit < 0)
+                                        continue;
+                                    const uint32_t cur_lm = skf->landmark_ids[size_t(hit)];
+                                    if (cur_lm == 0) {
+                                        if (addObservationIfNotDuplicate(target_map, target_camera, *skf, uint32_t(hit), tgt_lm_id)) {
+                                            seam_modified_lms.insert(tgt_lm_id);
+                                            ++report.landmarks_fused;
+                                        }
+                                    } else if (cur_lm != tgt_lm_id) {
+                                        if (target_map.getLandmark(cur_lm) && target_map.getLandmark(tgt_lm_id)) {
+                                            target_map.replaceLandmark(cur_lm, tgt_lm_id);
+                                            ++report.landmarks_fused;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            ++report.seam_matches;
                         }
-                        ++report.seam_matches;
+
+                        for (const uint32_t lid : seam_modified_lms) {
+                            if (const auto lm = target_map.getLandmark(lid); lm && !lm->erased)
+                                target_map.updateLandmarkGeometry(*lm);
+                        }
+
+                        for (const uint32_t kid : touched_kfs)
+                            target_map.updateCovisibility(kid);
+                        target_map.advanceWarpEpoch();
+                        target_map.bumpGeometryVersion();
                     }
 
-                    for (const uint32_t lid : seam_modified_lms) {
-                        if (const auto lm = target_map.getLandmark(lid); lm && !lm->erased)
-                            target_map.updateLandmarkGeometry(*lm);
-                    }
-
-                    for (const uint32_t kid : touched_kfs)
-                        target_map.updateCovisibility(kid);
-                    target_map.advanceWarpEpoch();
-                    target_map.bumpGeometryVersion();
+                    if (release_merged_submaps)
+                        sub.map.reset();
 
                     merged_flags[si] = 1;
                     ++report.submaps_merged;
@@ -3354,6 +3395,7 @@ namespace lfs::slam {
                     std::vector<size_t> pool_indices = disconnected_indices;
                     std::vector<TrackedSubmap> secondary_clusters;
                     std::vector<std::vector<size_t>> cluster_members;
+                    std::vector<size_t> cluster_kf_counts;
                     while (!pool_indices.empty() && !stop.stop_requested()) {
                         std::vector<TrackedSubmap> pool;
                         pool.reserve(pool_indices.size());
@@ -3371,9 +3413,11 @@ namespace lfs::slam {
                                                hasUnrefinedAutoMonoCamera(cluster.camera);
                         c_opts.global_ba_budget_seconds = pre_ba_budget;
                         std::vector<uint8_t> c_flags;
+                        // Keep source submaps intact until the secondary cluster actually bridges into target_map.
                         (void)mergeSubmapsImpl(
                             *cluster.map, cluster.camera, pool, c_opts, stop,
-                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/false, nullptr, &c_flags);
+                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/false, nullptr, &c_flags,
+                            /*release_merged_submaps=*/false);
 
                         std::vector<size_t> next_pool_indices;
                         std::vector<size_t> members;
@@ -3387,9 +3431,11 @@ namespace lfs::slam {
                         }
                         if (members.empty())
                             break;
-                        if (cluster.map->numKeyframes() > 0 && (members.size() >= 2 || target_pre_ba_ran)) {
+                        const size_t cluster_kfs = cluster.map ? cluster.map->numKeyframes() : 0;
+                        if (cluster_kfs > 0 && (members.size() >= 2 || target_pre_ba_ran)) {
                             secondary_clusters.push_back(std::move(cluster));
                             cluster_members.push_back(std::move(members));
+                            cluster_kf_counts.push_back(cluster_kfs);
                         }
                         pool_indices = std::move(next_pool_indices);
                     }
@@ -3400,18 +3446,20 @@ namespace lfs::slam {
                         std::vector<uint8_t> bridged_flags;
                         const auto bridge_rep = mergeSubmapsImpl(
                             target_map, target_camera, secondary_clusters, bridge_opts, stop,
-                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/true, &kf_to_submap, &bridged_flags);
+                            /*allow_cluster_rescue=*/false, /*start_relaxed=*/true, &kf_to_submap, &bridged_flags,
+                            /*release_merged_submaps=*/true);
                         report.seam_matches += bridge_rep.seam_matches;
                         report.landmarks_fused += bridge_rep.landmarks_fused;
                         for (size_t ci = 0; ci < secondary_clusters.size(); ++ci) {
                             if (ci < bridged_flags.size() && bridged_flags[ci]) {
                                 for (const size_t orig_idx : cluster_members[ci]) {
+                                    if (release_merged_submaps)
+                                        submaps[orig_idx].map.reset();
                                     merged_flags[orig_idx] = 1;
                                     ++report.submaps_merged;
                                 }
                                 LOG_INFO("Merged multi-video secondary cluster ({} submap(s), {} KFs) into primary map",
-                                         cluster_members[ci].size(),
-                                         secondary_clusters[ci].map ? secondary_clusters[ci].map->numKeyframes() : 0);
+                                         cluster_members[ci].size(), cluster_kf_counts[ci]);
                             }
                         }
                     }
@@ -3421,7 +3469,7 @@ namespace lfs::slam {
             // Count any submaps that still shared zero geometric overlap with the merged map.
             // Never classify unattempted merges on cancellation as geometrically disconnected.
             for (size_t si = 0; si < submaps.size(); ++si) {
-                if (!merged_flags[si] && !empty_flags[si] && submaps[si].map && submaps[si].map->numKeyframes() > 0) {
+                if (!merged_flags[si] && !empty_flags[si]) {
                     if (stop.stop_requested()) {
                         ++report.submaps_cancelled;
                     } else {
@@ -3653,12 +3701,13 @@ namespace lfs::slam {
 
     double computeAdaptiveMergedBaBudgetSeconds(const size_t total_keyframes,
                                                 const double requested_budget_seconds) noexcept {
+        constexpr double kAdaptiveMergedBaCapSeconds = 900.0;
         if (!std::isfinite(requested_budget_seconds) || requested_budget_seconds <= 0.0)
             return 0.0;
         if (total_keyframes <= 400 || requested_budget_seconds < 30.0)
             return requested_budget_seconds;
         const double scaled = requested_budget_seconds + 0.08 * double(total_keyframes - 400);
-        return std::min(300.0, std::max(requested_budget_seconds, scaled));
+        return std::max(requested_budget_seconds, std::min(kAdaptiveMergedBaCapSeconds, scaled));
     }
 
     bool summarizeMergedBaBudgetExhausted(
@@ -3691,7 +3740,8 @@ namespace lfs::slam {
         const std::stop_token stop) {
         return mergeSubmapsImpl(
             target_map, target_camera, submaps, options, stop,
-            /*allow_cluster_rescue=*/true, /*start_relaxed=*/false, nullptr, nullptr);
+            /*allow_cluster_rescue=*/true, /*start_relaxed=*/false, nullptr, nullptr,
+            /*release_merged_submaps=*/true);
     }
 
     ParallelSubmapResult runParallelSubmapTracking(
@@ -3713,13 +3763,36 @@ namespace lfs::slam {
         std::vector<TrackedSubmap> submaps(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_thumbs(chunks.size());
         std::vector<std::unordered_map<uint64_t, core::Tensor>> worker_masks(chunks.size());
-        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> worker_img_paths(chunks.size());
+        std::vector<ParallelSubmapResult::ImagePaths> worker_img_paths(chunks.size());
+        // Declared before the worker threads so unwinding joins them before cleanup.
+        // Never sweep the caller's directory, even when it was empty on entry.
+        struct WorkerImages {
+            std::filesystem::path directory;
+            ~WorkerImages() {
+                if (directory.empty())
+                    return;
+                try {
+                    std::error_code ec;
+                    core::native_fs::remove_all(directory, ec);
+                    if (ec)
+                        LOG_WARN("Cannot discard provisional SLAM images in {}: {}", core::path_to_utf8(directory), ec.message());
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): report to stderr if cleanup or logging throws during unwinding.
+                    (void)std::fputs("Cannot discard provisional SLAM images\n", stderr);
+                }
+            }
+        } images;
         if (!options.camera_image_directory.empty()) {
-            lfs::core::native_fs::create_directories(options.camera_image_directory);
+            core::native_fs::create_directories(options.camera_image_directory);
+            auto dir = options.camera_image_directory / ("parallel-" + core::generate_uuid_v4().to_string());
+            if (!core::native_fs::create_directory(dir))
+                throw std::filesystem::filesystem_error("create_directory", dir, std::make_error_code(std::errc::file_exists));
+            images.directory = std::move(dir);
         }
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
+        std::atomic<size_t> frame_attempts{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4208,6 +4281,11 @@ namespace lfs::slam {
             }
         };
 
+        auto remember_error = [&] {
+            std::lock_guard lock(err_mutex);
+            if (!first_error)
+                first_error = std::current_exception();
+        };
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
             SkyMaskTracker sky_tracker(
@@ -4225,14 +4303,14 @@ namespace lfs::slam {
                 if (idx >= chunks.size())
                     break;
                 const auto& chunk = chunks[idx];
-                sky_tracker.resetForClip();
-                {
-                    std::lock_guard lock(follow_state->mutex);
-                    follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
-                    follow_state->statuses[idx].progress = 0.01f;
-                }
-                emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                 try {
+                    sky_tracker.resetForClip();
+                    {
+                        std::lock_guard lock(follow_state->mutex);
+                        follow_state->statuses[idx].state = SubmapWorkerState::Tracking;
+                        follow_state->statuses[idx].progress = 0.01f;
+                    }
+                    emit_status_snapshot(std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
                     Video video(chunk.path, options.processing_width, stop, base_vopts);
                     if (chunk.local_start_s > 0.05)
                         video.seek(chunk.local_start_s);
@@ -4281,7 +4359,6 @@ namespace lfs::slam {
                     engine::SlamEngine eng(cam_model, ecfg, stop);
 
                     double next_t = chunk.local_start_s;
-                    const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
                     SubmapTrackingCounts counts;
                     size_t local_keyframes = 0;
@@ -4320,11 +4397,13 @@ namespace lfs::slam {
                     }
                     VideoFrame vf;
                     while (!stop.stop_requested() && video.next(vf, next_t)) {
-                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + 1e-3)
+                        if (chunk.local_end_s > 0.0 && vf.timestamp > chunk.local_end_s + kSubmapTimestampTolerance)
                             break;
-                        if (options.maximum_frames > 0 && local_frames >= options.maximum_frames)
+                        // Metadata can underestimate the length. Never merge a race-dependent prefix.
+                        if (options.maximum_frames &&
+                            frame_attempts.fetch_add(1, std::memory_order_relaxed) >= options.maximum_frames)
                             break;
-                        next_t = vf.timestamp + step_s - 0.001;
+                        next_t = nextSubmapSampleTime(vf.timestamp, options.target_fps);
                         if (vf.orientation.has_value())
                             local_has_attitude = true;
 
@@ -4563,16 +4642,18 @@ namespace lfs::slam {
                             if (has_mask) {
                                 worker_masks[idx][fid] = vf.mask.clone();
                             }
-                            if (!options.camera_image_directory.empty() && vf.rgb.is_valid()) {
+                            if (!images.directory.empty() && vf.rgb.is_valid()) {
                                 const auto full_rgb = vf.rgb.cpu().contiguous();
                                 const auto img_path =
-                                    options.camera_image_directory /
+                                    images.directory /
                                     std::format("clip{:02}_sub{:02}_frame_{:012}.jpg",
                                                 fclip, idx, std::llround(fts * 1e6));
                                 try {
                                     core::save_image_u8(img_path, full_rgb, 92);
                                     worker_img_paths[idx][fid] = img_path;
                                 } catch (const std::exception& e) {
+                                    std::error_code ec;
+                                    core::native_fs::remove(img_path, ec);
                                     LOG_WARN("Parallel submap JPEG write failed for {}: {}",
                                              core::path_to_utf8(img_path), e.what());
                                 }
@@ -4858,6 +4939,7 @@ namespace lfs::slam {
                                     std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(), local_frames));
                     }
                 } catch (const std::exception& e) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}: {}", idx, e.what());
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4868,10 +4950,8 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 } catch (...) {
+                    remember_error();
                     LOG_ERROR("Parallel submap worker failed on chunk {}", idx);
                     {
                         std::lock_guard lock(follow_state->mutex);
@@ -4882,9 +4962,6 @@ namespace lfs::slam {
                     }
                     emit_status_snapshot(stop.stop_requested() ? std::format("Submap {} cancelled", idx + 1)
                                                                : std::format("Submap {} failed", idx + 1));
-                    std::lock_guard lock(err_mutex);
-                    if (!first_error)
-                        first_error = std::current_exception();
                 }
             }
             sky_tracker.release();
@@ -4893,8 +4970,22 @@ namespace lfs::slam {
         std::vector<std::jthread> threads;
         threads.reserve(workers);
         for (size_t w = 0; w < workers; ++w)
-            threads.emplace_back(worker_fn);
+            threads.emplace_back([&] {
+                try {
+                    worker_fn();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): preserve setup or callback exceptions for rethrow after joining.
+                    remember_error();
+                }
+            });
         threads.clear(); // Join all workers cleanly.
+
+        // Snapshot non-empty chunk status before mergeSubmaps releases merged submap maps.
+        std::vector<uint8_t> chunk_has_keyframes(chunks.size(), 0);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            if (submaps[i].map && submaps[i].map->numKeyframes() > 0)
+                chunk_has_keyframes[i] = 1;
+        }
 
         auto populate_chunk_accounting = [&](SubmapMergeReport& rep) {
             rep.submaps_total = chunks.size();
@@ -4923,7 +5014,7 @@ namespace lfs::slam {
                             ++failed_count;
                             rep.failed_chunk_labels.push_back(label);
                         }
-                    } else if (!submaps[i].map || submaps[i].map->numKeyframes() == 0) {
+                    } else if (!chunk_has_keyframes[i]) {
                         if (stop.stop_requested()) {
                             st.state = SubmapWorkerState::Cancelled;
                             ++cancelled_count;
@@ -4951,8 +5042,13 @@ namespace lfs::slam {
 
         if (first_error) {
             populate_chunk_accounting(out.merge_report);
-            if (live && live->on_merge_report)
-                live->on_merge_report(out.merge_report);
+            if (live && live->on_merge_report) {
+                try {
+                    live->on_merge_report(out.merge_report);
+                } catch (...) {
+                    LOG_WARN("Unable to publish failed submap report");
+                }
+            }
             std::rethrow_exception(first_error);
         }
 
@@ -4968,9 +5064,11 @@ namespace lfs::slam {
                 out.keyframe_thumbnails.emplace(fid, std::move(thumb));
             for (auto& [fid, mask] : worker_masks[idx])
                 out.keyframe_masks.emplace(fid, std::move(mask));
-            for (auto& [fid, p] : worker_img_paths[idx])
-                out.keyframe_image_paths.emplace(fid, std::move(p));
         }
+        // An underestimated duration may have exhausted the budget out of order.
+        // Leave the map empty so Session retries in recording order.
+        if (!stop.stop_requested() && options.maximum_frames && frame_attempts.load(std::memory_order_relaxed) > options.maximum_frames)
+            return out;
         for (const auto& sm : submaps) {
             if (sm.map && sm.map->numKeyframes() > 0) {
                 out.merged_camera = sm.camera;
@@ -4999,11 +5097,21 @@ namespace lfs::slam {
         }
         populate_chunk_accounting(out.merge_report);
 
-        if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
-            out.gps_metric_report =
-                engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
-        }
+        out.finishMerge(worker_img_paths, stop);
+        if (!out.keyframe_image_paths.empty())
+            images.directory.clear();
         return out;
+    }
+
+    void ParallelSubmapResult::finishMerge(std::vector<ImagePaths>& worker_images, const std::stop_token stop) {
+        if (!merged_map || merged_map->numKeyframes() == 0)
+            return;
+        if (!stop.stop_requested())
+            gps_metric_report = engine::SlamEngine::applyGpsMetricRescalingToMap(*merged_map, merged_camera);
+
+        // Session publishes a nonempty map even when cancellation interrupted the merge.
+        for (auto& paths : worker_images)
+            keyframe_image_paths.merge(paths);
     }
 
     void populateSnapshotFromMergedMap(const ParallelSubmapResult& result, Snapshot& state) {

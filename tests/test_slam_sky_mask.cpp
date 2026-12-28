@@ -14,6 +14,7 @@
 #include <core/uuid.hpp>
 #include <filesystem>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -98,6 +99,141 @@ namespace lfs::slam {
             EXPECT_NEAR(indoor.masked_sky_fraction, 0.0f, 1e-6f);
             for (const uint8_t v : indoor.valid_mask)
                 EXPECT_EQ(v, 255u);
+        }
+
+        TEST(SlamSkyMaskTest, CircularFisheyeExcludesBlackCornersFromSkyDenominator) {
+            // 1. 16:9 circular fisheye: black outside-circle border is ~64% of the rectangular frame.
+            //    A ~2.9% outdoor sky sliver inside the circle looks like ~1.0% of the full rectangle
+            //    (< 2% IndoorSkip threshold) unless black corner border pixels are excluded.
+            {
+                const int w = 160;
+                const int h = 90;
+                const size_t total = size_t(w) * size_t(h);
+                const double cx = 0.5 * double(w - 1);
+                const double cy = 0.5 * double(h - 1);
+                const double r = 40.5;
+                const double r2 = r * r;
+
+                std::vector<uint8_t> max_rgb(total, uint8_t{0});
+                std::vector<float> sky_prob_inside(total, 0.05f);
+                std::vector<float> raw_depth(total, 5.0f);
+                size_t expected_active = 0;
+                size_t expected_sky = 0;
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const size_t idx = size_t(y * w + x);
+                        const double dx = double(x) - cx;
+                        const double dy = double(y) - cy;
+                        if (dx * dx + dy * dy <= r2) {
+                            max_rgb[idx] = 128;
+                            ++expected_active;
+                            if (y >= 5 && y <= 9) {
+                                sky_prob_inside[idx] = 0.90f;
+                                ++expected_sky;
+                            }
+                        }
+                    }
+                }
+                // Interior dark shadow inside the lens circle must NOT be excluded by corner BFS.
+                for (int y = 48; y <= 52; ++y) {
+                    for (int x = 78; x <= 82; ++x)
+                        max_rgb[size_t(y * w + x)] = 0;
+                }
+
+                const auto active = buildActiveLensPixelMask(max_rgb.data(), w, h);
+                ASSERT_EQ(active.size(), total);
+                EXPECT_EQ(active[0], 0u);
+                EXPECT_EQ(active[size_t(w - 1)], 0u);
+                EXPECT_EQ(active[size_t((h - 1) * w)], 0u);
+                EXPECT_EQ(active[size_t((h - 1) * w + (w - 1))], 0u);
+                EXPECT_EQ(active[size_t(50 * w + 80)], 1u);
+
+                // Also inject spurious high sky probability inside the black top-left border to verify
+                // inactive outside-circle pixels are never treated as sky or eroded into the lens rim.
+                std::vector<float> sky_prob_with_corner_noise = sky_prob_inside;
+                for (int y = 0; y < 10; ++y) {
+                    for (int x = 0; x < 10; ++x)
+                        sky_prob_with_corner_noise[size_t(y * w + x)] = 0.95f;
+                }
+
+                const auto res_full = buildSkyValidMask(sky_prob_inside.data(), raw_depth.data(), w, h, 0.5f, 0.025f);
+                const auto res_active = buildSkyValidMask(
+                    sky_prob_with_corner_noise.data(), raw_depth.data(), w, h, 0.5f, 0.025f, active.data());
+
+                EXPECT_LT(res_full.raw_sky_fraction, 0.02f);
+                EXPECT_GE(res_active.raw_sky_fraction, 0.02f);
+                EXPECT_NEAR(res_active.raw_sky_fraction, float(double(expected_sky) / double(expected_active)), 1e-3f);
+                EXPECT_GT(res_active.masked_sky_fraction, res_active.raw_sky_fraction);
+                EXPECT_EQ(res_active.valid_mask[0], 255u);
+
+                // Verify SkyMaskTracker stays Active across 3 consecutive probes with active denominator,
+                // whereas the undiluted full-frame denominator falsely triggers IndoorSkip.
+                SkyMaskConfig cfg;
+                cfg.enabled = true;
+                cfg.indoor_sky_threshold_fraction = 0.02f;
+                cfg.indoor_probe_streak_required = 3;
+                cfg.min_probe_interval_s = 0.5;
+                cfg.min_probe_frame_gap = 15;
+
+                SkyMaskTracker active_tracker(cfg, {}, [&](size_t, const core::Tensor&, int) { return res_active; });
+                SkyMaskTracker full_tracker(cfg, {}, [&](size_t, const core::Tensor&, int) { return res_full; });
+                for (int k = 0; k < 3; ++k) {
+                    const double t = double(k) * 1.0;
+                    const uint64_t f = uint64_t(k) * 20u;
+                    ASSERT_TRUE(active_tracker.probeFrame(0, makeDummyRgb(), w, h, 0, t, f, Eigen::Matrix3d::Identity()));
+                    ASSERT_TRUE(full_tracker.probeFrame(0, makeDummyRgb(), w, h, 0, t, f, Eigen::Matrix3d::Identity()));
+                }
+                EXPECT_EQ(active_tracker.mode(), SkyMaskTracker::Mode::Active);
+                EXPECT_TRUE(active_tracker.hasActiveSkyMask(0));
+                EXPECT_EQ(full_tracker.mode(), SkyMaskTracker::Mode::IndoorSkip);
+            }
+
+            // 2. 1:1 square circular fisheye (r = 0.455 * side): ~35% black corners.
+            {
+                const int side = 100;
+                const size_t total = size_t(side * side);
+                const double c = 0.5 * double(side - 1);
+                const double r2 = 45.5 * 45.5;
+                std::vector<uint8_t> max_rgb(total, uint8_t{0});
+                std::vector<float> sky_prob(total, 0.05f);
+                std::vector<float> raw_depth(total, 5.0f);
+                for (int y = 0; y < side; ++y) {
+                    for (int x = 0; x < side; ++x) {
+                        const size_t idx = size_t(y * side + x);
+                        const double dx = double(x) - c;
+                        const double dy = double(y) - c;
+                        if (dx * dx + dy * dy <= r2) {
+                            max_rgb[idx] = 110;
+                            if (y >= 5 && y <= 9)
+                                sky_prob[idx] = 0.88f;
+                        }
+                    }
+                }
+                const auto active = buildActiveLensPixelMask(max_rgb.data(), side, side);
+                ASSERT_EQ(active.size(), total);
+                const auto res_full = buildSkyValidMask(sky_prob.data(), raw_depth.data(), side, side, 0.5f, 0.025f);
+                const auto res_active = buildSkyValidMask(
+                    sky_prob.data(), raw_depth.data(), side, side, 0.5f, 0.025f, active.data());
+                EXPECT_LT(res_full.raw_sky_fraction, 0.02f);
+                EXPECT_GE(res_active.raw_sky_fraction, 0.02f);
+            }
+
+            // 3. Guardrails: rectilinear frames (bright top corners) and all-black frames return empty mask.
+            {
+                const int w = 64;
+                const int h = 48;
+                std::vector<uint8_t> rectilinear(size_t(w * h), uint8_t{160});
+                for (int y = h - 12; y < h; ++y) {
+                    for (int x = 0; x < 12; ++x)
+                        rectilinear[size_t(y * w + x)] = 0;
+                    for (int x = w - 12; x < w; ++x)
+                        rectilinear[size_t(y * w + x)] = 0;
+                }
+                EXPECT_TRUE(buildActiveLensPixelMask(rectilinear.data(), w, h).empty());
+
+                std::vector<uint8_t> all_black(size_t(w * h), uint8_t{0});
+                EXPECT_TRUE(buildActiveLensPixelMask(all_black.data(), w, h).empty());
+            }
         }
 
         TEST(SlamSkyMaskTest, RotationAtInfinityReprojectionPinholeAndFisheye) {
@@ -641,14 +777,22 @@ namespace lfs::slam {
             EXPECT_EQ(report.submaps_disconnected, 0u);
             EXPECT_TRUE(report.disconnected_clip_ids.empty());
             EXPECT_EQ(report.submaps_cancelled, 2u);
+            EXPECT_NE(submaps[0].map, nullptr);
+            EXPECT_NE(submaps[1].map, nullptr);
         }
 
         TEST(SlamSkyMaskTest, AdaptiveSubmapAndMergedBaBudgetScaling) {
-            // Disabled (0 or negative) always returns 0.
+            // Disabled (0, negative, or non-finite) always returns 0.
             EXPECT_DOUBLE_EQ(computeAdaptiveSubmapBaBudgetSeconds(1200, 0.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveSubmapBaBudgetSeconds(1200, -5.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 0.0), 0.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, -1.0), 0.0);
+            EXPECT_DOUBLE_EQ(
+                computeAdaptiveMergedBaBudgetSeconds(2860, std::numeric_limits<double>::quiet_NaN()),
+                0.0);
+            EXPECT_DOUBLE_EQ(
+                computeAdaptiveMergedBaBudgetSeconds(2860, std::numeric_limits<double>::infinity()),
+                0.0);
 
             // Per-submap budget: small submaps stay at <= 3.5s; tight explicit session caps are respected.
             EXPECT_NEAR(computeAdaptiveSubmapBaBudgetSeconds(100, 85.0), 3.5, 1e-6);
@@ -666,11 +810,23 @@ namespace lfs::slam {
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(300, 85.0), 85.0);
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(400, 85.0), 85.0);
 
-            // Large merged maps scale smoothly up to 300s cap.
+            // Large merged maps scale smoothly up to the 900s adaptive cap.
             EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2000, 85.0), 213.0, 1e-6);
             EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2860, 85.0), 281.8, 1e-6);
-            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 120.0), 300.0);
-            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(5000, 85.0), 300.0);
+            EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(2860, 120.0), 316.8, 1e-6);
+            EXPECT_NEAR(computeAdaptiveMergedBaBudgetSeconds(5000, 85.0), 453.0, 1e-6);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 85.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 120.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(20000, 85.0), 900.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 600.0), 900.0);
+
+            // Explicit caller budgets above the 900s adaptive cap are never clamped down.
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(400, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(5000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(11837, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(20000, 1200.0), 1200.0);
+            EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(2860, 900.0), 900.0);
         }
 
         TEST(SlamSkyMaskTest, ParallelPreviewPublishGuardRejectsStaleGenerationAndOutOfOrderSeq) {

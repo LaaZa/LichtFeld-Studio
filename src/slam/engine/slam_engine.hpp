@@ -22,6 +22,8 @@
 #include <span>
 #include <stop_token>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::slam::engine {
@@ -40,6 +42,8 @@ namespace lfs::slam::engine {
         bool enable_inertial_recovery = false;
         size_t max_local_ba_keyframes = 14;
         bool enable_soft_rig_refinement = true; // Fixed virtual views share one optical center.
+        double sensor_readout_seconds = 0.0;    // Optional hardware rolling-shutter readout upper bound/seed (s).
+        bool quiet_logs = false;                // Demote routine tracking/BA logs to LOG_DEBUG (e.g., bootstrap).
     };
 
     struct LoopReceipt {
@@ -183,6 +187,7 @@ namespace lfs::slam::engine {
             int octave = 0;
             std::array<float, 3> color{0.7f, 0.7f, 0.7f};
             QuantizedDesc descriptor{};
+            uint8_t sensor = 0;
         };
 
         struct KltSeedContext {
@@ -196,6 +201,9 @@ namespace lfs::slam::engine {
             double gps_scale = 1.0;
             double gps_median_err_m = 0.0;
             uint64_t start_warp_epoch = 0;
+            uint64_t start_ba_epoch = 0;
+            uint32_t traj_ref_kf_id = 0;
+            SE3 traj_ref_pose_before;
             bool imu_prior_used = false;
             bool use_coarse_level = false;
             size_t seed_budget = 384;
@@ -216,6 +224,11 @@ namespace lfs::slam::engine {
             WarpChanged,
         };
 
+        [[nodiscard]] bool hasLiveRigVi() const {
+            // Early VI publishes this flag once the live calibration is complete.
+            return camera_.isRig() && !camera_.isMultiCameraRig() &&
+                   early_vi_rescaled_.load(std::memory_order_acquire);
+        }
         [[nodiscard]] bool canUseKltNonKeyframe(uint32_t clip_id, uint8_t mono_camera_index) const;
         [[nodiscard]] bool hasKltTrackingSupport(uint32_t clip_id, uint8_t mono_camera_index) const;
         [[nodiscard]] bool prepareKltSeed(uint32_t clip_id, uint8_t mono_camera_index, double timestamp,
@@ -316,8 +329,46 @@ namespace lfs::slam::engine {
         void setNeuralPlaceCallback(NeuralPlaceFn fn) { neural_place_fn_ = std::move(fn); }
         void setNeuralPlaceImageCallback(NeuralPlaceImageFn fn) { neural_place_image_fn_ = std::move(fn); }
         void setFinalGlobalBaBudgetSeconds(const double budget_seconds) noexcept {
-            config_.final_global_ba_budget_seconds =
+            final_global_ba_budget_seconds_ =
                 (std::isfinite(budget_seconds) && budget_seconds > 0.0) ? budget_seconds : 0.0;
+        }
+        void setSensorReadoutHint(const double readout_seconds) noexcept {
+            if (std::isfinite(readout_seconds) && readout_seconds > 1e-4 && readout_seconds <= 0.10)
+                config_.sensor_readout_seconds = readout_seconds;
+        }
+
+        struct RollingShutterState {
+            bool calibrated = false;
+            double readout_s = 0.0;          // Signed vertical readout duration (s); >0 top-to-bottom, <0 bottom-to-top.
+            double residual_reduction = 0.0; // Relative rotating-frame cost reduction during RS calibration.
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            double timeshift_s = 0.0;
+            Eigen::Matrix3d R_rig_imu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d gyro_bias = Eigen::Vector3d::Zero();
+
+            [[nodiscard]] std::optional<Eigen::Vector3d> sampleRigOmega(const double timestamp,
+                                                                        const uint32_t query_clip_id) const {
+                if (!imu_src || query_clip_id != clip_id || !std::isfinite(timestamp))
+                    return std::nullopt;
+                const auto w_imu = sampleAngularVelocity(*imu_src, timestamp + timeshift_s, gyro_bias, 0.008);
+                if (!w_imu || !w_imu->allFinite())
+                    return std::nullopt;
+                const Eigen::Vector3d w_rig = R_rig_imu * (*w_imu);
+                if (!w_rig.allFinite())
+                    return std::nullopt;
+                return w_rig;
+            }
+        };
+
+        [[nodiscard]] RollingShutterState rollingShutterState() const {
+            std::lock_guard lock(rs_mutex_);
+            return rs_state_;
+        }
+        [[nodiscard]] std::optional<Eigen::Vector3d> sampleRigAngularVelocity(const double timestamp,
+                                                                              const uint32_t clip_id) const {
+            std::lock_guard lock(rs_mutex_);
+            return rs_state_.sampleRigOmega(timestamp, clip_id);
         }
 
         // Lock-free query for frontend workers to defer non-keyframe cross-lens stereo matching.
@@ -419,7 +470,8 @@ namespace lfs::slam::engine {
         void triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync = nullptr);
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers, size_t klt_seed_count = 0,
                                   size_t frames_since_kf_override = 0) const;
-        bool insertKeyframe(FrameData& frame, std::optional<uint64_t> expected_warp_epoch = std::nullopt);
+        bool insertKeyframe(FrameData& frame, std::optional<uint64_t> expected_warp_epoch = std::nullopt,
+                            bool stable_tracking = false);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
                               const std::vector<std::pair<int, int>>* init_matches = nullptr);
 
@@ -451,7 +503,13 @@ namespace lfs::slam::engine {
                                          std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         void applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const;
         void fuseWithNeighbors(uint32_t kf_id);
-        void runLocalBA(uint32_t kf_id);
+        [[nodiscard]] bool asyncRigMapping() const {
+            return camera_.isRig() && !config_.deterministic_ordered_mapping;
+        }
+        [[nodiscard]] bool offlineRigWithFinalBA() const {
+            return asyncRigMapping() && !config_.allow_load_shedding && final_global_ba_budget_seconds_ > 0.0;
+        }
+        void runLocalBA(uint32_t kf_id, bool lean = false);
         void runLiveGpsGlobalBA();
         void cullLandmarksAndKeyframes(uint32_t kf_id);
 
@@ -514,6 +572,8 @@ namespace lfs::slam::engine {
 
         CameraModel camera_;
         EngineConfig config_;
+        // Submap finalization can adjust this budget while workers are draining.
+        std::atomic<double> final_global_ba_budget_seconds_{config_.final_global_ba_budget_seconds};
         std::stop_token stop_;
         HighResRefinementDiag last_highres_diag_{};
         std::function<void()> highres_before_commit_hook_;
@@ -530,6 +590,7 @@ namespace lfs::slam::engine {
         double last_velocity_dt_ = 1.0 / 30.0;
         bool has_velocity_ = false;
         uint64_t velocity_epoch_ = 0;
+        uint64_t velocity_ba_epoch_ = 0;
         uint32_t last_kf_id_ = 0;
         uint32_t last_kf_clip_id_ = 0;
         uint32_t current_clip_id_ = 0;
@@ -567,6 +628,15 @@ namespace lfs::slam::engine {
         std::vector<LoopConsistencyEntry> loop_consistency_;
         uint64_t next_loop_serial_ = 1;
         uint32_t last_loop_kf_id_ = 0;
+        uint32_t last_pose_graph_warp_kf_id_ = 0;
+
+        // Serialize seam fusion and local solves without blocking rig keyframe admission.
+        std::mutex rig_mapping_mutex_;
+
+        // Excludes offline rig publication from global warps. Never wait for
+        // mapper progress while holding this mutex.
+        std::mutex rig_warp_mutex_;
+        uint64_t last_rig_admission_epoch_ = UINT64_MAX; // Tracking thread only.
 
         // Async mapping queue.
         std::mutex map_queue_mutex_;
@@ -603,6 +673,15 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_checks_{0};
         std::atomic<size_t> loop_candidates_{0};
         std::atomic<size_t> loop_closures_{0};
+        std::atomic<size_t> loop_rejections_{0};
+        std::atomic<size_t> deferred_kf_insertions_{0};
+        std::atomic<double> last_loop_scale_{1.0};
+        std::atomic<bool> has_loop_scale_{false};
+        std::atomic<size_t> processed_frames_{0};
+        std::chrono::steady_clock::time_point tracking_start_time_{};
+        std::chrono::steady_clock::time_point last_tracking_log_time_{};
+        size_t last_tracking_log_kfs_ = 0;
+        void maybeLogTrackingProgress(bool force = false);
         std::atomic<bool> tracking_confident_{false};
         std::atomic<bool> has_any_gps_telemetry_{false};
         size_t last_live_gps_ba_kfs_ = 0;
@@ -701,6 +780,25 @@ namespace lfs::slam::engine {
             std::vector<LocalMapMatchEntry> matches;
             std::vector<uint32_t> visible_lms;
         };
+        // One active coordinate system (GPS ENU or visual map), guarded by map_.mutex.
+        struct LocalKeyframeGrid {
+            using Cell = std::array<int, 3>;
+            struct Hash {
+                size_t operator()(const Cell& c) const noexcept {
+                    return uint32_t(c[0]) * 73856093u ^ uint32_t(c[1]) * 19349663u ^ uint32_t(c[2]) * 83492791u;
+                }
+            };
+            std::unordered_map<Cell, std::unordered_set<uint32_t>, Hash> cells;
+            std::unordered_map<uint32_t, Cell> locations;
+            std::vector<std::pair<uint32_t, double>> gps_offsets;
+            double width = 0;
+            bool gps = false;
+            uint64_t generation = 0;
+            uint64_t warp_epoch = 0;
+        } local_grid_;
+        std::vector<uint32_t> local_grid_candidates_;
+        bool keyframeGpsLocked(const Keyframe& kf) const;
+        const std::vector<uint32_t>& nearbyKeyframesLocked(const Eigen::Vector3d& center, double radius, bool gps);
         std::vector<LocalMapPartitionScratch> local_map_partitions_;
         std::vector<uint32_t> local_map_obs_lm_;
         std::vector<uint32_t> local_map_obs_cand_;
@@ -710,6 +808,8 @@ namespace lfs::slam::engine {
         uint32_t local_map_seen_gen_ = 0;
 
         LiveViState live_vi_state_;
+        mutable std::mutex rs_mutex_;
+        RollingShutterState rs_state_;
     };
 
     namespace detail {

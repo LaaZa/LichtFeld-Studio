@@ -23,6 +23,7 @@
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
+#include <slam/throughput.hpp>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -137,7 +138,7 @@ namespace lfs::slam {
         std::string depth_calibration = "scale";    // affine: z' = a*z+b. scale: z' = a*z, b = 0.
         std::string depth_view_gate = "permissive"; // strict, median (no p90), or permissive.
         double bulk_publish_interval = 0.2;
-        double sparse_publish_interval = 0.1;                 // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
+        double sparse_publish_interval = 0.033;               // Minimum wall seconds between sparse viewport snapshots; zero publishes every pair.
         bool render_live_preview = true;                      // Render CPU feature/match flow preview overlays (disabled in headless CLI).
         int parallel_submap_workers = 0;                      // 0=auto (parallel for offline multi-video), 1=sequential, 2..4=parallel submap workers.
         bool auto_order_clips = true;                         // Fast multi-video pre-scan (timestamps/GPS/PlaceDB) to order overlapping clips.
@@ -314,6 +315,12 @@ namespace lfs::slam {
         // Extra SLAM keyframe exposures support measured links without consuming the
         // original periodic depth-admission clock.
         bool periodic_depth_sample = true;
+        // Rolling-shutter kinematics in this camera's frame at mid-frame exposure.
+        glm::dvec3 omega_camera{0.0};    // Instantaneous angular velocity (rad/s).
+        glm::dvec3 velocity_camera{0.0}; // Instantaneous camera-center velocity (world_units/s).
+        bool has_omega_camera = false;
+        bool has_velocity_camera = false;
+        bool omega_from_gyro = false;
         const DepthAnchorObservations& depthObservations() const {
             static const DepthAnchorObservations empty;
             return depth_observations ? *depth_observations : empty;
@@ -348,6 +355,11 @@ namespace lfs::slam {
         float sharpness = -1.0f;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        glm::dvec3 omega_camera{0.0};
+        glm::dvec3 velocity_camera{0.0};
+        bool has_omega_camera = false;
+        bool has_velocity_camera = false;
+        bool omega_from_gyro = false;
     };
 
     // Persistent ordered rows. Writers copy only search paths; readers can
@@ -630,6 +642,7 @@ namespace lfs::slam {
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
+        ThroughputSnapshot throughput{};
         size_t frames = 0, tracked_frames = 0, lost_frames = 0, features = 0, inliers = 0, keyframes = 0, map_points = 0;
         size_t masked_keypoints_rejected = 0;
         size_t masked_keypoints_in_mask = 0;
@@ -663,6 +676,8 @@ namespace lfs::slam {
         std::string final_ba_status;
         size_t final_ba_iterations = 0;
         double final_ba_initial_cost = 0, final_ba_final_cost = 0;
+        double rolling_shutter_readout_s = 0.0;          // Calibrated signed vertical readout time (s); >0 top-to-bottom.
+        double rolling_shutter_residual_reduction = 0.0; // Relative rotating-frame cost reduction during RS calibration.
         size_t waiting_selected_frames = 0, peak_waiting_selected_frames = 0;
         size_t camera_images_written = 0, preview_ring_retained = 0, depth_views_refreshed = 0;
         size_t decoded_source_frames = 0, hardware_frames = 0, software_frames = 0;
@@ -725,9 +740,10 @@ namespace lfs::slam {
         size_t depth_memory_cached_views = 0, depth_memory_evicted_views = 0;
         double depth_seconds = 0;
         std::string depth_message, depth_error;
-        std::vector<CameraSample> cameras;             // Optimized keyframes plus the live camera.
-        std::vector<CameraSample> depth_cameras;       // Calibrated perspective samples of a rig; raw lens cameras stay above.
-        std::vector<CameraSample> tracked_rig_cameras; // Per-sensor BA-refined tracked instants for multi-camera rig export.
+        std::vector<CameraSample> cameras;                                     // Optimized keyframes plus the live camera.
+        std::vector<CameraSample> depth_cameras;                               // Calibrated perspective samples of a rig; raw lens cameras stay above.
+        std::shared_ptr<const std::vector<CameraSample>> depth_cameras_shared; // Shared COW backing for live snapshots.
+        std::vector<CameraSample> tracked_rig_cameras;                         // Per-sensor BA-refined tracked instants for multi-camera rig export.
         int image_width = 0, image_height = 0;
         int display_rotation = 0; // Clockwise from sensor pixels to presentation.
         int source_image_width = 0, source_image_height = 0;
@@ -814,6 +830,11 @@ namespace lfs::slam {
                 sample.sharpness = pose.sharpness;
                 sample.source_image_path = pose.source_image_path;
                 sample.source_mask_path = pose.source_mask_path;
+                sample.omega_camera = pose.omega_camera;
+                sample.velocity_camera = pose.velocity_camera;
+                sample.has_omega_camera = pose.has_omega_camera;
+                sample.has_velocity_camera = pose.has_velocity_camera;
+                sample.omega_from_gyro = pose.omega_from_gyro;
                 result.push_back(std::move(sample));
             }
             result.insert(result.end(), trajectory.begin(), trajectory.end());
@@ -879,6 +900,7 @@ namespace lfs::slam {
         void start(const Options& options);
         void pause(bool paused);
         void stop();
+        void releaseFinishedResources();
         void setFollowedSubmap(int chunk_index);
         [[nodiscard]] int followedSubmap() const noexcept;
         bool interruptFinalDrain(int signal);

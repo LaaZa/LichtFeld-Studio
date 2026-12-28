@@ -1136,6 +1136,11 @@ namespace lfs::vis::op {
             });
         }
 
+        bool snapshotContainsMesh(const SceneGraphNodeSnapshot& snapshot) {
+            return snapshot.type == lfs::core::NodeType::MESH ||
+                   std::ranges::any_of(snapshot.children, snapshotContainsMesh);
+        }
+
         void validateSnapshotPayload(const SceneGraphNodeSnapshot& snapshot,
                                      const bool require_payload) {
             if (!require_payload) {
@@ -1765,8 +1770,11 @@ namespace lfs::vis::op {
                 break;
             case lfs::core::NodeType::CAMERA:
                 if (snapshot.camera) {
+                    const std::optional<int> previous_uid =
+                        node.camera ? std::optional<int>(node.camera->uid()) : std::nullopt;
                     node.camera = restoreCamera(*snapshot.camera);
                     node.camera_uid = node.camera->uid();
+                    scene.syncCameraUidIndex(node.id, previous_uid);
                     node.image_path = lfs::core::path_to_utf8(node.camera->image_path());
                     node.mask_path = lfs::core::path_to_utf8(node.camera->mask_path());
                     node.depth_path = lfs::core::path_to_utf8(node.camera->depth_path());
@@ -1813,6 +1821,10 @@ namespace lfs::vis::op {
                                                  existing->parent_id == desired_parent &&
                                                  stream_parent && stream_parent->type == lfs::core::NodeType::PLY_SEQUENCE;
                 if (existing->type != snapshot.type) {
+                    const std::optional<int> previous_uid =
+                        (existing->type == lfs::core::NodeType::CAMERA && existing->camera)
+                            ? std::optional<int>(existing->camera->uid())
+                            : std::nullopt;
                     existing->type = snapshot.type;
                     existing->model.reset();
                     existing->point_cloud.reset();
@@ -1823,6 +1835,9 @@ namespace lfs::vis::op {
                     existing->camera.reset();
                     existing->keyframe.reset();
                     existing->camera_uid = -1;
+                    if (previous_uid.has_value()) {
+                        scene.syncCameraUidIndex(existing->id, previous_uid);
+                    }
                     existing->image_path.clear();
                     existing->mask_path.clear();
                     existing->depth_path.clear();
@@ -4132,6 +4147,13 @@ namespace lfs::vis::op {
             }
         }
 
+        // The viewport draws from pointers to meshes that this may remove or replace.
+        if (std::ranges::any_of(current.roots, snapshotContainsMesh) ||
+            std::ranges::any_of(desired.roots, snapshotContainsMesh)) {
+            if (auto* const rendering = services().renderingOrNull())
+                rendering->clearVulkanMeshFrame();
+        }
+
         {
             lfs::core::Scene::Transaction txn(scene);
 
@@ -4219,6 +4241,7 @@ namespace lfs::vis::op {
             }
         }
 
+        scene_.pruneNodeSelection();
         if (desired.selected_node_uuids) {
             restoreNodeSelection(scene_, *desired.selected_node_uuids);
         } else if (desired.selected_node_names) {

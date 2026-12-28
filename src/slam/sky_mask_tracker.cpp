@@ -6,12 +6,14 @@
 
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
 #include <numbers>
+#include <utility>
 
 namespace lfs::slam {
     namespace {
@@ -76,13 +78,68 @@ namespace lfs::slam {
         }
     } // namespace
 
+    std::vector<uint8_t> buildActiveLensPixelMask(
+        const uint8_t* max_rgb,
+        const int width,
+        const int height) {
+        if (!max_rgb || width < 8 || height < 8)
+            return {};
+        const size_t w = static_cast<size_t>(width);
+        const size_t h = static_cast<size_t>(height);
+        const size_t total = w * h;
+        constexpr uint8_t kBorderBlackMaxVal = 8;
+
+        const std::array<std::pair<int, int>, 4> corners{{{0, 0}, {width - 1, 0}, {0, height - 1}, {width - 1, height - 1}}};
+        for (const auto& [cx, cy] : corners) {
+            if (max_rgb[static_cast<size_t>(cy) * w + static_cast<size_t>(cx)] > kBorderBlackMaxVal)
+                return {};
+        }
+
+        std::vector<uint8_t> active(total, uint8_t{1});
+        std::vector<int> queue;
+        queue.reserve(total / 4u);
+        for (const auto& [cx, cy] : corners) {
+            const size_t idx = static_cast<size_t>(cy) * w + static_cast<size_t>(cx);
+            if (active[idx] != 0) {
+                active[idx] = 0;
+                queue.push_back(static_cast<int>(idx));
+            }
+        }
+        size_t head = 0;
+        while (head < queue.size()) {
+            const int cur = queue[head++];
+            const int cy = cur / width;
+            const int cx = cur % width;
+            const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+            const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+            for (int d = 0; d < 4; ++d) {
+                const int nx = nx_arr[d];
+                const int ny = ny_arr[d];
+                if (nx < 0 || nx >= width || ny < 0 || ny >= height)
+                    continue;
+                const size_t nidx = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                if (active[nidx] != 0 && max_rgb[nidx] <= kBorderBlackMaxVal) {
+                    active[nidx] = 0;
+                    queue.push_back(static_cast<int>(nidx));
+                }
+            }
+        }
+        // Only apply exclusion when black corner regions represent a genuine outside-circle /
+        // letterbox border while preserving at least 25% active sensor area (never collapsing
+        // denominators on lens-cap or pitch-black frames).
+        if (queue.size() < 16u || queue.size() * 100u > total * 75u)
+            return {};
+        return active;
+    }
+
     SkyValidMaskResult buildSkyValidMask(
         const float* sky_prob,
         const float* raw_depth,
         const int width,
         const int height,
         const float sky_threshold,
-        const float erosion_margin_fraction) {
+        const float erosion_margin_fraction,
+        const uint8_t* active_pixel_mask) {
         SkyValidMaskResult out;
         if (!sky_prob || width <= 0 || height <= 0 || !std::isfinite(sky_threshold) || sky_threshold <= 0.0f)
             return out;
@@ -94,8 +151,12 @@ namespace lfs::slam {
         // confirmed sky corresponds to sky >= sky_threshold + 0.045, avoiding indoor white ceilings.
         const float sky_cutoff = sky_threshold + 0.045f;
 
+        size_t active_pixels = 0;
         std::vector<uint8_t> raw_sky(count, uint8_t{0});
         for (size_t i = 0; i < count; ++i) {
+            if (active_pixel_mask && active_pixel_mask[i] == 0)
+                continue;
+            ++active_pixels;
             const float s = sky_prob[i];
             if (!std::isfinite(s) || s < sky_cutoff)
                 continue;
@@ -138,11 +199,12 @@ namespace lfs::slam {
             }
         }
 
+        const size_t denom = active_pixel_mask ? active_pixels : count;
         out.width = width;
         out.height = height;
-        out.raw_sky_fraction = count > 0 ? float(double(sky_pixels) / double(count)) : 0.0f;
+        out.raw_sky_fraction = denom > 0 ? float(double(sky_pixels) / double(denom)) : 0.0f;
 
-        // Suppress tiny isolated speck false positives (< 0.5% of frame) so erosion never eats valid structure.
+        // Suppress tiny isolated speck false positives (< 0.5% of active frame) so erosion never eats valid structure.
         if (out.raw_sky_fraction < 0.005f) {
             out.valid_mask.assign(count, uint8_t{255});
             out.masked_sky_fraction = 0.0f;
@@ -157,11 +219,13 @@ namespace lfs::slam {
         out.valid_mask = erodeValidMaskU8(raw_valid, width, height, radius);
 
         size_t masked = 0;
-        for (const uint8_t v : out.valid_mask) {
-            if (v == 0)
+        for (size_t i = 0; i < count; ++i) {
+            if (active_pixel_mask && active_pixel_mask[i] == 0)
+                continue;
+            if (out.valid_mask[i] == 0)
                 ++masked;
         }
-        out.masked_sky_fraction = count > 0 ? float(double(masked) / double(count)) : 0.0f;
+        out.masked_sky_fraction = denom > 0 ? float(double(masked) / double(denom)) : 0.0f;
         return out;
     }
 
@@ -404,21 +468,36 @@ namespace lfs::slam {
             rgb.ndim() != 3 || rgb.shape()[2] != 3 || rgb.dtype() != core::DataType::UInt8) {
             return empty;
         }
-        const core::Tensor cpu_rgb = rgb.device() == core::Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
-        const int src_h = static_cast<int>(cpu_rgb.shape()[0]);
-        const int src_w = static_cast<int>(cpu_rgb.shape()[1]);
-        if (src_w < 32 || src_h < 32)
+        const int orig_h = static_cast<int>(rgb.shape()[0]);
+        const int orig_w = static_cast<int>(rgb.shape()[1]);
+        if (orig_w < 32 || orig_h < 32)
             return empty;
 
         // Downsample compactly to <= 320x240 budget for ~2-4ms low-token DA3 sky inference.
-        int dst_w = src_w;
-        int dst_h = src_h;
+        int dst_w = orig_w;
+        int dst_h = orig_h;
         constexpr double kMaxPixels = 320.0 * 240.0;
         if (double(dst_w) * double(dst_h) > kMaxPixels) {
             const double sc = std::sqrt(kMaxPixels / (double(dst_w) * double(dst_h)));
             dst_w = std::max(64, int(std::lround(double(dst_w) * sc)));
             dst_h = std::max(64, int(std::lround(double(dst_h) * sc)));
         }
+
+        // Pre-stride on CUDA before host readback so we download ~230 KiB instead of 11 MiB.
+        core::Tensor cpu_rgb;
+        if (rgb.device() == core::Device::CUDA) {
+            const int step_y = std::max(1, orig_h / dst_h);
+            const int step_x = std::max(1, orig_w / dst_w);
+            cpu_rgb = (step_y > 1 || step_x > 1)
+                          ? rgb.slice(0, 0, orig_h, step_y).slice(1, 0, orig_w, step_x).contiguous().cpu()
+                          : rgb.contiguous().cpu();
+        } else {
+            cpu_rgb = rgb.contiguous();
+        }
+        const int src_h = static_cast<int>(cpu_rgb.shape()[0]);
+        const int src_w = static_cast<int>(cpu_rgb.shape()[1]);
+        if (src_w < 32 || src_h < 32)
+            return empty;
 
         const unsigned quarter = depthQuarterTurnsForDisplayRotation(display_rotation);
         const glm::ivec2 rot_sz = depthRotatedSize(dst_w, dst_h, quarter);
@@ -432,6 +511,7 @@ namespace lfs::slam {
         float* dst = chw.ptr<float>();
         const size_t plane = static_cast<size_t>(rot_w) * static_cast<size_t>(rot_h);
         constexpr float kInv255 = 1.0f / 255.0f;
+        std::vector<uint8_t> max_rgb(plane, uint8_t{0});
 
         for (int y = 0; y < dst_h; ++y) {
             const int sy = std::min(src_h - 1, (y * src_h) / dst_h);
@@ -445,8 +525,10 @@ namespace lfs::slam {
                 dst[di] = float(px[0]) * kInv255;
                 dst[plane + di] = float(px[1]) * kInv255;
                 dst[2u * plane + di] = float(px[2]) * kInv255;
+                max_rgb[di] = std::max({px[0], px[1], px[2]});
             }
         }
+        const auto active_lens_mask = buildActiveLensPixelMask(max_rgb.data(), rot_w, rot_h);
 
         try {
             DepthInferRequest req;
@@ -455,6 +537,7 @@ namespace lfs::slam {
             req.depth_tokens = std::max(64, config_.depth_tokens);
             req.compute_normal = false;
             req.allow_download = !config_.cache_only;
+            req.high_priority = true;
             req.stop = stop_;
             const auto res = SlamGpuService::instance().inferDepth(std::move(req));
             if (!res.sky_cpu.is_valid() || res.sky_cpu.ndim() < 2)
@@ -473,7 +556,8 @@ namespace lfs::slam {
                                          : nullptr;
             auto upright_mask = buildSkyValidMask(
                 sky_c.ptr<float>(), depth_ptr, rot_w, rot_h,
-                res.sky_threshold, config_.erosion_margin_fraction);
+                res.sky_threshold, config_.erosion_margin_fraction,
+                active_lens_mask.empty() ? nullptr : active_lens_mask.data());
             if (quarter == 0 || upright_mask.valid_mask.empty())
                 return upright_mask;
 

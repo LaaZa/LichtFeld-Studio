@@ -2758,6 +2758,38 @@ namespace lfs::vis {
         EXPECT_NE(training_plan.view_flags[0] & DirtyFlag::SPLATS, 0u);
     }
 
+    TEST_F(SceneGenerationRenderPublicationTest, TrainingPreviewCadenceCoalescesPendingAndCommitsOnRender) {
+        VisualizerImpl viewer(projectOptions());
+        auto* const rendering = viewer.getRenderingManager();
+        ASSERT_NE(rendering, nullptr);
+        auto& ledger = rendering->frameDemandLedger();
+
+        const auto consume_plan = [&] {
+            static_cast<void>(app_store().store().drain_dirty_into_frame());
+            return ledger.plan(FrameClock::now());
+        };
+        static_cast<void>(consume_plan());
+
+        // Initial due refresh queues SPLATS without committing the iteration yet.
+        rendering->pollTrainingRefresh(true, 10);
+        EXPECT_NE(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Polling again while that SPLATS refresh is still unrendered coalesces cleanly.
+        rendering->pollTrainingRefresh(true, 12);
+        EXPECT_EQ(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Committing the render restarts the refresh cadence and records the iteration.
+        rendering->commitTrainingPreview(12, /*restart_clock=*/true);
+        EXPECT_GT(rendering->secondsUntilTrainingRefresh(), 0.0);
+        rendering->pollTrainingRefresh(true, 12);
+        EXPECT_EQ(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+
+        // Stopping training flushes one final SPLATS refresh.
+        rendering->pollTrainingRefresh(false, 12);
+        EXPECT_NE(consume_plan().view_flags[0] & DirtyFlag::SPLATS, 0u);
+        EXPECT_FALSE(rendering->hasParkedTrainingRetry());
+    }
+
     TEST_F(VisualizerImplResetTest, AddKeyframeJustPastClipEndPreservesEndpoint) {
         VisualizerImpl viewer(projectOptions());
         auto& controller = viewer.getGuiManager()->sequencerUI().controller();
@@ -9171,6 +9203,103 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         trainer->resetFirstTrainingStep();
         ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
         EXPECT_TRUE(manager->isWaitingForFirstTrainingProgress());
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
+    }
+
+    TEST_F(VisualizerImplResetTest, TrainingInitializationUpdatesCachedPointCloudAcrossCameraMotion) {
+        auto options = projectOptions();
+        options.deferred_startup = ViewerOptions::DeferredStartup{
+            .defer_first_training_preview = true,
+            .block_input_during_gpu_preparation = false,
+        };
+        VisualizerImpl viewer(options);
+        if (!viewer.getWindowManager()->init())
+            GTEST_SKIP() << "Vulkan window initialization unavailable";
+        auto* const context = viewer.getWindowManager()->getVulkanContext();
+        if (!context)
+            GTEST_SKIP() << "Vulkan context unavailable";
+
+        auto* const scene_manager = viewer.getSceneManager();
+        auto& scene = viewer.getScene();
+        const auto cameras_group = scene.addGroup("Cameras");
+        ASSERT_NE(scene.addCamera("cam0.png", cameras_group, make_project_request_test_camera()),
+                  core::NULL_NODE);
+
+        auto cloud = std::make_shared<core::PointCloud>(
+            core::Tensor::from_vector(std::vector<float>{0.0f, 0.0f, 0.0f}, {1, 3}, core::Device::CPU),
+            core::Tensor::from_vector(std::vector<float>{1.0f, 0.0f, 0.0f}, {1, 3}, core::Device::CPU));
+        const auto cloud_id = scene.addPointCloud("PointCloud", cloud);
+        ASSERT_NE(cloud_id, core::NULL_NODE);
+        scene_manager->changeContentType(SceneManager::ContentType::Dataset);
+
+        auto* const manager = viewer.getTrainerManager();
+        manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        auto* const trainer = viewer.getTrainer();
+        auto* const rendering = viewer.getRenderingManager();
+
+        EXPECT_FALSE(rendering->canRenderCachedPointCloudPreview());
+
+        auto settings = rendering->getSettings();
+        settings.voxel_size = 0.25f;
+        rendering->updateSettings(settings);
+
+        Viewport viewport(256, 128);
+        viewport.frameBufferSize = viewport.windowSize;
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(0.0f, 0.0f, 4.0f));
+        const auto initial = rendering->renderVulkanFrame({.viewport = viewport,
+                                                           .settings = settings,
+                                                           .scene_manager = scene_manager,
+                                                           .vulkan_context = context,
+                                                           .on_screen = true});
+        ASSERT_TRUE(initial.rendered);
+        ASSERT_NE(initial.external_image, VK_NULL_HANDLE);
+        EXPECT_TRUE(rendering->canRenderCachedPointCloudPreview());
+
+        auto& machine = const_cast<TrainingStateMachine&>(manager->getStateMachine());
+        if (machine.getState() == TrainingState::Idle)
+            ASSERT_TRUE(machine.transitionTo(TrainingState::Ready));
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Starting));
+
+        EXPECT_TRUE(viewer.isPreparingTrainingPreview());
+        EXPECT_TRUE(viewer.shouldRenderDeferredPointCloudPreview());
+
+        // Simulate installTrainingModel removing the point cloud node while
+        // training initialization (e.g. skysphere parallax fit) holds render_mutex_.
+        scene.removeNodeById(cloud_id);
+        std::unique_lock<std::shared_mutex> exclusive_render_lock(trainer->getRenderMutex());
+
+        // 1. Deferred PTX path: renderCachedPointCloudPreview updates cleanly on camera motion.
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(2.0f, 0.0f, 4.0f));
+        rendering->markCameraPoseChanged();
+        const auto deferred_moved = rendering->renderCachedPointCloudPreview({.viewport = viewport,
+                                                                              .settings = settings,
+                                                                              .scene_manager = scene_manager,
+                                                                              .vulkan_context = context,
+                                                                              .on_screen = true});
+        ASSERT_TRUE(deferred_moved.rendered);
+        ASSERT_NE(deferred_moved.external_image, VK_NULL_HANDLE);
+        EXPECT_NE(deferred_moved.external_image_generation, initial.external_image_generation);
+
+        // 2. Non-PTX path during TrainingState::Starting (uninitialized trainer / contended lock):
+        // renderVulkanFrame also updates the cached point cloud instead of returning a stale frame.
+        viewport.setViewMatrix(glm::mat3(1.0f), glm::vec3(-2.0f, 0.0f, 4.0f));
+        rendering->markCameraPoseChanged();
+        const auto starting_moved = rendering->renderVulkanFrame({.viewport = viewport,
+                                                                  .settings = settings,
+                                                                  .scene_manager = scene_manager,
+                                                                  .vulkan_context = context,
+                                                                  .on_screen = true});
+        ASSERT_TRUE(starting_moved.rendered);
+        ASSERT_NE(starting_moved.external_image, VK_NULL_HANDLE);
+        EXPECT_NE(starting_moved.external_image_generation, deferred_moved.external_image_generation);
+
+        // Split view disables cached single-view preview cleanly.
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        rendering->updateSettings(settings);
+        EXPECT_FALSE(rendering->canRenderCachedPointCloudPreview());
+        EXPECT_FALSE(viewer.shouldRenderDeferredPointCloudPreview());
+
+        exclusive_render_lock.unlock();
         ASSERT_TRUE(machine.transitionTo(TrainingState::Idle));
     }
 
@@ -26066,6 +26195,7 @@ namespace lfs::vis::gui {
     protected:
         std::unique_ptr<VisualizerImpl> viewer_;
         std::binary_semaphore release_{0}, dispatched_{0};
+        bool parked_ = false; // A worker waits, or will wait, on release_.
         int batches_ = 0;
         int exit_prompts_ = 0;
         void SetUp() override {
@@ -26095,7 +26225,8 @@ namespace lfs::vis::gui {
             return scene().getNodes() | std::views::filter([](const auto* node) { return node->type == NodeType::COLLISION; }) | std::ranges::to<std::vector>();
         }
         void finish() {
-            release_.release();
+            if (std::exchange(parked_, false))
+                release_.release();
             if (tasks().collision_worker_.valid())
                 tasks().collision_worker_.wait();
             tasks().pollCollision();
@@ -26117,6 +26248,7 @@ namespace lfs::vis::gui {
             for (const bool stale : {false, true}) {
                 SCOPED_TRACE(stale);
                 calls.clear();
+                parked_ = true;
                 tasks().launchCollision([this](std::stop_token, const ProgressCallback&) {
                     release_.acquire();
                     return true;
@@ -26144,6 +26276,7 @@ namespace lfs::vis::gui {
                 viewer_->getSceneManager()->selectNode(source);
                 tasks().collision_source_ = scene().collisionSourceIdentity(source);
                 tasks().collision_resolved_size_ = .25f;
+                parked_ = true;
                 tasks().launchCollision([this, edit](std::stop_token, const ProgressCallback&) {
                     release_.acquire();
                     if (edit == 8)
@@ -26204,6 +26337,279 @@ namespace lfs::vis::gui {
             }
         }
 
+        std::vector<const SceneNode*> meshes() {
+            return scene().getNodes() | std::views::filter([](const auto* node) { return node->type == NodeType::MESH; }) | std::ranges::to<std::vector>();
+        }
+        void MeshPreviewReplacesItselfAndUndoes() {
+            const auto collider = scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20}));
+            const auto world = glm::translate(glm::mat4(1), glm::vec3(5, 6, 7));
+            scene().setNodeTransform(collider, world);
+            const auto uuid = scene().getNodeUuid(collider);
+            const CollisionMeshSettings loose{.tolerance = 1}, exact{.tolerance = 0};
+            EXPECT_THROW(tasks().startCollisionMeshPreview(uuid, {.tolerance = -1}), lfs::Exception);
+            EXPECT_THROW(tasks().startCollisionMeshPreview(generate_uuid_v4(), exact), lfs::Exception);
+
+            tasks().startCollisionMeshPreview(uuid, exact);
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            const auto triangles = tasks().collisionMeshTriangles(uuid, exact);
+            EXPECT_GT(triangles, 0);
+            EXPECT_EQ(tasks().collisionMeshTriangles(uuid, loose), 0);
+            EXPECT_EQ(meshes().front()->mesh->face_count(), int64_t(triangles));
+            EXPECT_EQ(scene().getWorldTransform(meshes().front()->id), world);
+            const auto shown = [&] { return bool(scene().getNodeByUuid(uuid)->visible); };
+            EXPECT_FALSE(shown()); // Its voxels would cover the mesh.
+
+            // Exporting the previewed settings reuses the mesh and writes the same triangles.
+            const auto built = tasks().collision_mesh_.mesh;
+            const auto path = temporary_.path / "preview.obj";
+            tasks().startCollisionExport(uuid, path, exact);
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            EXPECT_EQ(tasks().collision_mesh_.mesh, built);
+            std::ifstream exported(path);
+            size_t faces = 0;
+            for (std::string line; std::getline(exported, line);)
+                faces += line.starts_with("f ");
+            EXPECT_EQ(faces, triangles);
+
+            tasks().startCollisionMeshPreview(uuid, loose);
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto second = meshes().front()->uuid;
+            EXPECT_NE(second, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            EXPECT_TRUE(meshes().empty());
+            ASSERT_NE(scene().getNodeByUuid(uuid), nullptr);
+            EXPECT_TRUE(shown());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            EXPECT_FALSE(shown());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, second);
+
+            // A preview that Undo brought back is replaced as well.
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            tasks().startCollisionMeshPreview(uuid, loose);
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            const auto third = meshes().front()->uuid;
+
+            tasks().startCollisionMeshPreview(uuid, exact);
+            tasks().cancelCollision();
+            finish();
+            EXPECT_EQ(tasks().collisionJob()->status, JobStatus::Canceled);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, third);
+
+            // Another collider keeps its own preview, placed where the collider is when the mesh is ready.
+            const auto wall = scene().addCollision("Wall", collision_test::box({0, 0, 0}, {3, 20, 20}));
+            const auto moved = glm::translate(glm::mat4(1), glm::vec3(-4, 0, 2));
+            tasks().startCollisionMeshPreview(scene().getNodeUuid(wall), exact);
+            scene().setNodeTransform(wall, moved);
+            finish();
+            ASSERT_EQ(meshes().size(), 2);
+            EXPECT_NE(scene().getNodeByUuid(third), nullptr);
+            ASSERT_NE(scene().getNodeIdByName("Wall (low poly)"), NULL_NODE);
+            EXPECT_EQ(scene().getWorldTransform(scene().getNodeIdByName("Wall (low poly)")), moved);
+        }
+
+        void installPreview(const Uuid& collider, std::shared_ptr<MeshData> mesh) {
+            tasks().collision_preview_ = {.collider = collider, .name = "Floor (low poly)", .mesh = std::move(mesh)};
+            tasks().installCollisionPreview();
+        }
+        std::shared_ptr<MeshData> copyPreview() {
+            const auto& mesh = *meshes().front()->mesh;
+            return std::make_shared<MeshData>(mesh.vertices.clone(), mesh.indices.clone());
+        }
+        void FailedMeshPreviewKeepsThePreviousOne() {
+            const auto collider = scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20}));
+            const auto uuid = scene().getNodeUuid(collider);
+            const auto steps = op::undoHistory().undoCount();
+            EXPECT_THROW(installPreview(uuid, nullptr), lfs::Exception);
+            EXPECT_TRUE(meshes().empty());
+            EXPECT_TRUE(bool(scene().getNodeById(collider)->visible));
+
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            const auto faces = meshes().front()->mesh->face_count();
+            const auto cached_mesh = tasks().collision_mesh_.mesh;
+            ASSERT_NE(cached_mesh, nullptr);
+            auto& manager = *viewer_->getSceneManager();
+            manager.selectNode(meshes().front()->id);
+            // The first mesh cannot be added at all. With the second, a scene observer fails after the old preview is gone.
+            const auto expectKept = [&] {
+                ASSERT_EQ(meshes().size(), 1);
+                EXPECT_EQ(meshes().front()->uuid, first);
+                EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+                EXPECT_EQ(meshes().front()->mesh->face_count(), faces);
+                EXPECT_FALSE(bool(scene().getNodeByUuid(uuid)->visible));
+                EXPECT_EQ(manager.getSelectedNodeIds(), std::vector{meshes().front()->id});
+                EXPECT_EQ(tasks().collision_previews_.size(), 1);
+                EXPECT_EQ(tasks().collision_mesh_.mesh, cached_mesh);
+                EXPECT_EQ(op::undoHistory().undoCount(), steps + 1);
+            };
+            EXPECT_THROW(installPreview(uuid, nullptr), lfs::Exception);
+            expectKept();
+
+            // A locked preview is not replaced.
+            scene().getNodeByUuid(first)->locked.setQuiet(true);
+            EXPECT_THROW(tasks().startCollisionMeshPreview(uuid, {}), lfs::Exception);
+            EXPECT_THROW(installPreview(uuid, copyPreview()), lfs::Exception);
+            scene().getNodeByUuid(first)->locked.setQuiet(false);
+            expectKept();
+
+            // An observer that throws or locks the previous preview while adding cancels the replacement.
+            enum class Fail { Never,
+                              WhileAdding,
+                              LockWhileAdding,
+                              ReentrantStart,
+                              AfterRemoval };
+            const auto fail = std::make_shared<Fail>(Fail::Never);
+            const auto reentrant_blocked = std::make_shared<bool>(false);
+            events::state::SceneChanged::when([this, uuid, first, fail, reentrant_blocked](const auto&) {
+                if (*fail == Fail::Never)
+                    return;
+                if (*fail == Fail::LockWhileAdding && scene().getNodeByUuid(first) != nullptr) {
+                    *fail = Fail::Never;
+                    scene().getNodeByUuid(first)->locked.setQuiet(true);
+                    return;
+                }
+                if (*fail == Fail::ReentrantStart && scene().getNodeByUuid(first) != nullptr) {
+                    *fail = Fail::Never;
+                    tasks().pollCollision();
+                    try {
+                        tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+                    } catch (const lfs::Exception&) {
+                        *reentrant_blocked = true;
+                    }
+                    return;
+                }
+                if ((*fail == Fail::WhileAdding) == (scene().getNodeByUuid(first) != nullptr)) {
+                    *fail = Fail::Never;
+                    throw std::bad_alloc();
+                }
+            });
+            *fail = Fail::WhileAdding;
+            EXPECT_THROW(installPreview(uuid, copyPreview()), std::bad_alloc);
+            EXPECT_EQ(*fail, Fail::Never);
+            expectKept();
+
+            // A reentrant observer locking the previous preview during add aborts replacement before history commits.
+            *fail = Fail::LockWhileAdding;
+            EXPECT_THROW(installPreview(uuid, copyPreview()), lfs::Exception);
+            EXPECT_EQ(*fail, Fail::Never);
+            EXPECT_TRUE(scene().getNodeByUuid(first)->locked);
+            scene().getNodeByUuid(first)->locked.setQuiet(false);
+            expectKept();
+
+            // Once the old preview is gone, the replacement is completed instead.
+            *fail = Fail::AfterRemoval;
+            EXPECT_NO_THROW(installPreview(uuid, copyPreview()));
+            EXPECT_EQ(*fail, Fail::Never);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
+            EXPECT_EQ(op::undoHistory().undoCount(), steps + 2);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->mesh->face_count(), faces);
+
+            // Reentrant pollCollision()/startCollisionMeshPreview() during completion does not double-consume the worker.
+            *fail = Fail::ReentrantStart;
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            ASSERT_NO_THROW(finish());
+            EXPECT_EQ(*fail, Fail::Never);
+            EXPECT_TRUE(*reentrant_blocked);
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+        }
+
+        void ReplacingMeshPreviewReleasesTheOldMesh() {
+            const auto uuid = scene().getNodeUuid(scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20})));
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 1});
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            auto& manager = *viewer_->getSceneManager();
+            manager.selectNode(meshes().front()->id);
+            // Replacing it drops the draw list and the selection that refer to the old mesh. Undo drops the draw list too.
+            auto* rendering = viewer_->getRenderingManager();
+            ASSERT_NE(rendering, nullptr);
+            const auto draw = [&] {
+                RenderingManager::VulkanMeshFrame frame;
+                frame.items.push_back({.mesh = meshes().front()->mesh.get()});
+                rendering->setVulkanMeshFrame(std::move(frame));
+                ASSERT_TRUE(rendering->hasVulkanMeshItems());
+            };
+            draw();
+            installPreview(uuid, copyPreview());
+            EXPECT_FALSE(rendering->hasVulkanMeshItems());
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_NE(meshes().front()->uuid, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            draw();
+            manager.selectNode(meshes().front()->id);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            EXPECT_FALSE(rendering->hasVulkanMeshItems());
+            EXPECT_EQ(manager.selectionState().selectedNodeCount(), 0);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+
+            // The same inside a group, with Undo and Redo.
+            const auto collider = scene().getNodeIdByUuid(uuid);
+            const auto group = scene().addGroup("Group");
+            ASSERT_TRUE(scene().reparent(collider, group));
+            ASSERT_TRUE(scene().reparent(meshes().front()->id, group));
+            const auto last = scene().addGroup("Last", group);
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last}));
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last, meshes().front()->id}));
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            EXPECT_EQ(meshes().front()->parent_id, NULL_NODE);
+            EXPECT_EQ(scene().getNodeById(group)->children, (std::vector{collider, last}));
+
+            // History clear preserves preview mappings for Redo; non-history clear (e.g. replace-first import) drops them.
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            events::state::SceneCleared{.from_history = true}.emit();
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            events::state::SceneCleared{.from_history = false}.emit();
+            EXPECT_TRUE(tasks().collision_previews_.empty());
+            EXPECT_FALSE(tasks().collision_mesh_.mesh);
+
+            // Another document starts without them via clearScene too.
+            tasks().startCollisionMeshPreview(uuid, {.tolerance = 0});
+            finish();
+            EXPECT_FALSE(tasks().collision_previews_.empty());
+            EXPECT_TRUE(tasks().collision_mesh_.mesh);
+            ASSERT_TRUE(viewer_->clearScene());
+            EXPECT_TRUE(tasks().collision_previews_.empty());
+            EXPECT_FALSE(tasks().collision_mesh_.mesh);
+        }
+
         void ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity() {
             const auto path = temporary_.path / "other.licht";
             const auto second_path = temporary_.path / "second.licht";
@@ -26250,6 +26656,7 @@ namespace lfs::vis::gui {
                 EXPECT_EQ(owned.means.size(0), 4);
                 EXPECT_EQ(owned.means.cpu().ptr<float>()[0], 1.f);
                 batches_ = 0;
+                parked_ = true;
                 tasks().launchCollision([this, owned = std::move(owned)](std::stop_token stop, const ProgressCallback& progress) {
                     (void)generateCollision(owned, {.01f, .1f, 0, false, false}, stop, [&](float value, const std::string& stage) {
                         if (stage == collisionStage("new_project.create", "Voxelizing collision") && ++batches_ == 2) {
@@ -26383,6 +26790,18 @@ namespace lfs::vis::gui {
 
     TEST_F(CollisionJobsTest, EligibilityAndAllOutcomesSettle) {
         EligibilityAndAllOutcomesSettle();
+    }
+
+    TEST_F(CollisionJobsTest, MeshPreviewReplacesItselfAndUndoes) {
+        MeshPreviewReplacesItselfAndUndoes();
+    }
+
+    TEST_F(CollisionJobsTest, FailedMeshPreviewKeepsThePreviousOne) {
+        FailedMeshPreviewKeepsThePreviousOne();
+    }
+
+    TEST_F(CollisionJobsTest, ReplacingMeshPreviewReleasesTheOldMesh) {
+        ReplacingMeshPreviewReleasesTheOldMesh();
     }
 
     TEST_F(CollisionJobsTest, ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity) {

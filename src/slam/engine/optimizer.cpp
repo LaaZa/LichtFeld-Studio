@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "engine/optimizer.hpp"
+#include "cuda/ba_pcg_cuda.hpp"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Dense>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <core/logger.hpp>
+#include <limits>
 #include <new>
 #include <optional>
 #include <tbb/blocked_range.h>
@@ -1118,17 +1120,14 @@ namespace lfs::slam::engine {
             int var_c = -1;
             int8_t intr_slot = -1;
             Eigen::Matrix<double, 6, 3> W_cp = Eigen::Matrix<double, 6, 3>::Zero();
-            Eigen::Matrix<double, kIntrDim, 3> W_ip = Eigen::Matrix<double, kIntrDim, 3>::Zero();
         };
         std::vector<ActiveEdgeBlock> edge_blocks(edges.size());
+        std::vector<Eigen::Matrix<double, kIntrDim, 3>> edge_W_ip(opt_mono ? edges.size() : size_t(0));
         std::vector<uint8_t> edge_valid_cur(edges.size(), 0);
         std::vector<uint8_t> point_active(points.size(), 0);
         std::vector<Eigen::Matrix3d> H_pp_inv(points.size());
         std::vector<uint8_t> H_pp_ok(points.size(), 0);
         std::vector<Eigen::Matrix<double, 6, 3>> edge_Y(!use_dense ? edges.size() : size_t(0));
-        std::vector<double> point_W_ip_sum((!use_dense && opt_mono) ? (points.size() * size_t(intr_dim) * 3u) : size_t(0),
-                                           0.0);
-        std::vector<uint8_t> point_has_ip((!use_dense && opt_mono) ? points.size() : size_t(0), 0);
 
         // Precompute sparse Schur complement block layout & 6x6-block CSR ONCE per BA call.
         // Outlier rejection only removes nonzeros, so the superset pattern stays valid across passes.
@@ -1258,7 +1257,17 @@ namespace lfs::slam::engine {
 
         if (!use_dense) {
             const auto tp0 = std::chrono::steady_clock::now();
-            block_keys.reserve(size_t(n_var) * 20);
+            constexpr size_t kBlockKeyCompactMin = size_t(1) << 22; // 4M keys (~32 MB)
+            size_t block_key_compact_threshold = kBlockKeyCompactMin;
+            auto compact_block_keys = [&] {
+                std::sort(block_keys.begin(), block_keys.end());
+                block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+                const size_t scaled = (block_keys.size() <= (std::numeric_limits<size_t>::max() / 4))
+                                          ? (block_keys.size() * 4)
+                                          : std::numeric_limits<size_t>::max();
+                block_key_compact_threshold = std::max(kBlockKeyCompactMin, scaled);
+            };
+            block_keys.reserve(std::min(size_t(n_var) * 20, kBlockKeyCompactMin));
             for (int vc = 0; vc < n_var; ++vc)
                 block_keys.push_back(key_of(vc, vc));
             for (const auto& rp : rot_priors) {
@@ -1316,9 +1325,11 @@ namespace lfs::slam::engine {
                             block_keys.push_back(key_of(std::min(va, vb), std::max(va, vb)));
                     }
                 }
+                if (block_keys.size() >= block_key_compact_threshold)
+                    compact_block_keys();
             }
-            std::sort(block_keys.begin(), block_keys.end());
-            block_keys.erase(std::unique(block_keys.begin(), block_keys.end()), block_keys.end());
+            compact_block_keys();
+            block_keys.shrink_to_fit();
 
             if (use_flat_block_lut) {
                 pair_to_block_flat.assign(size_t(n_var) * size_t(n_var), -1);
@@ -1377,11 +1388,13 @@ namespace lfs::slam::engine {
                 ? (2.0 * double(block_keys.size())) / (double(n_var) * double(n_var))
                 : 0.0;
         const bool tight_live_budget = options.budget_seconds > 0.0 && options.budget_seconds <= 5.0;
+        // Above ~800 fixed-intrinsic poses, dense 6N x 6N CPU Cholesky costs >0.5 s/trial
+        // while pipelined GPU block-PCG solves the sparse Schur complement in <0.1 s/trial.
+        const int max_blocked_dense_vars = opt_mono ? 1200 : 800;
         const bool use_blocked_dense_llt =
             !use_dense &&
             (!tight_live_budget || n_var <= 450) &&
-            ((n_var <= 1600 && block_density >= 0.12) ||
-             (n_var <= 1200 && block_density >= 0.08) ||
+            ((n_var <= max_blocked_dense_vars && block_density >= 0.08) ||
              (n_var <= 650 && block_keys.size() >= 6000));
         const bool use_pcg = !use_dense && !use_blocked_dense_llt && n_var > 120;
         const bool dense_large_schur =
@@ -1400,6 +1413,10 @@ namespace lfs::slam::engine {
         Eigen::VectorXd cached_point_rhs_i = (!use_dense && opt_mono) ? Eigen::VectorXd::Zero(intr_dim) : Eigen::VectorXd();
         std::vector<Eigen::Matrix<double, 6, 6>> pcg_precond(use_pcg ? size_t(n_var) : size_t(0));
         Eigen::VectorXd pcg_x, pcg_r, pcg_z, pcg_p, pcg_Ap;
+        GpuBlockPcgWorkspace gpu_pcg_ws;
+        static std::atomic<uint64_t> next_gpu_pcg_topo_gen{1};
+        const uint64_t csr_topology_gen =
+            csr_row_ptr.empty() ? 0u : next_gpu_pcg_topo_gen.fetch_add(1, std::memory_order_relaxed);
         if (use_pcg) {
             pcg_x.resize(cam_dim);
             pcg_r.resize(cam_dim);
@@ -1535,7 +1552,7 @@ namespace lfs::slam::engine {
                                         wi * (J_i.transpose() * J_i);
                                     acc.g_i.segment<kIntrDim>(off).noalias() += wi * (J_i.transpose() * r);
                                     edge_blocks[ei].intr_slot = slot;
-                                    edge_blocks[ei].W_ip.noalias() = wi * (J_i.transpose() * J_p);
+                                    edge_W_ip[ei].noalias() = wi * (J_i.transpose() * J_p);
                                 }
                             }
 
@@ -1858,7 +1875,7 @@ namespace lfs::slam::engine {
                                 for (const size_t ei : pe) {
                                     if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                         W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
-                                            .noalias() += edge_blocks[ei].W_ip;
+                                            .noalias() += edge_W_ip[ei];
                                         any_ip = true;
                                     }
                                     const int vc = edge_blocks[ei].var_c;
@@ -2010,13 +2027,14 @@ namespace lfs::slam::engine {
                                       rhs_i(Eigen::VectorXd::Zero(dim)) {}
                             };
                             auto phase1_points = [&](size_t p_begin, size_t p_end, IntrSchurAccum* intr_acc) {
+                                Eigen::Matrix<double, Eigen::Dynamic, 3> W_ip_sum;
                                 Eigen::Matrix<double, Eigen::Dynamic, 3> Y_ip;
-                                if (opt_mono)
+                                if (opt_mono) {
+                                    W_ip_sum.resize(intr_dim, 3);
                                     Y_ip.resize(intr_dim, 3);
+                                }
                                 for (size_t p = p_begin; p < p_end; ++p) {
                                     H_pp_ok[p] = 0;
-                                    if (opt_mono)
-                                        point_has_ip[p] = 0;
                                     if (!point_active[p])
                                         continue;
                                     Eigen::Matrix3d D = H_pp[p];
@@ -2028,29 +2046,22 @@ namespace lfs::slam::engine {
                                     H_pp_ok[p] = 1;
 
                                     const auto& pe = point_edges[p];
-                                    Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>> W_ip_sum(
-                                        opt_mono ? (point_W_ip_sum.data() + p * size_t(intr_dim) * 3u) : nullptr,
-                                        opt_mono ? intr_dim : 0,
-                                        3);
                                     bool any_ip = false;
                                     if (opt_mono)
                                         W_ip_sum.setZero();
                                     for (const size_t ei : pe) {
                                         if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                             W_ip_sum.middleRows<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot))
-                                                .noalias() += edge_blocks[ei].W_ip;
+                                                .noalias() += edge_W_ip[ei];
                                             any_ip = true;
                                         }
                                         if (edge_blocks[ei].var_c >= 0)
                                             edge_Y[ei].noalias() = edge_blocks[ei].W_cp * H_pp_inv[p];
                                     }
-                                    if (opt_mono && any_ip) {
-                                        point_has_ip[p] = 1;
-                                        if (intr_acc) {
-                                            Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
-                                            intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
-                                            intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
-                                        }
+                                    if (opt_mono && any_ip && intr_acc) {
+                                        Y_ip.noalias() = W_ip_sum * H_pp_inv[p];
+                                        intr_acc->S_ii.noalias() -= Y_ip * W_ip_sum.transpose();
+                                        intr_acc->rhs_i.noalias() += Y_ip * g_p[p];
                                     }
                                 }
                             };
@@ -2106,12 +2117,11 @@ namespace lfs::slam::engine {
                                             continue;
                                         const auto& Ye = edge_Y[ei];
                                         rhs_va.noalias() += Ye * g_p[p];
-                                        if (opt_mono && point_has_ip[p]) {
-                                            const Eigen::Map<const Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>>
-                                                W_ip_p(point_W_ip_sum.data() + p * size_t(intr_dim) * 3u, intr_dim, 3);
-                                            S_ci_va.noalias() -= Ye * W_ip_p.transpose();
-                                        }
                                         for (const size_t fi : point_edges[p]) {
+                                            if (opt_mono && edge_blocks[fi].intr_slot >= 0) {
+                                                S_ci_va.middleCols<kIntrDim>(kIntrDim * int(edge_blocks[fi].intr_slot))
+                                                    .noalias() -= Ye * edge_W_ip[fi].transpose();
+                                            }
                                             const int vb = edge_blocks[fi].var_c;
                                             if (vb < va)
                                                 continue;
@@ -2246,108 +2256,152 @@ namespace lfs::slam::engine {
                                         pcg_pi.resize(intr_dim);
                                         pcg_Api.resize(intr_dim);
                                     }
-                                    auto apply_precond = [&](const Eigen::VectorXd& in_c, const Eigen::VectorXd& in_i,
-                                                             Eigen::VectorXd& out_c, Eigen::VectorXd& out_i) {
-                                        tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 16),
-                                                          [&](const tbb::blocked_range<int>& r) {
-                                                              for (int vc = r.begin(); vc < r.end(); ++vc)
-                                                                  out_c.segment<6>(6 * vc).noalias() =
-                                                                      pcg_precond[vc] * in_c.segment<6>(6 * vc);
-                                                          });
-                                        if (opt_mono)
-                                            out_i.noalias() = intr_precond * in_i;
-                                    };
-                                    auto spmv = [&](const Eigen::VectorXd& in_c, const Eigen::VectorXd& in_i,
-                                                    Eigen::VectorXd& out_c, Eigen::VectorXd& out_i) {
-                                        tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 8),
-                                                          [&](const tbb::blocked_range<int>& r) {
-                                                              for (int va = r.begin(); va < r.end(); ++va) {
-                                                                  Eigen::Matrix<double, 6, 1> acc =
-                                                                      Eigen::Matrix<double, 6, 1>::Zero();
-                                                                  const int32_t end_k = csr_row_ptr[va + 1];
-                                                                  for (int32_t k = csr_row_ptr[va]; k < end_k; ++k) {
-                                                                      const auto& blk = sparse_blocks[csr_blk_idx[k]];
-                                                                      const auto x_vb = in_c.segment<6>(6 * csr_col_idx[k]);
-                                                                      if (csr_blk_trans[k])
-                                                                          acc.noalias() += blk.transpose() * x_vb;
-                                                                      else
-                                                                          acc.noalias() += blk * x_vb;
-                                                                  }
-                                                                  if (opt_mono)
-                                                                      acc.noalias() += S_ci.middleRows<6>(6 * va) * in_i;
-                                                                  out_c.segment<6>(6 * va) = acc;
-                                                              }
-                                                          });
-                                        if (opt_mono)
-                                            out_i.noalias() = S_ci.transpose() * in_c + S_ii_sym * in_i;
-                                    };
-
-                                    pcg_x.setZero();
-                                    pcg_r = rhs;
-                                    apply_precond(pcg_r, pcg_ri, pcg_z, pcg_zi);
-                                    pcg_p = pcg_z;
-                                    if (opt_mono)
-                                        pcg_pi = pcg_zi;
-                                    double rz = pcg_r.dot(pcg_z) + (opt_mono ? pcg_ri.dot(pcg_zi) : 0.0);
-                                    const double rz0 = rz;
                                     const double tol = 0.02 * rhs_norm;
                                     const int max_pcg = std::min(600, std::max(200, n_var));
-                                    bool pcg_converged = false;
-                                    if (!std::isfinite(rz) || rz <= 0.0) {
-                                        reject_indefinite = true;
-                                    } else {
-                                        for (int cg = 0; cg < max_pcg; ++cg) {
-                                            if ((cg & 15) == 15 && over_budget())
-                                                break;
-                                            spmv(pcg_p, pcg_pi, pcg_Ap, pcg_Api);
-                                            const double pAp =
-                                                pcg_p.dot(pcg_Ap) + (opt_mono ? pcg_pi.dot(pcg_Api) : 0.0);
-                                            const double p_norm_sq =
-                                                pcg_p.squaredNorm() + (opt_mono ? pcg_pi.squaredNorm() : 0.0);
-                                            if (!std::isfinite(pAp) || pAp <= 1e-30 * p_norm_sq) {
-                                                reject_indefinite = true;
-                                                break;
+                                    static_assert(sizeof(Eigen::Matrix<double, 6, 6>) == 36 * sizeof(double),
+                                                  "Eigen 6x6 double matrix must be tightly packed");
+                                    const auto gpu_res = solveBlock6x6PcgCuda(
+                                        gpu_pcg_ws,
+                                        n_var,
+                                        opt_mono ? intr_dim : 0,
+                                        csr_row_ptr.data(),
+                                        csr_col_idx.data(),
+                                        csr_blk_idx.data(),
+                                        csr_blk_trans.data(),
+                                        csr_col_idx.size(),
+                                        sparse_blocks.empty() ? nullptr : sparse_blocks.front().data(),
+                                        sparse_blocks.size(),
+                                        pcg_precond.empty() ? nullptr : pcg_precond.front().data(),
+                                        rhs.data(),
+                                        opt_mono ? S_ci.data() : nullptr,
+                                        opt_mono ? S_ii_sym.data() : nullptr,
+                                        opt_mono ? intr_precond.data() : nullptr,
+                                        opt_mono ? rhs_i.data() : nullptr,
+                                        rhs_norm,
+                                        tol,
+                                        max_pcg,
+                                        over_budget,
+                                        pcg_x.data(),
+                                        opt_mono ? pcg_xi.data() : nullptr,
+                                        64,
+                                        csr_topology_gen);
+                                    if (gpu_res.used_gpu) {
+                                        if (gpu_res.reject_indefinite) {
+                                            reject_indefinite = true;
+                                        } else {
+                                            const bool all_fin =
+                                                pcg_x.allFinite() && (!opt_mono || pcg_xi.allFinite());
+                                            if ((gpu_res.converged || gpu_res.partial_ok) && all_fin) {
+                                                delta_c = pcg_x;
+                                                if (opt_mono)
+                                                    delta_i = pcg_xi;
+                                                solved = true;
+                                                trial_used_pcg = true;
+                                                ++pcg_solves;
                                             }
-                                            const double alpha = rz / pAp;
-                                            pcg_x.noalias() += alpha * pcg_p;
-                                            pcg_r.noalias() -= alpha * pcg_Ap;
-                                            if (opt_mono) {
-                                                pcg_xi.noalias() += alpha * pcg_pi;
-                                                pcg_ri.noalias() -= alpha * pcg_Api;
-                                            } else if (pcg_r.norm() <= tol) {
-                                                pcg_converged = true;
-                                                break;
-                                            }
-                                            apply_precond(pcg_r, pcg_ri, pcg_z, pcg_zi);
-                                            const double rz_new =
-                                                pcg_r.dot(pcg_z) + (opt_mono ? pcg_ri.dot(pcg_zi) : 0.0);
-                                            if (!std::isfinite(rz_new) || rz_new <= 0.0)
-                                                break;
-                                            if (opt_mono && rz_new <= 4e-4 * rz0) {
-                                                rz = rz_new;
-                                                pcg_converged = true;
-                                                break;
-                                            }
-                                            const double beta = rz_new / rz;
-                                            pcg_p = pcg_z + beta * pcg_p;
-                                            if (opt_mono)
-                                                pcg_pi = pcg_zi + beta * pcg_pi;
-                                            rz = rz_new;
                                         }
-                                    }
-                                    const double x_dot_rhs =
-                                        pcg_x.dot(rhs) + (opt_mono ? pcg_xi.dot(rhs_i) : 0.0);
-                                    const bool partial_ok =
-                                        opt_mono ? (rz <= 0.0625 * rz0 && x_dot_rhs > 0.0)
-                                                 : (pcg_r.norm() <= 0.25 * rhs_norm && x_dot_rhs > 0.0);
-                                    const bool all_fin = pcg_x.allFinite() && (!opt_mono || pcg_xi.allFinite());
-                                    if (!reject_indefinite && (pcg_converged || partial_ok) && all_fin) {
-                                        delta_c = pcg_x;
+                                    } else {
+                                        auto apply_precond = [&](const Eigen::VectorXd& in_c, const Eigen::VectorXd& in_i,
+                                                                 Eigen::VectorXd& out_c, Eigen::VectorXd& out_i) {
+                                            tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 16),
+                                                              [&](const tbb::blocked_range<int>& r) {
+                                                                  for (int vc = r.begin(); vc < r.end(); ++vc)
+                                                                      out_c.segment<6>(6 * vc).noalias() =
+                                                                          pcg_precond[vc] * in_c.segment<6>(6 * vc);
+                                                              });
+                                            if (opt_mono)
+                                                out_i.noalias() = intr_precond * in_i;
+                                        };
+                                        auto spmv = [&](const Eigen::VectorXd& in_c, const Eigen::VectorXd& in_i,
+                                                        Eigen::VectorXd& out_c, Eigen::VectorXd& out_i) {
+                                            tbb::parallel_for(tbb::blocked_range<int>(0, n_var, 8),
+                                                              [&](const tbb::blocked_range<int>& r) {
+                                                                  for (int va = r.begin(); va < r.end(); ++va) {
+                                                                      Eigen::Matrix<double, 6, 1> acc =
+                                                                          Eigen::Matrix<double, 6, 1>::Zero();
+                                                                      const int32_t end_k = csr_row_ptr[va + 1];
+                                                                      for (int32_t k = csr_row_ptr[va]; k < end_k; ++k) {
+                                                                          const auto& blk = sparse_blocks[csr_blk_idx[k]];
+                                                                          const auto x_vb = in_c.segment<6>(6 * csr_col_idx[k]);
+                                                                          if (csr_blk_trans[k])
+                                                                              acc.noalias() += blk.transpose() * x_vb;
+                                                                          else
+                                                                              acc.noalias() += blk * x_vb;
+                                                                      }
+                                                                      if (opt_mono)
+                                                                          acc.noalias() += S_ci.middleRows<6>(6 * va) * in_i;
+                                                                      out_c.segment<6>(6 * va) = acc;
+                                                                  }
+                                                              });
+                                            if (opt_mono)
+                                                out_i.noalias() = S_ci.transpose() * in_c + S_ii_sym * in_i;
+                                        };
+
+                                        pcg_x.setZero();
+                                        pcg_r = rhs;
+                                        apply_precond(pcg_r, pcg_ri, pcg_z, pcg_zi);
+                                        pcg_p = pcg_z;
                                         if (opt_mono)
-                                            delta_i = pcg_xi;
-                                        solved = true;
-                                        trial_used_pcg = true;
-                                        ++pcg_solves;
+                                            pcg_pi = pcg_zi;
+                                        double rz = pcg_r.dot(pcg_z) + (opt_mono ? pcg_ri.dot(pcg_zi) : 0.0);
+                                        const double rz0 = rz;
+                                        bool pcg_converged = false;
+                                        if (!std::isfinite(rz) || rz <= 0.0) {
+                                            reject_indefinite = true;
+                                        } else {
+                                            for (int cg = 0; cg < max_pcg; ++cg) {
+                                                if ((cg & 15) == 15 && over_budget())
+                                                    break;
+                                                spmv(pcg_p, pcg_pi, pcg_Ap, pcg_Api);
+                                                const double pAp =
+                                                    pcg_p.dot(pcg_Ap) + (opt_mono ? pcg_pi.dot(pcg_Api) : 0.0);
+                                                const double p_norm_sq =
+                                                    pcg_p.squaredNorm() + (opt_mono ? pcg_pi.squaredNorm() : 0.0);
+                                                if (!std::isfinite(pAp) || pAp <= 1e-30 * p_norm_sq) {
+                                                    reject_indefinite = true;
+                                                    break;
+                                                }
+                                                const double alpha = rz / pAp;
+                                                pcg_x.noalias() += alpha * pcg_p;
+                                                pcg_r.noalias() -= alpha * pcg_Ap;
+                                                if (opt_mono) {
+                                                    pcg_xi.noalias() += alpha * pcg_pi;
+                                                    pcg_ri.noalias() -= alpha * pcg_Api;
+                                                } else if (pcg_r.norm() <= tol) {
+                                                    pcg_converged = true;
+                                                    break;
+                                                }
+                                                apply_precond(pcg_r, pcg_ri, pcg_z, pcg_zi);
+                                                const double rz_new =
+                                                    pcg_r.dot(pcg_z) + (opt_mono ? pcg_ri.dot(pcg_zi) : 0.0);
+                                                if (!std::isfinite(rz_new) || rz_new <= 0.0)
+                                                    break;
+                                                if (opt_mono && rz_new <= 4e-4 * rz0) {
+                                                    rz = rz_new;
+                                                    pcg_converged = true;
+                                                    break;
+                                                }
+                                                const double beta = rz_new / rz;
+                                                pcg_p = pcg_z + beta * pcg_p;
+                                                if (opt_mono)
+                                                    pcg_pi = pcg_zi + beta * pcg_pi;
+                                                rz = rz_new;
+                                            }
+                                        }
+                                        const double x_dot_rhs =
+                                            pcg_x.dot(rhs) + (opt_mono ? pcg_xi.dot(rhs_i) : 0.0);
+                                        const bool partial_ok =
+                                            opt_mono ? (rz <= 0.0625 * rz0 && x_dot_rhs > 0.0)
+                                                     : (pcg_r.norm() <= 0.25 * rhs_norm && x_dot_rhs > 0.0);
+                                        const bool all_fin = pcg_x.allFinite() && (!opt_mono || pcg_xi.allFinite());
+                                        if (!reject_indefinite && (pcg_converged || partial_ok) && all_fin) {
+                                            delta_c = pcg_x;
+                                            if (opt_mono)
+                                                delta_i = pcg_xi;
+                                            solved = true;
+                                            trial_used_pcg = true;
+                                            ++pcg_solves;
+                                        }
                                     }
                                 }
                             }
@@ -2559,7 +2613,7 @@ namespace lfs::slam::engine {
                                     b_p.noalias() -= edge_blocks[ei].W_cp.transpose() * delta_c.segment<6>(6 * vc);
                                 if (opt_mono && edge_blocks[ei].intr_slot >= 0) {
                                     b_p.noalias() -=
-                                        edge_blocks[ei].W_ip.transpose() *
+                                        edge_W_ip[ei].transpose() *
                                         delta_i.segment<kIntrDim>(kIntrDim * int(edge_blocks[ei].intr_slot));
                                 }
                             }
@@ -2748,12 +2802,21 @@ namespace lfs::slam::engine {
         stats.budget_exhausted = over_budget();
         if (n_var >= 80) {
             const double t_tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
-            LOG_INFO("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
-                     "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
-                     n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
-                     stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
-                     t_pattern, t_asm, t_schur, t_solve, t_eval,
-                     stats.budget_exhausted ? " [budget_exhausted]" : "");
+            if (options.quiet_logs) {
+                LOG_DEBUG("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
+                          "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
+                          n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
+                          stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
+                          t_pattern, t_asm, t_schur, t_solve, t_eval,
+                          stats.budget_exhausted ? " [budget_exhausted]" : "");
+            } else {
+                LOG_INFO("Global BA summary: {} KFs, {} pts, {} blocks, {} iters ({} trials, pcg={} ldlt={}), "
+                         "cost {:.0f}->{:.0f}, lam={:.2e}, t={:.2f}s (pat={:.2f} asm={:.2f} schur={:.2f} solve={:.2f} eval={:.2f}){}",
+                         n_var, points.size(), block_keys.size(), stats.iterations, total_trials, pcg_solves, ldlt_solves,
+                         stats.initial_cost, stats.final_cost, stats.final_lambda, t_tot,
+                         t_pattern, t_asm, t_schur, t_solve, t_eval,
+                         stats.budget_exhausted ? " [budget_exhausted]" : "");
+            }
         }
         return stats;
     }
