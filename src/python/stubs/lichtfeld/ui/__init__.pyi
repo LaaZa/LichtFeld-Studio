@@ -2175,17 +2175,17 @@ def open_video_file_dialog() -> str:
 
 def open_slam_capture_file_dialog() -> str:
     """
-    Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.
+    Open a file dialog to select a video, MCAP, or ROS bag SLAM capture. Returns empty string if cancelled.
     """
 
 def open_slam_capture_files_dialog() -> list[str]:
     """
-    Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.
+    Open a multi-file dialog to select one or more videos or an MCAP/ROS bag SLAM capture. Returns empty list if cancelled.
     """
 
 def open_new_project_file_dialog(start_dir: str = '') -> str:
     """
-    Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or .mcap capture.
+    Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or LiDAR capture (.mcap, .bag).
     """
 
 def open_url(url: str) -> None:
@@ -2586,13 +2586,26 @@ def toggle_model_alignment_preview() -> None:
     """Switch between picking matching points and previewing model alignment"""
 
 def can_apply_align() -> bool:
-    """True when the align tool has 3 non-degenerate points ready to apply"""
+    """
+    True when the align tool has 3 non-degenerate points or a level found by auto_level ready to apply
+    """
 
 def apply_align() -> bool:
     """Request the running align modal to apply the current triangle"""
 
 def clear_align_points() -> None:
     """Request the running align modal to clear all picked points"""
+
+def auto_level() -> None:
+    """
+    Find the floor of the selection and preview it leveled. While that preview is open, try the next direction
+    """
+
+def can_auto_level() -> bool:
+    """Whether the selection holds splats, points or photos to level by"""
+
+def get_auto_level_active() -> bool:
+    """Whether the align tool holds a level found by auto_level"""
 
 def get_align_preview() -> bool:
     """Whether the alignment result is being previewed"""
@@ -3019,10 +3032,14 @@ def get_thumbnailer_status() -> dict:
     """Get native file-manager thumbnailer status"""
 
 def set_licht_thumbnails_enabled(enabled: bool) -> bool:
-    """Enable or disable native file-manager thumbnails for .licht project files"""
+    """
+    Enable or disable native file-manager thumbnails for .licht project files
+    """
 
 def set_ply_thumbnails_enabled(enabled: bool) -> bool:
-    """Enable or disable native file-manager thumbnails for 3D Gaussian .ply files"""
+    """
+    Enable or disable native file-manager thumbnails for 3D Gaussian .ply files
+    """
 
 def refresh_native_thumbnailer() -> bool:
     """Re-check and refresh native file-manager thumbnailer registration"""

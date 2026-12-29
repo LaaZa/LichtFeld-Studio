@@ -30,6 +30,10 @@ namespace lfs::slam::engine {
         constexpr int32_t kMinMatchDot = 178000;    // cos > ~0.68 (angular < ~0.82 rad)
         constexpr int32_t kStrictMatchDot = 192000; // cos > ~0.73 (angular < ~0.75 rad)
         constexpr int32_t kFuseMatchDot = 198000;   // cos > ~0.755 (angular < ~0.71 rad)
+        constexpr size_t kFirstMonoCalibrationKeyframes = 15;
+        // Heuristics: leave sparse bootstrap alone and judge translation relative to scene scale.
+        constexpr size_t kMinShortBaselineLandmarks = 110;
+        constexpr double kShortBaselineRangeRatio = 0.01;
         // Shared 3D bearing-cone concentration thresholds for rejecting symmetry-aliased
         // loop candidates on 360-degree / multi-camera rigs.
         constexpr double kRigNarrowConeRbar = 0.88;
@@ -3010,7 +3014,7 @@ namespace lfs::slam::engine {
                         const bool auto_due =
                             auto_est &&
                             ((early_mono_calib_passes_ == 0 &&
-                              (n_kfs == 15 || n_kfs == 20 ||
+                              (n_kfs == kFirstMonoCalibrationKeyframes || n_kfs == 20 ||
                                (n_kfs >= 25 && n_kfs <= 85 && (n_kfs % 10 == 5)))) ||
                              (early_mono_calib_passes_ >= 1 && early_mono_calib_passes_ < 4 &&
                               n_kfs >= 28 && n_kfs <= 95 && (n_kfs % 10 == 8)));
@@ -3540,9 +3544,6 @@ namespace lfs::slam::engine {
             return reject(KltCommitStatus::PoseRejected);
 
         frame.pose_cw = opt.pose_cw;
-        frame.pose_valid = true;
-        if (seed.imu_prior_used)
-            frame.motion.tracking_rotation_prior = true;
 
         // If a keyframe should be inserted here, decline the KLT shortcut BEFORE mutating any map
         // or velocity state so the caller runs full PopSIFT and inserts a full SIFT keyframe.
@@ -3556,6 +3557,12 @@ namespace lfs::slam::engine {
 
         // Record non-KF trajectory pose & landmark anchors under a brief map lock.
         uint32_t best_ref = last_kf_id_;
+        struct DetachedLandmark {
+            size_t index;
+            bool keep_anchor;
+        };
+        std::vector<DetachedLandmark> detached;
+        double rmse_px = opt.rmse_px;
         std::vector<double> tracked_depths;
         tracked_depths.reserve(accepted_inliers);
         SE3 resolved_prev_pose = seed.prev_pose_cw.finite() ? seed.prev_pose_cw : prev_frame_.pose_cw;
@@ -3567,7 +3574,8 @@ namespace lfs::slam::engine {
             if (map_.warp_epoch != seed.start_warp_epoch)
                 return reject(KltCommitStatus::WarpChanged);
             committed_ba_epoch = map_.local_ba_epoch;
-            if (committed_ba_epoch != seed.start_ba_epoch) {
+            const bool ba_changed = committed_ba_epoch != seed.start_ba_epoch;
+            if (ba_changed) {
                 const auto rkf = seed.traj_ref_kf_id != 0 ? map_.getKeyframe(seed.traj_ref_kf_id) : nullptr;
                 if (!rkf || !seed.traj_ref_pose_before.finite())
                     return reject(KltCommitStatus::WarpChanged);
@@ -3584,15 +3592,39 @@ namespace lfs::slam::engine {
                 resolved_prev_pose = rebased_prev;
             }
 
+            // Rebasing follows the reference camera, but local BA can also move
+            // landmarks independently. Check the fit against the same map used for voting.
+            double error_sq = 0.0;
             std::unordered_map<uint32_t, uint32_t> votes;
-            for (const uint32_t lm_id : frame.landmark_ids) {
-                if (const auto lm = map_.getLandmark(lm_id); lm && !lm->erased) {
-                    const double d = (frame.pose_cw * lm->position).norm();
-                    if (std::isfinite(d) && d > 1e-3)
-                        tracked_depths.push_back(d);
-                    for (const auto& [kf_id, oidx] : lm->observations)
-                        ++votes[kf_id];
+            for (size_t i = 0; i < frame.landmark_ids.size(); ++i) {
+                const auto lm = map_.getLandmark(frame.landmark_ids[i]);
+                if (!lm) {
+                    detached.push_back({i, true});
+                    continue;
                 }
+                const Eigen::Vector3d p_rig = frame.pose_cw * lm->position;
+                if (ba_changed) {
+                    const auto& obs = frame.observations[i];
+                    Eigen::Vector2d uv;
+                    if (!camera_.projectRig(obs.sensor, p_rig, uv, true)) {
+                        detached.push_back({i, false});
+                        continue;
+                    }
+                    error_sq += (uv - obs.pixel).squaredNorm();
+                }
+                const double d = p_rig.norm();
+                if (std::isfinite(d) && d > 1e-3)
+                    tracked_depths.push_back(d);
+                for (const auto& [kf_id, oidx] : lm->observations)
+                    ++votes[kf_id];
+            }
+            const size_t live_inliers = accepted_inliers - detached.size();
+            if (live_inliers < min_ratio_inliers)
+                return reject(KltCommitStatus::WarpChanged);
+            if (ba_changed) {
+                rmse_px = std::sqrt(error_sq / double(live_inliers));
+                if (!(rmse_px < max_rmse_px))
+                    return reject(KltCommitStatus::WarpChanged);
             }
             uint32_t best_votes = 0;
             const bool same_clip_recency = (last_kf_clip_id_ == frame.clip_id);
@@ -3658,8 +3690,14 @@ namespace lfs::slam::engine {
             const size_t cap = std::min(accepted_inliers, kMaxAnchors);
             std::vector<TrackedPoseAnchor> anchors;
             anchors.reserve(cap);
+            for (const auto& point : detached) {
+                if (!point.keep_anchor)
+                    frame.landmark_ids[point.index] = 0;
+            }
             for (size_t k = 0; k < cap; ++k) {
                 const size_t oi = (k * accepted_inliers) / cap;
+                if (frame.landmark_ids[oi] == 0)
+                    continue;
                 const auto& obs = frame.observations[oi];
                 anchors.push_back({frame.landmark_ids[oi], float(obs.pixel.x()), float(obs.pixel.y()),
                                    obs.sigma_px, obs.sensor});
@@ -3668,6 +3706,13 @@ namespace lfs::slam::engine {
                                    frame.clip_id, frame.mono_camera_index, &meta, std::move(anchors));
         }
 
+        // Missing IDs can still resolve through the trajectory's replacement lookup.
+        // The next seed uses only landmarks that were live and projected successfully.
+        for (const auto& point : detached)
+            frame.landmark_ids[point.index] = 0;
+        frame.pose_valid = true;
+        if (seed.imu_prior_used)
+            frame.motion.tracking_rotation_prior = true;
         if (!tracked_depths.empty())
             prev_median_depth_ = medianOf(std::move(tracked_depths));
         last_tracked_ref_kf_ = best_ref;
@@ -3694,8 +3739,10 @@ namespace lfs::slam::engine {
         processed_frames_.fetch_add(1, std::memory_order_relaxed);
 
         metrics.sensor_inliers.assign(std::max<size_t>(2, camera_.sensorCount()), 0);
-        for (const auto& obs : frame.observations) {
-            const unsigned s = camera_.isRig() ? unsigned(obs.sensor) : 0u;
+        for (size_t i = 0; i < frame.observations.size(); ++i) {
+            if (frame.landmark_ids[i] == 0)
+                continue;
+            const unsigned s = camera_.isRig() ? unsigned(frame.observations[i].sensor) : 0u;
             if (s < metrics.sensor_inliers.size())
                 ++metrics.sensor_inliers[s];
         }
@@ -3708,8 +3755,8 @@ namespace lfs::slam::engine {
         metrics.status = TrackingStatus::Tracking;
         metrics.pose_valid = true;
         metrics.inserted_keyframe = false;
-        metrics.inliers = accepted_inliers;
-        metrics.rmse_px = opt.rmse_px;
+        metrics.inliers = accepted_inliers - detached.size();
+        metrics.rmse_px = rmse_px;
         metrics.pose_cw = frame.pose_cw;
         metrics.ref_keyframe_id = frame.ref_keyframe_id;
         curr_frame_ = frame;
@@ -5510,8 +5557,7 @@ namespace lfs::slam::engine {
                     std::lock_guard lock(map_.mutex);
                     sync_tri_warp = map_.warp_epoch;
                 }
-                sync_triangulated = triangulateWithNeighbors(new_kf_id, sync_tri_warp);
-                seedMonocularDepthLandmarks(new_kf_id, sync_tri_warp);
+                sync_triangulated = preTriangulateKeyframe(new_kf_id, sync_tri_warp);
                 std::lock_guard lock(map_.mutex);
                 if (map_.warp_epoch == sync_tri_warp) {
                     if (const auto mapped_kf = map_.getKeyframe(new_kf_id)) {
@@ -5757,8 +5803,16 @@ namespace lfs::slam::engine {
         }
     }
 
+    bool SlamEngine::preTriangulateKeyframe(const uint32_t kf_id, const uint64_t expected_warp_epoch) {
+        if (!triangulateWithNeighbors(kf_id, expected_warp_epoch, /*synchronous_pre_mapping=*/true))
+            return false;
+        seedMonocularDepthLandmarks(kf_id, expected_warp_epoch);
+        return true;
+    }
+
     bool SlamEngine::triangulateWithNeighbors(const uint32_t kf_id,
-                                              const std::optional<uint64_t> expected_warp_epoch) {
+                                              const std::optional<uint64_t> expected_warp_epoch,
+                                              const bool synchronous_pre_mapping) {
         struct KfSnap {
             uint32_t id = 0;
             SE3 pose_cw;
@@ -5768,6 +5822,7 @@ namespace lfs::slam::engine {
         };
         KfSnap cur;
         std::vector<KfSnap> neighbors;
+        double short_baseline = 0.0;
         uint64_t snap_warp = 0;
 
         {
@@ -5779,6 +5834,25 @@ namespace lfs::slam::engine {
             if (!kf)
                 return true;
             cur = {kf->id, kf->pose_cw, kf->observations, kf->descriptors, kf->landmark_ids};
+            // Before focal refinement is possible, a turn can mimic translation.
+            // Bound this to the initial keyframes even if calibration never succeeds.
+            if (kf_id < kFirstMonoCalibrationKeyframes && !camera_.isRig() && !camera_.isFisheye() &&
+                camera_.monoCameraCount() == 1 && camera_.monoCalibration().isAutoEstimated()) {
+                std::vector<double> ranges;
+                ranges.reserve(cur.lm_ids.size());
+                const Eigen::Vector3d center = cur.pose_cw.center();
+                for (const auto id : cur.lm_ids) {
+                    if (id == 0)
+                        continue;
+                    if (const auto lm = map_.getLandmark(id)) {
+                        const double range = (lm->position - center).norm();
+                        if (std::isfinite(range) && range > 0.0)
+                            ranges.push_back(range);
+                    }
+                }
+                if (ranges.size() >= kMinShortBaselineLandmarks)
+                    short_baseline = kShortBaselineRangeRatio * medianOf(std::move(ranges));
+            }
             const bool lean_rig_vi =
                 asyncRigMapping() && live_vi_state_.valid && offlineRigWithFinalBA() && !camera_.isMultiCameraRig();
             auto nb_ids = kf->topCovisibles(lean_rig_vi ? 3 : (asyncRigMapping() ? 4 : 6));
@@ -6072,6 +6146,8 @@ namespace lfs::slam::engine {
             if (matches.size() < min_nb_matches)
                 continue;
             const auto& nb = neighbors[n];
+            const bool small_translation = short_baseline > 0.0 &&
+                                           (cur.pose_cw.center() - nb.pose_cw.center()).norm() < short_baseline;
             for (const auto& [ci, ni] : matches) {
                 const auto& o1 = cur.obs[ci];
                 const auto& o2 = nb.obs[ni];
@@ -6102,8 +6178,9 @@ namespace lfs::slam::engine {
                 const double lim2 = std::min(6.25, 4.0 * double(o2.sigma_px) * double(o2.sigma_px));
                 if (err1_sq > lim1 || err2_sq > lim2)
                     continue;
-                // Tighter reprojection gate for low-parallax far points.
-                if (parallax_deg < 1.5 && (err1_sq > 2.0 || err2_sq > 2.0))
+                // Weak parallax needs tighter reprojection. During an initial turn even a small
+                // pose error can mimic it, so wait for a wider baseline in that case.
+                if (parallax_deg < 1.5 && (small_translation || err1_sq > 2.0 || err2_sq > 2.0))
                     continue;
                 // Scale consistency check across octaves.
                 const double depth_ratio = tri.depth1 / std::max(1e-6, tri.depth2);
@@ -6115,20 +6192,24 @@ namespace lfs::slam::engine {
             }
         }
 
-        if (best_by_cur.empty())
+        // Even an empty result can depend on a baseline changed by local BA.
+        const bool validate_poses = !config_.allow_load_shedding && (camera_.isRig() || synchronous_pre_mapping);
+        if (best_by_cur.empty() && !validate_poses)
             return true;
         std::vector<NewTriangulated> created;
         created.reserve(best_by_cur.size());
         for (auto& [_, best_entry] : best_by_cur)
             created.push_back(std::move(best_entry.second));
 
+        if (triangulation_before_commit_hook_)
+            triangulation_before_commit_hook_();
         std::lock_guard lock(map_.mutex);
         if (map_.warp_epoch != snap_warp)
             return false;
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
             return true;
-        if (camera_.isRig() && !config_.allow_load_shedding) {
+        if (validate_poses) {
             // Local BA does not advance warp_epoch. A changed baseline makes
             // this snapshot stale, so let the queued mapper job retriangulate.
             const auto changed = [&](const KfSnap& snap) {
@@ -6138,6 +6219,8 @@ namespace lfs::slam::engine {
             if (changed(cur) || std::any_of(neighbors.begin(), neighbors.end(), changed))
                 return false;
         }
+        if (created.empty())
+            return true;
         std::unordered_set<uint32_t> touched_kfs = {kf_id};
         for (const auto& item : created) {
             const auto nb = map_.getKeyframe(item.nb_kf_id);
@@ -7260,7 +7343,7 @@ namespace lfs::slam::engine {
                                     gps_fit.median_err_m, gps_fit.span_m};
             }
             const bool use_gps = live_gps_anchor_.valid;
-            const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? 15 : 28);
+            const size_t min_kfs = use_gps ? 25 : (early_mono_calib_passes_ == 0 ? kFirstMonoCalibrationKeyframes : 28);
             if (ordered_kfs.size() < min_kfs || (!use_gps && !auto_est)) {
                 return;
             }
@@ -7378,7 +7461,7 @@ namespace lfs::slam::engine {
                 ba_poses[0].fixed = false;
         }
 
-        const size_t min_ba_kfs = live_gps_anchor_.valid ? 25 : (early_mono_calib_passes_ == 0 ? 15 : 28);
+        const size_t min_ba_kfs = live_gps_anchor_.valid ? 25 : (early_mono_calib_passes_ == 0 ? kFirstMonoCalibrationKeyframes : 28);
         const size_t min_ba_pts = 250;
         size_t multi_view_pts = 0;
         if (!live_gps_anchor_.valid && auto_est) {
@@ -7579,10 +7662,16 @@ namespace lfs::slam::engine {
                 const bool dist_lock_ok = !check_null_model ||
                                           (dist_delta <= 0.03 && (ba_poses.size() >= 55 || dist_mag <= 0.20));
                 const bool view_diverse = !check_null_model || max_view_ang_deg >= 30.0;
+                // In distant scenes a small focal error can absorb most of the parallax during
+                // a turn. Require the same focal stability as the late pass for offline
+                // visual pinhole calibration, even when the early views span a wide angle.
+                constexpr double kStableFocalShift = 0.03;
+                const double early_focal_limit =
+                    check_null_model && !config_.allow_load_shedding ? kStableFocalShift : 0.05;
                 if (pos_priors.size() >= 10 || early_mono_calib_passes_ >= 4 ||
                     (opts.optimize_distortion &&
-                     ((ba_poses.size() >= 88 && rel_f_shift <= 0.03 && dist_delta <= 0.03) ||
-                      (ba_poses.size() >= 25 && rel_f_shift <= 0.05 && dist_lock_ok && view_diverse)))) {
+                     ((ba_poses.size() >= 88 && rel_f_shift <= kStableFocalShift && dist_delta <= 0.03) ||
+                      (ba_poses.size() >= 25 && rel_f_shift <= early_focal_limit && dist_lock_ok && view_diverse)))) {
                     early_mono_calibrated_ = true;
                 }
                 LOG_INFO("Early mono intrinsics {} ({} KFs, {} iters, {}): f {:.1f}->{:.1f}, c ({:.1f},{:.1f})->({:.1f},{:.1f}), k1={:.4f} k2={:.4f}",

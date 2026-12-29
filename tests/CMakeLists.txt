@@ -288,6 +288,12 @@ target_link_libraries(lichtfeld_model_registration_tests PRIVATE lfs_geometry GT
 add_test(NAME lichtfeld.model_registration COMMAND lichtfeld_model_registration_tests)
 set_tests_properties(lichtfeld.model_registration PROPERTIES LABELS "cpu;geometry" TIMEOUT 300)
 
+add_executable(lichtfeld_level_estimation_tests test_level_estimation.cpp)
+target_compile_features(lichtfeld_level_estimation_tests PRIVATE cxx_std_23)
+target_link_libraries(lichtfeld_level_estimation_tests PRIVATE lfs_geometry GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.level_estimation COMMAND lichtfeld_level_estimation_tests)
+set_tests_properties(lichtfeld.level_estimation PROPERTIES LABELS "cpu;geometry" TIMEOUT 120)
+
 # =============================================================================
 # CPU-only visualizer tests (no LibTorch)
 # =============================================================================
@@ -351,6 +357,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_menu_bar_title.cpp
         test_preferences_tooltips.cpp
         test_guide_segment_clipping.cpp
+        test_overlay_font_atlas.cpp
         test_viewport_depth_layout.cpp
         test_gt_comparison_loss.cpp
         test_panel_layout_render_demand.cpp
@@ -1125,6 +1132,7 @@ set(TEST_FILES
     test_fastgs_kernels.cpp
     test_calibration_correction.cpp
     test_background_sh.cpp
+    test_background_equirect.cpp
     test_skybox_shell.cpp
     test_camera_pose_gradient.cpp
     test_ray_depth_step.cpp
@@ -1136,6 +1144,7 @@ set(TEST_FILES
     test_fastgs_tile_span_regression.cu
     test_fastgs_forward_mask.cpp
     test_fastgs_native_projection.cpp
+    test_fastgs_rolling_shutter.cpp
     test_fastgs_pinhole_digest.cpp
     test_raster_evaluation.cu
     test_raster_reduction.cu
@@ -1186,6 +1195,8 @@ set(TEST_FILES
     test_python_editor_input.cpp
     test_input_controller_dataset_load.cpp
     test_selection_service_interactions.cpp
+    test_scene_camera_uid.cpp
+    test_scene_batch_removal.cpp
     test_scene_graph_identity.cpp
     test_undo_history.cpp
     test_selection_command_dispatch.cpp
@@ -1268,6 +1279,7 @@ set(TEST_FILES
     test_mask_rgb_cache.cpp
     test_mask_cache_endpoints.cpp
     test_mask_color_consistency.cpp
+    test_camera_construction.cpp
     test_camera_mask_dataset.cpp
     test_camera_mask_threshold.cpp
     test_camera_thumbnail_policy.cpp
@@ -1314,6 +1326,7 @@ set(TEST_FILES
     test_ui_visibility_transition.cpp
     test_menu_bar_title.cpp
     test_guide_segment_clipping.cpp
+    test_overlay_font_atlas.cpp
     test_status_bar_mining.cpp
     test_status_bar_tessle.cpp
     test_right_panel_tabs.cpp
@@ -2760,7 +2773,7 @@ if(TARGET lfs_slam)
     set_tests_properties(video_color_lut_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;fast" TIMEOUT 120)
 
     add_executable(slam_lidar_tests test_slam_lidar.cpp)
-    target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam ${PROJECT_SOURCE_DIR}/src/preprocessing/include)
     if(TARGET zstd::libzstd)
         set(_test_zstd_target zstd::libzstd)
     else()

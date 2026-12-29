@@ -171,6 +171,7 @@ namespace lfs::rendering {
         auto map = std::make_shared<CudaEnvironmentMap>();
         map->width = (*image)->width;
         map->height = (*image)->height;
+        map->display_referred = (*image)->display_referred;
         cudaStream_t upload_stream = nullptr;
         cudaError_t status = cudaStreamCreateWithFlags(&upload_stream, cudaStreamNonBlocking);
         if (status != cudaSuccess) {
@@ -377,6 +378,7 @@ namespace lfs::rendering {
         device_params.env_rot_sin = std::sin(env_rot_rad);
         device_params.env_width = env.width;
         device_params.env_height = env.height;
+        device_params.env_display_referred = env.display_referred;
 
         const cudaStream_t execution_stream = resolveExportStream(stream);
         // The environment upload is complete before it enters the cache, so
@@ -519,6 +521,7 @@ namespace lfs::rendering {
         device_params.band_width = width;
         device_params.band_height = height;
         device_params.y_offset = params.y_offset;
+        device_params.sample_stride = params.sample_stride;
         device_params.focal_x = params.focal_x;
         device_params.focal_y = params.focal_y;
         device_params.center_x = params.center_x;

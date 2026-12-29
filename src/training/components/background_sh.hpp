@@ -22,9 +22,18 @@ namespace lfs::core {
 
 namespace lfs::training::kernels {
     struct BackgroundShCamera;
+    struct SkyResidualGrid;
 } // namespace lfs::training::kernels
 
 namespace lfs::training {
+
+    struct FastRasterizeContext;
+
+    // The rays a background is seen along: the camera's intrinsics, and the calibration of a lens it renders through
+    // in GUT's (gut_lens_domain) or FastGS's lens domain. Shared by the skysphere and the equirectangular background.
+    [[nodiscard]] kernels::BackgroundShCamera background_ray_camera(const lfs::core::Camera& camera, bool gut_lens_domain);
+    // The same view at another resolution. Lens limits are angles or normalized radii, so they stay.
+    void scale_background_ray_camera(kernels::BackgroundShCamera& view, int width, int height);
 
     struct BackgroundSHConfig {
         float lr_dc = 0.005f;
@@ -62,6 +71,7 @@ namespace lfs::training {
         lfs::core::Tensor sky; // [N] CUDA Int32
         lfs::core::Tensor fg;  // [N] CUDA Int32
         int views = 0;
+        int render_factor = 1; // Resolution that produced this window.
     };
 
     struct ParallaxThumbnailFace {
@@ -98,6 +108,7 @@ namespace lfs::training {
         // calibration and domain_limit, an angle for a fisheye and a radius of (x / z, y / z) for a distorted
         // pinhole, and its pixels take calibrated rays even without coefficients.
         bool native_lens_domain = false;
+        bool has_rolling_shutter = false;
         int photograph_uid = -1;
         std::vector<ParallaxThumbnailFace> thumbnail_faces;
     };
@@ -187,7 +198,8 @@ namespace lfs::training {
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,
                     const lfs::core::Tensor& kept_background = {},
-                    std::optional<std::array<float, 3>> kept_solid_rgb = std::nullopt) const;
+                    std::optional<std::array<float, 3>> kept_solid_rgb = std::nullopt,
+                    int render_width = 0, int render_height = 0) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);
@@ -344,7 +356,9 @@ namespace lfs::training {
             lfs::core::Tensor& vis_cnt,
             lfs::core::Tensor& sky_cnt,
             lfs::core::Tensor& fg_cnt,
-            const lfs::core::Tensor& fg_bwd_mask = {}) const;
+            const lfs::core::Tensor& fg_bwd_mask = {},
+            const lfs::core::Tensor& corrected_sky = {},
+            const FastRasterizeContext* render = nullptr) const;
 
         // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified surface support.
         [[nodiscard]] size_t suppress_sfm_sky_redundant(
@@ -363,7 +377,13 @@ namespace lfs::training {
 
         [[nodiscard]] SkyVotes& sky_votes() noexcept { return sky_votes_; }
         [[nodiscard]] const SkyVotes& sky_votes() const noexcept { return sky_votes_; }
-        // Sized to `splat_count`; a window that no view has voted in yet starts from zero.
+        // Votes depend on the projected footprint. Start a new window on scale transitions.
+        void set_render_factor(int factor) noexcept {
+            if (factor != sky_votes_.render_factor) {
+                sky_votes_.views = 0;
+                sky_votes_.render_factor = factor;
+            }
+        }
         SkyVotes& prepare_sky_votes(size_t splat_count);
         // The open vote window has its own checkpoint block, so builds without it still read the sky.
         void serialize_sky_votes(std::ostream& os) const;
@@ -443,7 +463,8 @@ namespace lfs::training {
         mutable lfs::core::Tensor completion_scratch_;
         lfs::core::Tensor completed_residual_;
         mutable lfs::core::Tensor res_baked_scratch_;
-        void complete_sphere(lfs::core::Tensor& result, bool bake) const;
+        void complete_sphere();
+        [[nodiscard]] kernels::SkyResidualGrid residual_grid(cudaStream_t stream) const;
         [[nodiscard]] const lfs::core::Tensor& render_residual() const {
             return completed_residual_.is_valid() ? completed_residual_ : res_state_;
         }

@@ -6,6 +6,7 @@
 #include "background_sh_math.hpp"
 #include "camera_ray_cache.hpp"
 #include "lfs/kernels/float_image_view.hpp"
+#include "lfs/training/rolling_shutter_params.hpp"
 #include "parent_projection.cuh"
 
 #include <cfloat>
@@ -40,6 +41,9 @@ namespace lfs::training::kernels {
         bool native_lens_domain = false;
         const uint32_t* ray_lut = nullptr;
         int ray_stride = 0;
+        fast_lfs::rasterization::RollingShutterParams shutter{};
+        // FastGS may tighten the perspective domain at the sensor boundary.
+        float render_min_dx = 0.f, render_max_dx = 0.f, render_min_dy = 0.f, render_max_dy = 0.f;
     };
 
     // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.
@@ -1082,9 +1086,13 @@ namespace lfs::training::kernels {
         float repeat = 0.f;
         float view_count = 0.f;
         float el_min = -0.04f;
+        const float* coefficients = nullptr;
+        const float* reference = nullptr;
+        int degree = 0;
+        SkyResidualGrid grid{};
     };
 
-    // out [3, H, W] = max(0.5 + sum_k coeffs[k] Y_k + G(d)*R_sky(d), 0) per channel, coeffs [K, 3] for degree 0..3.
+    // CHW background from SH plus gated residual, with a smooth shoulder for residual-enabled skies.
     // With a mask, kept pixels blend in kept_background [3, H, W] by their kept share.
     void launch_background_sh_forward(
         const float* coeffs,
@@ -1151,7 +1159,7 @@ namespace lfs::training::kernels {
     };
 
     void launch_complete_sphere(const SkyResidualGrid& grid, const float* coefficients, int degree,
-                                const float* confidence, float* scratch, float* output, bool bake, cudaStream_t stream);
+                                const float* confidence, float* scratch, float* output, const float* reference, cudaStream_t stream);
 
     inline constexpr int kSupportPatch = 16;
 
@@ -1208,7 +1216,7 @@ namespace lfs::training::kernels {
                                bool refine = false, const float* sh_coeffs = nullptr, int sh_degree = 0,
                                const SfmSkyPriorGrid* prior = nullptr,
                                const SfmSupportGeometry* geom = nullptr,
-                               const uint8_t* valid = nullptr);
+                               const uint8_t* valid = nullptr, SkyResidualGrid residual = {});
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
                                   float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream,
@@ -1257,8 +1265,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     // Accumulates occlusion-culled multi-view free-space sky vs verified-surface evidence:
-    // - Sky ray (above horizon, eroded OPEN_SKY): counted when neither the pre-PPISP 3DGS render
-    //   nor the post-PPISP render beats the exposure-matched skysphere S(w) by more than 5% RMS.
+    // - Sky ray (above horizon, eroded OPEN_SKY): compare corrected hypotheses when available.
     // - Surface support (above or below horizon): counted when the splat lies on the rendered
     //   surface (|z - rd| <= 0.25*rd + 0.5) and the post-PPISP render matches the photo, while
     //   blocking sky-colored renders inside verified open sky from earning foreground support.
@@ -1285,7 +1292,7 @@ namespace lfs::training::kernels {
         uint32_t* vis_cnt,
         uint32_t* sky_cnt,
         uint32_t* fg_cnt,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr, FloatImageView corrected_sky = {});
 
     // Suppresses SfM splats whose multi-view free-space evidence decisively outweighs verified
     // surface support (vis_cnt >= min_vis && sky_cnt >= min_sky_hits && sky_cnt >= min_sky_to_fg_ratio * fg_cnt).

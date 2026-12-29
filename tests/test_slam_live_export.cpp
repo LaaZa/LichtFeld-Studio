@@ -2193,6 +2193,33 @@ TEST(SlamPublication, MonoSnapshotIncrementalExportsDeltasAndScalesFlat) {
     EXPECT_EQ(state.observation_links.size(), inc_links);
 }
 
+TEST(SlamPublication, MonoGravityUsesEachClipsDisplayRotation) {
+    using namespace lfs::slam;
+    std::stop_source stop;
+    Options opts;
+    opts.no_dense = true;
+    Tracker tracker(makeSyntheticMonoCalib(), opts, stop.get_token());
+    auto& map = tracker.map();
+    populateSyntheticMap(map, 1, 0, 20, 0);
+    {
+        std::lock_guard lock(map.mutex);
+        // The second clip is portrait but both clips show the same level scene.
+        engine::TrackedPoseMeta meta;
+        meta.display_rotation = 90;
+        engine::SE3 pose;
+        pose.R = Eigen::AngleAxisd(-std::numbers::pi / 2, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        for (uint64_t i = 20; i < 30; ++i) {
+            pose.t = pose.R * Eigen::Vector3d(-0.01 * double(i), 0.0, 0.0);
+            map.recordTrackedPose(i, double(i) / 30.0, map.keyframe_order.front(), pose, false, 1, 0, &meta);
+        }
+    }
+    Snapshot state;
+    tracker.publishSnapshot(state, /*force_bulk=*/true);
+    ASSERT_EQ(state.gravity_alignment.source, GravitySource::VisualTrajectory);
+    EXPECT_EQ(state.gravity_alignment.samples, 30u);
+    EXPECT_NEAR(state.gravity_alignment.down_map.y, 1.0, 1e-8);
+}
+
 TEST(SlamPublication, MonoFinalGravityUsesRetainedPosesWithoutOverridingConflictingDirections) {
     using namespace lfs::slam;
     for (const double tilt : {0.3, 0.9}) {
@@ -3222,6 +3249,58 @@ TEST(SlamQualityPolish, OneWayDriveSpreadsFramesByDistance) {
     EXPECT_GE(times.size(), 90u);
     EXPECT_LE(times.size(), 201u);
     EXPECT_LE(std::ranges::count_if(times, [](const double t) { return t > 26.0 && t < 74.0; }), 5);
+}
+
+TEST(SlamColmapExport, OverlappingSubmapsOfferEachVideoExposureOnce) {
+    using namespace lfs::slam;
+    lfs::test::licht::TemporaryDirectory dir;
+    Snapshot snap;
+    snap.source_video_path = dir.path / "clip.mp4";
+    std::ofstream(snap.source_video_path).put('x');
+    CameraSample frame;
+    frame.source_pts = 100;
+    frame.video_stream_index = 0;
+    frame.id = 1;
+    frame.starts_segment = true;
+    snap.cameras.push_back(frame);
+    frame.id = 2;
+    frame.starts_segment = false;
+    frame.is_slam_keyframe = true;
+    snap.cameras.push_back(frame);
+    frame.id = 3;
+    frame.video_stream_index = 1;
+    snap.cameras.push_back(frame);
+    frame.id = 4;
+    frame.source_video_index = 1;
+    frame.source_video_path = snap.source_video_path;
+    snap.cameras.push_back(frame);
+
+    ASSERT_EQ(collectDatasetCandidateCameras(snap).size(), 4u);
+    snap.submap_merge_summary.valid = true;
+    snap.submap_merge_summary.submaps_merged = 2;
+    const auto cameras = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(cameras.size(), 3u);
+    EXPECT_EQ(cameras[0].id, 2u);
+    EXPECT_TRUE(cameras[0].starts_segment);
+    EXPECT_EQ(cameras[1].id, 3u);
+    EXPECT_EQ(cameras[2].id, 4u);
+    EXPECT_FALSE(snap.cameras[1].starts_segment);
+
+    snap.cameras = {cameras.front()};
+    frame = snap.cameras.front();
+    frame.is_slam_keyframe = false;
+    frame.video_stream_index = -1; // Tracked poses inherit the stream from the clip keyframe.
+    snap.trajectory = {frame, frame};
+    frame.source_pts = 200;
+    frame.timestamp = 1.0;
+    snap.trajectory.push_back(frame);
+    snap.trajectory.push_back(frame);
+    const auto tracked = collectDatasetCandidateCameras(snap);
+    ASSERT_EQ(tracked.size(), 2u);
+    EXPECT_TRUE(tracked[0].is_slam_keyframe);
+    EXPECT_EQ(tracked[0].id, 2u);
+    EXPECT_EQ(tracked[1].source_pts, 200);
+    EXPECT_EQ(snap.trajectory.size(), 4u);
 }
 
 TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTarget) {

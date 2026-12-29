@@ -7,8 +7,8 @@
 #include "buffer_utils.h"
 #include "fused_adam_types.h"
 #include "helper_math.h"
-#include "native_projection.cuh"
 #include "rasterization_config.h"
+#include "rolling_shutter.cuh"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -78,6 +78,8 @@ namespace fast_lfs::rasterization::detail {
         const float3* grad_normal_helper;
         const float* grad_normal;
         float3* grad_color_mean_helper;
+        float4* grad_w2c;
+        float3* grad_cam_position;
         float* densification_weight;
         float* densification_error;
         const float* densification_error_map;
@@ -103,6 +105,7 @@ namespace fast_lfs::rasterization::detail {
         bool mip_filter;
         bool surface_depth;
         NativeLens lens;
+        RollingFrame rolling;
         int n_primitives;
         int n_active_blocks;
         int active_sh_bases;
@@ -156,6 +159,7 @@ namespace fast_lfs::rasterization::detail {
         bool mip_filter;
         bool surface_depth;
         NativeLens lens;
+        RollingFrame rolling;
         FusedAdamSettings fused_adam;
         const float2* shN_value_bounds;
         uint shN_value_n_cells;
@@ -170,7 +174,7 @@ namespace fast_lfs::rasterization::detail {
                                         int n_primitives,
                                         int active_sh_bases,
                                         uint sh_layout_slots,
-                                        cudaStream_t stream);
+                                        cudaStream_t stream, bool before_step = false);
 
     void launch_dense_preprocess_fast_nomip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_fast_mip(const DensePreprocessBackwardArgs& args);

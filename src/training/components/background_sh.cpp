@@ -1060,6 +1060,7 @@ namespace lfs::training {
             int num_distortion = 0;
             float fisheye_radial_limit = 0.0f;
             bool native_lens_domain = false;
+            bool has_rolling_shutter = false;
             int photograph_uid = -1;
             std::vector<ParallaxThumbnailFace> thumbnail_faces;
         };
@@ -1102,6 +1103,7 @@ namespace lfs::training {
                                  cam->has_alpha();
             }
             job.photograph_uid = cam->photograph_uid();
+            job.has_rolling_shutter = cam->has_rolling_shutter();
             // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
             for (int j = 0; j < 3; ++j)
                 job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
@@ -1188,6 +1190,9 @@ namespace lfs::training {
                     split_job_by_photograph.emplace(job.photograph_uid, jobs.size());
                 if (inserted)
                     jobs.push_back(std::move(job));
+                else
+                    jobs[it->second].has_rolling_shutter =
+                        jobs[it->second].has_rolling_shutter || job.has_rolling_shutter;
                 jobs[it->second].thumbnail_faces.push_back(std::move(face));
             } else {
                 jobs.push_back(std::move(job));
@@ -1251,6 +1256,7 @@ namespace lfs::training {
                 out.num_distortion = job.num_distortion;
                 out.fisheye_radial_limit = job.fisheye_radial_limit;
                 out.native_lens_domain = job.native_lens_domain;
+                out.has_rolling_shutter = job.has_rolling_shutter;
                 out.photograph_uid = job.photograph_uid;
                 out.thumbnail_faces = job.thumbnail_faces;
                 lfs::core::free_image(raw_u8);
@@ -1529,6 +1535,8 @@ namespace lfs::training {
             candidates.push_back({.source = &view, .face = &synthesized_faces.back(), .width = width, .height = height});
         };
         for (const auto& view : views) {
+            if (view.has_rolling_shutter)
+                continue;
             const bool valid_source = view.width > 0 && view.height > 0 && view.fx > 0.0 && view.fy > 0.0 &&
                                       view.rgb_hwc.size() >= static_cast<size_t>(view.width) *
                                                                  static_cast<size_t>(view.height) * 3u;
@@ -1688,7 +1696,17 @@ namespace lfs::training {
             clear_multiview_thumbs();
             return;
         }
-        populate_multiview_thumbs(decode_parallax_views(cameras, masks));
+        std::vector<std::shared_ptr<lfs::core::Camera>> global_shutter_cameras;
+        global_shutter_cameras.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (cam && !cam->has_rolling_shutter())
+                global_shutter_cameras.push_back(cam);
+        }
+        if (global_shutter_cameras.empty()) {
+            clear_multiview_thumbs();
+            return;
+        }
+        populate_multiview_thumbs(decode_parallax_views(global_shutter_cameras, masks));
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
@@ -1816,6 +1834,9 @@ namespace lfs::training {
                 confidence_ = Tensor::from_vector(prior_weight, {h, w}, Device::CUDA);
         }
 
+        if (confidence_.is_valid() && !completed_residual_.is_valid() && residual_strength() > 0.f)
+            complete_sphere();
+
         LOG_INFO("Sky directional residual map enabled: {}x{} (prior_gate={}, warmup={}+{})",
                  res_width_, res_height_, res_use_prior_gate_, res_warmup_start_, res_warmup_ramp_);
     }
@@ -1845,7 +1866,29 @@ namespace lfs::training {
         res_baked_scratch_ = {};
     }
 
-    void BackgroundSH::complete_sphere(Tensor& result, bool bake) const {
+    kernels::SkyResidualGrid BackgroundSH::residual_grid(cudaStream_t stream) const {
+        const float strength = residual_strength();
+        if (!(strength > 0.f) || !has_residual_map())
+            return {};
+        render_residual().sync_to_stream(stream);
+        const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
+        if (use_prior)
+            sky_prior_p_.sync_to_stream(stream);
+        return {.res_rgb = render_residual().ptr<float>(),
+                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
+                .width = res_width_,
+                .height = res_height_,
+                .el_min = res_el_min_,
+                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
+                .prior_el_bins = use_prior ? kParallaxElBins : 0,
+                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
+                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
+                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
+                .strength = strength};
+    }
+
+    void BackgroundSH::complete_sphere() {
+        auto& result = completed_residual_;
         const auto stream = lfs::core::getCurrentCUDAStream();
         const auto h = static_cast<size_t>(res_height_);
         const auto w = static_cast<size_t>(res_width_);
@@ -1859,6 +1902,7 @@ namespace lfs::training {
         values_.sync_to_stream(stream);
         res_state_.sync_to_stream(stream);
         confidence_.sync_to_stream(stream);
+        c_init_.sync_to_stream(stream);
         const kernels::SkyResidualGrid grid{
             .res_rgb = res_state_.ptr<float>(),
             .width = res_width_,
@@ -1867,9 +1911,9 @@ namespace lfs::training {
             .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
             .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
             .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-            .strength = bake ? residual_strength() : 1.f};
+            .strength = 1.f};
         kernels::launch_complete_sphere(grid, values_.ptr<float>(), degree_, confidence_.ptr<float>(),
-                                        completion_scratch_.ptr<float>(), result.ptr<float>(), bake, stream);
+                                        completion_scratch_.ptr<float>(), result.ptr<float>(), c_init_.ptr<float>(), stream);
     }
 
     void BackgroundSH::bake_residual_to_snapshot(lfs::core::SkyboxSHSnapshot& snapshot) const {
@@ -1881,33 +1925,14 @@ namespace lfs::training {
             return;
         }
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        res_state_.sync_to_stream(stream);
-        const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-        if (use_prior)
-            sky_prior_p_.sync_to_stream(stream);
-
         const auto h = static_cast<size_t>(res_height_);
         const auto w = static_cast<size_t>(res_width_);
         if (!res_baked_scratch_.is_valid() || res_baked_scratch_.shape() != lfs::core::TensorShape{h, w, 3}) {
             res_baked_scratch_ = Tensor::empty({h, w, 3}, Device::CUDA, DataType::Float32);
         }
         make_home(res_baked_scratch_, stream);
-        const kernels::SkyResidualGrid res{
-            .res_rgb = res_state_.ptr<float>(),
-            .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-            .width = res_width_,
-            .height = res_height_,
-            .el_min = res_el_min_,
-            .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-            .prior_el_bins = use_prior ? kParallaxElBins : 0,
-            .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-            .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-            .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-            .strength = strength};
-        if (confidence_.is_valid())
-            complete_sphere(res_baked_scratch_, true);
-        else
-            kernels::launch_bake_sky_residual(res, res_baked_scratch_.ptr<float>(), stream);
+        // Bake the exact cached completion used by forward, including its refresh cadence and ramp.
+        kernels::launch_bake_sky_residual(residual_grid(stream), res_baked_scratch_.ptr<float>(), stream);
 
         const Tensor baked_cpu = res_baked_scratch_.cpu().contiguous();
         const float* ptr = baked_cpu.ptr<float>();
@@ -2082,7 +2107,7 @@ namespace lfs::training {
         return (el > 0.25 && bright_sky_like);
     }
 
-    kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
+    kernels::BackgroundShCamera background_ray_camera(const lfs::core::Camera& camera, const bool gut_lens_domain) {
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
         const int model = camera.is_undistort_prepared()
                               ? sky::kModelPinhole
@@ -2095,13 +2120,21 @@ namespace lfs::training {
                                          .width = camera.image_width(),
                                          .height = camera.image_height(),
                                          .model = model};
+        if (camera.has_rolling_shutter()) {
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            camera.world_view_transform_start().sync_to_stream(stream);
+            camera.world_view_transform_end().sync_to_stream(stream);
+            // FastGS reserves zero for global shutter. Core numbers readout directions 0..3.
+            view.shutter = {camera.world_view_transform_start_ptr(), camera.world_view_transform_end_ptr(),
+                            static_cast<int>(camera.shutter_type()) + 1, view.width, view.height};
+        }
         // GUT keeps the ideal rays of a distorted pinhole; FastGS renders it through its OpenCV lens.
         const bool native_perspective =
-            model == sky::kModelPinhole && !gut_lens_domain_ && renders_through_calibrated_lens(camera);
+            model == sky::kModelPinhole && !gut_lens_domain && renders_through_calibrated_lens(camera);
         if (!native_perspective && model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
             return view;
         view.calibrated = true;
-        if (!gut_lens_domain_) {
+        if (!gut_lens_domain) {
             view.native_lens_domain = true;
             const auto lens = resolve_fastgs_lens(camera);
             if (!lens)
@@ -2137,9 +2170,31 @@ namespace lfs::training {
         return view;
     }
 
+    void scale_background_ray_camera(kernels::BackgroundShCamera& view, const int width, const int height) {
+        const float sx = static_cast<float>(width) / static_cast<float>(std::max(view.width, 1));
+        const float sy = static_cast<float>(height) / static_cast<float>(std::max(view.height, 1));
+        view.fx *= sx;
+        view.fy *= sy;
+        view.cx *= sx;
+        view.cy *= sy;
+        view.width = width;
+        view.height = height;
+        if (view.shutter.shutter_type != fast_lfs::rasterization::RollingShutterParams::Global) {
+            view.shutter.width = width;
+            view.shutter.height = height;
+        }
+    }
+
+    kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
+        return background_ray_camera(camera, gut_lens_domain_);
+    }
+
     void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
-                              const Tensor& kept_background, std::optional<std::array<float, 3>> kept_solid_rgb) const {
+                              const Tensor& kept_background, std::optional<std::array<float, 3>> kept_solid_rgb,
+                              const int render_width, const int render_height) const {
         auto view = sky_camera(camera);
+        if (render_width > 0 && render_height > 0)
+            scale_background_ray_camera(view, render_width, render_height);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         const lfs::core::TensorShape shape{3, height, width};
@@ -2164,27 +2219,8 @@ namespace lfs::training {
                            "a masked sky needs a CUDA [3, H, W] Float32 background for its kept pixels");
             kept = contiguous_on(kept_background, stream);
         }
-        kernels::SkyResidualGrid res{};
-        const float strength = residual_strength();
-        const bool use_res = strength > 0.0f && has_residual_map();
-        if (use_res) {
-            render_residual().sync_to_stream(stream);
-            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-            if (use_prior)
-                sky_prior_p_.sync_to_stream(stream);
-            res = kernels::SkyResidualGrid{
-                .res_rgb = render_residual().ptr<float>(),
-                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-                .width = res_width_,
-                .height = res_height_,
-                .el_min = res_el_min_,
-                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-                .prior_el_bins = use_prior ? kParallaxElBins : 0,
-                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                .strength = strength};
-        }
+        const auto res = residual_grid(stream);
+        const bool use_res = res.res_rgb != nullptr;
         kernels::launch_background_sh_forward(values_.ptr<float>(), degree_, view, kernel_mask,
                                               kept.is_valid() ? kept.ptr<float>() : nullptr, out.ptr<float>(), stream,
                                               use_res ? &res : nullptr);
@@ -2193,6 +2229,8 @@ namespace lfs::training {
     void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
                                 const BackgroundSHMask* mask) {
         auto view = sky_camera(camera);
+        LFS_ASSERT_MSG(grad_image.is_valid() && grad_image.ndim() == 3, "sky gradient must be CHW");
+        scale_background_ray_camera(view, static_cast<int>(grad_image.shape()[2]), static_cast<int>(grad_image.shape()[1]));
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         const bool grad_shape_ok =
@@ -2216,28 +2254,11 @@ namespace lfs::training {
         make_home(grad_, stream);
         values_.sync_to_stream(stream);
 
-        kernels::SkyResidualGrid res{};
-        const float strength = residual_strength();
-        const bool use_res = strength > 0.0f && has_residual_map() && res_grad_.is_valid() && res_hits_.is_valid();
+        const auto res = residual_grid(stream);
+        const bool use_res = res.res_rgb != nullptr && res_grad_.is_valid() && res_hits_.is_valid();
         if (use_res) {
-            render_residual().sync_to_stream(stream);
             make_home(res_grad_, stream);
             make_home(res_hits_, stream);
-            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-            if (use_prior)
-                sky_prior_p_.sync_to_stream(stream);
-            res = kernels::SkyResidualGrid{
-                .res_rgb = render_residual().ptr<float>(),
-                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-                .width = res_width_,
-                .height = res_height_,
-                .el_min = res_el_min_,
-                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-                .prior_el_bins = use_prior ? kParallaxElBins : 0,
-                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                .strength = strength};
         }
         kernels::launch_background_sh_backward(
             values_.ptr<float>(), degree_, view, kernel_mask,
@@ -2478,13 +2499,14 @@ namespace lfs::training {
             return false;
         }
         auto view = sky_camera(camera);
+        scale_background_ray_camera(view, static_cast<int>(photo_chw.shape()[2]), static_cast<int>(photo_chw.shape()[1]));
         if ((view.model != sky::kModelPinhole && !view.calibrated) ||
             !kernels::finite_intrinsics(view) ||
             (view.calibrated && !(view.radial_limit > 0.0f)))
             return false;
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
-        if (height == 0 || width == 0 || photo_chw.shape()[1] != height || photo_chw.shape()[2] != width)
+        if (height == 0 || width == 0)
             return false;
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
@@ -2651,7 +2673,7 @@ namespace lfs::training {
             sfm_patch_scratch_.ptr<float>(), photo, sfm_raw_scratch_.ptr<uint8_t>(),
             sfm_clear_scratch_.ptr<uint8_t>(), fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(),
             seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f, sh_ptr, degree_, prior_ptr,
-            &geom, valid_ptr);
+            &geom, valid_ptr, residual_grid(stream));
         if (enclosed) {
             // The enclosure label conveys no depth. Fit geometry for
             // one pass before asking it to cover the whole image. An
@@ -2684,6 +2706,10 @@ namespace lfs::training {
         // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         auto view = sky_camera(camera);
+        if (fg_bwd.ndim() != 2 && !(fg_bwd.ndim() == 3 && fg_bwd.shape()[0] == 1))
+            return;
+        scale_background_ray_camera(view, static_cast<int>(fg_bwd.shape()[fg_bwd.ndim() - 1]),
+                                    static_cast<int>(fg_bwd.shape()[fg_bwd.ndim() - 2]));
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return;
         const size_t n = static_cast<size_t>(means.shape()[0]);
@@ -2780,27 +2806,8 @@ namespace lfs::training {
 
         Tensor killed_gpu = Tensor::zeros({1}, Device::CUDA, DataType::Int32);
         make_home(killed_gpu, stream);
-        kernels::SkyResidualGrid res{};
-        const float strength = residual_strength();
-        const bool use_res = strength > 0.0f && has_residual_map();
-        if (use_res) {
-            render_residual().sync_to_stream(stream);
-            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-            if (use_prior)
-                sky_prior_p_.sync_to_stream(stream);
-            res = kernels::SkyResidualGrid{
-                .res_rgb = render_residual().ptr<float>(),
-                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-                .width = res_width_,
-                .height = res_height_,
-                .el_min = res_el_min_,
-                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-                .prior_el_bins = use_prior ? kParallaxElBins : 0,
-                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                .strength = strength};
-        }
+        const auto res = residual_grid(stream);
+        const bool use_res = res.res_rgb != nullptr;
         const float cap_c[3] = {cap_center[0], cap_center[1], cap_center[2]};
         kernels::launch_suppress_sky_floaters(
             means.ptr<float>(), sh0.ptr<float>(), raw_opacities.ptr<float>(),
@@ -2828,7 +2835,8 @@ namespace lfs::training {
         Tensor& vis_cnt,
         Tensor& sky_cnt,
         Tensor& fg_cnt,
-        const Tensor& fg_bwd_mask) const {
+        const Tensor& fg_bwd_mask, const Tensor& corrected_sky,
+        const FastRasterizeContext* render) const {
         if (!means.is_valid() || !raw_opacities.is_valid() || !values_.is_valid() ||
             !raw_render_chw.is_valid() || !corr_render_chw.is_valid() || !photo_chw.is_valid() ||
             !seal_depth.is_valid() || !rendered_alpha.is_valid() || !rendered_depth.is_valid() ||
@@ -2845,6 +2853,20 @@ namespace lfs::training {
         // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         auto view = sky_camera(camera);
+        scale_background_ray_camera(view, static_cast<int>(raw_render_chw.shape()[2]), static_cast<int>(raw_render_chw.shape()[1]));
+        if (render && camera.has_rolling_shutter()) {
+            view.shutter = render->forward_ctx.rolling.params;
+            view.fx = render->focal_x;
+            view.fy = render->focal_y;
+            view.cx = render->center_x;
+            view.cy = render->center_y;
+            const auto& lens = render->forward_ctx.lens;
+            view.radial_limit = lens.domain_limit;
+            view.render_min_dx = lens.render_min_dx;
+            view.render_max_dx = lens.render_max_dx;
+            view.render_min_dy = lens.render_min_dy;
+            view.render_max_dy = lens.render_max_dy;
+        }
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
@@ -2885,6 +2907,13 @@ namespace lfs::training {
         const Tensor means_in = contiguous_on(means, stream);
         const Tensor raw_opacities_in = contiguous_on(raw_opacities, stream);
         values_.sync_to_stream(stream);
+        Tensor sky_in;
+        if (corrected_sky.is_valid()) {
+            if (corrected_sky.device() != Device::CUDA || corrected_sky.shape() != photo_chw.shape() ||
+                (corrected_sky.dtype() != DataType::Float32 && corrected_sky.dtype() != DataType::Float16))
+                return false;
+            sky_in = contiguous_on(corrected_sky, stream);
+        }
         const Tensor raw_in = contiguous_on(raw_render_chw, stream);
         const Tensor corr_in = contiguous_on(corr_render_chw, stream);
         const Tensor photo_in = contiguous_on(photo_chw, stream);
@@ -2913,27 +2942,8 @@ namespace lfs::training {
         const Tensor depth_c = contiguous_on(rendered_depth, stream);
         const float* const ra_ptr = alpha_c.ptr<float>();
         const float* const rd_ptr = depth_c.ptr<float>();
-        kernels::SkyResidualGrid res{};
-        const float strength = residual_strength();
-        const bool use_res = strength > 0.0f && has_residual_map();
-        if (use_res) {
-            render_residual().sync_to_stream(stream);
-            const bool use_prior = res_use_prior_gate_ && sky_prior_p_.is_valid();
-            if (use_prior)
-                sky_prior_p_.sync_to_stream(stream);
-            res = kernels::SkyResidualGrid{
-                .res_rgb = render_residual().ptr<float>(),
-                .prior_p = use_prior ? sky_prior_p_.ptr<float>() : nullptr,
-                .width = res_width_,
-                .height = res_height_,
-                .el_min = res_el_min_,
-                .prior_az_bins = use_prior ? kParallaxAzBins : 0,
-                .prior_el_bins = use_prior ? kParallaxElBins : 0,
-                .e1 = {sky_frame_e1_[0], sky_frame_e1_[1], sky_frame_e1_[2]},
-                .e2 = {sky_frame_e2_[0], sky_frame_e2_[1], sky_frame_e2_[2]},
-                .u = {sky_frame_u_[0], sky_frame_u_[1], sky_frame_u_[2]},
-                .strength = strength};
-        }
+        const auto res = residual_grid(stream);
+        const bool use_res = res.res_rgb != nullptr;
         make_home(vis_cnt, stream);
         make_home(sky_cnt, stream);
         make_home(fg_cnt, stream);
@@ -2944,7 +2954,7 @@ namespace lfs::training {
             sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),
-            reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream);
+            reinterpret_cast<uint32_t*>(fg_cnt.ptr<int32_t>()), stream, kernels::FloatImageView(sky_in));
         return true;
     }
 
@@ -3046,12 +3056,16 @@ namespace lfs::training {
                 .tv_eps = 2.0e-3f,
                 .lambda_l2 = 5.0e-7f,
                 .min_hits = 1.0f,
-                .unhit_decay = 1.0f,
+                .unhit_decay = 0.9998f,
                 .confidence = confidence_.is_valid() ? confidence_.ptr<float>() : nullptr,
                 .consensus = repeat > 0.f && completed_residual_.is_valid() ? completed_residual_.ptr<float>() : nullptr,
                 .repeat = repeat,
                 .view_count = static_cast<float>(sfm_view_count_),
-                .el_min = res_el_min_};
+                .el_min = res_el_min_,
+                .coefficients = values_.ptr<float>(),
+                .reference = c_init_.ptr<float>(),
+                .degree = degree_,
+                .grid = residual_grid(stream)};
             make_home(res_state_, stream);
             make_home(res_grad_, stream);
             make_home(res_hits_, stream);
@@ -3059,7 +3073,7 @@ namespace lfs::training {
                 res_state_.ptr<float>(), res_grad_.ptr<float>(), res_hits_.ptr<float>(),
                 res_width_, res_height_, radam, stream);
             if (confidence_.is_valid() && (res_step_ == 1 || res_step_ % 16 == 0))
-                complete_sphere(completed_residual_, false);
+                complete_sphere();
         }
     }
 
@@ -3470,6 +3484,8 @@ namespace lfs::training {
     void BackgroundSH::serialize_sky_votes(std::ostream& os) const {
         write_value(os, static_cast<std::int32_t>(sky_votes_.views));
         os << sky_votes_.vis << sky_votes_.sky << sky_votes_.fg;
+        write_value(os, std::uint32_t{1}); // Version of the optional resolution suffix.
+        write_value(os, static_cast<std::int32_t>(sky_votes_.render_factor));
     }
 
     SkyVotes BackgroundSH::deserialize_sky_votes(std::istream& is, const size_t splat_count) {
@@ -3483,6 +3499,15 @@ namespace lfs::training {
                 throw std::runtime_error("sky votes do not match the splats");
             *field = field->cuda().contiguous();
         }
+        // A legacy window could have been collected at any resolution. Discard it
+        // before refinement can spend it, even if the first resumed view is full size.
+        if (is.rdbuf()->sgetc() == std::char_traits<char>::eof())
+            return {};
+        if (read_value<std::uint32_t>(is, "sky vote resolution version") != 1)
+            throw std::runtime_error("unsupported sky vote resolution version");
+        votes.render_factor = read_value<std::int32_t>(is, "sky vote render factor");
+        if (votes.render_factor <= 0)
+            throw std::runtime_error("invalid sky vote render factor");
         return votes;
     }
 
@@ -3558,7 +3583,7 @@ namespace lfs::training {
             res_state_ = std::move(state.res_state);
             confidence_ = std::move(state.confidence);
             if (confidence_.is_valid())
-                complete_sphere(completed_residual_, false);
+                complete_sphere();
             const auto h = static_cast<size_t>(res_height_);
             const auto w = static_cast<size_t>(res_width_);
             res_grad_ = Tensor::zeros({h, w, 3}, Device::CUDA, DataType::Float32);

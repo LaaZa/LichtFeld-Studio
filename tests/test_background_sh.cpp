@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/image_io.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/skybox_shell.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -272,6 +273,107 @@ TEST(BackgroundShTest, AdamRegularizersKeepFull4PiPositiveWithoutBlackSeams) {
         sky_bg.step();
     }
     EXPECT_GT(min_raw_4pi(sky_bg.coefficient_values()), 0.0);
+}
+
+TEST(BackgroundShTest, RollingSkyRaysAndEvidenceUseCroppedSensorTime) {
+    namespace kernels = lfs::training::kernels;
+    using Shutter = fast_lfs::rasterization::RollingShutterParams;
+    constexpr int w = 32, h = 24, n = w * h;
+    constexpr int x = 6, y = 5, sample = y * w + x;
+    const auto pose = [](float u) {
+        const float angle = 0.6f * (u - 0.5f);
+        const float c = std::cos(angle), s = std::sin(angle);
+        return Tensor::from_vector(std::vector<float>{
+                                       c, 0, s, 0.6f * (u - 0.5f), 0, 1, 0, 0.4f * (u - 0.5f),
+                                       -s, 0, c, 0, 0, 0, 0, 1},
+                                   {4, 4}, Device::CUDA);
+    };
+    const auto start = pose(0), mid = pose(0.5f), end = pose(1);
+    const auto coeffs = Tensor::from_vector(std::vector<float>{
+                                                0, 0, 0, 0.5f, 0, 0, 0, 0.5f, 0, 0, 0, 0.5f},
+                                            {4, 3}, Device::CUDA);
+    const auto center = Tensor::zeros({3}, Device::CUDA);
+    const auto opacity = Tensor::zeros({1}, Device::CUDA);
+    const auto alpha = Tensor::zeros({h, w}, Device::CUDA);
+    const auto seal = Tensor::full({h, w}, -2.f, Device::CUDA);
+    std::vector<float> one(n);
+    one[sample] = 1.f;
+    const auto valid = Tensor::from_vector(one, {h, w}, Device::CUDA);
+    one.resize(3 * n);
+    const auto grad = Tensor::from_vector(one, {3, h, w}, Device::CUDA);
+    for (int direction : {Shutter::TopToBottom, Shutter::RightToLeft}) {
+        const kernels::BackgroundShCamera cam{
+            .world_to_camera = mid.ptr<float>(),
+            .fx = 30.f,
+            .fy = 30.f,
+            .cx = 16.f,
+            .cy = 12.f,
+            .width = w,
+            .height = h,
+            .model = sky::kModelPinhole,
+            .shutter = {start.ptr<float>(), end.ptr<float>(), direction, 80, 60, 9, 7}};
+        const double u = direction == Shutter::TopToBottom ? (y + 7.) / 59. : 1. - (x + 9.) / 79.;
+        const double c = std::cos(0.6 * (u - 0.5)), s = std::sin(0.6 * (u - 0.5));
+        const auto rotate_back = [&](glm::dvec3 p) {
+            return glm::dvec3(c * p.x - s * p.z, p.y, s * p.x + c * p.z);
+        };
+        const glm::dvec3 ray((x + 0.5 - cam.cx) / cam.fx, (y + 0.5 - cam.cy) / cam.fy, 1.);
+        const auto dir = glm::normalize(rotate_back(ray));
+        double basis[4];
+        sky::eval_basis<1, double>(dir.x, dir.y, dir.z, basis);
+        auto rgb = Tensor::zeros({3, h, w}, Device::CUDA);
+        auto gc = Tensor::zeros({4, 3}, Device::CUDA);
+        kernels::launch_background_sh_forward(coeffs.ptr<float>(), 1, cam, {}, nullptr, rgb.ptr<float>());
+        kernels::launch_background_sh_backward(coeffs.ptr<float>(), 1, cam, {}, grad.ptr<float>(),
+                                               alpha.ptr<float>(), gc.ptr<float>());
+        const auto rendered = rgb.cpu().to_vector(), gradient = gc.cpu().to_vector();
+        for (int i = 0; i < 3; ++i)
+            EXPECT_NEAR(rendered[i * n + sample], sky::kColorOffset + 0.5 * basis[i + 1], 2.e-6);
+        for (int i = 0; i < 4; ++i)
+            EXPECT_NEAR(gradient[3 * i], basis[i], 2.e-6);
+
+        // Construct a world point hitting the sole valid pixel exactly at its acquisition time.
+        const auto p = rotate_back(3. * ray - (u - 0.5) * glm::dvec3(0.6, 0.4, 0.));
+        const auto means = Tensor::from_vector(std::vector<float>{float(p.x), float(p.y), float(p.z)},
+                                               {1, 3}, Device::CUDA);
+        auto votes = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+        auto* counts = reinterpret_cast<uint32_t*>(votes.ptr<int32_t>());
+        const float up[3] = {0, 0, 1};
+        kernels::launch_accumulate_sfm_sky_evidence(
+            means.ptr<float>(), opacity.ptr<float>(), 1, cam, coeffs.ptr<float>(), 1, nullptr,
+            rgb.ptr<float>(), kernels::FloatImageView(rgb), kernels::PhotoCHW(rgb.data_ptr(), false),
+            seal.ptr<float>(), nullptr, valid.ptr<float>(), alpha.ptr<float>(), alpha.ptr<float>(),
+            center.ptr<float>(), up, counts, counts + 1, counts + 2);
+        EXPECT_EQ(votes.cpu().to_vector_int(), (std::vector<int>{1, 1, 0}));
+    }
+}
+
+TEST(BackgroundShTest, SkyVoteCheckpointKeepsOnlyMatchingResolution) {
+    BackgroundSH source(0);
+    source.set_render_factor(2);
+    auto& votes = source.prepare_sky_votes(1);
+    votes.vis.fill_(3);
+    votes.sky.fill_(2);
+    votes.views = 3;
+    std::stringstream sky_state, window;
+    source.serialize(sky_state);
+    source.serialize_sky_votes(window);
+    auto state = BackgroundSH::deserialize(sky_state);
+    state.sky_votes = BackgroundSH::deserialize_sky_votes(window, 1);
+    BackgroundSH resumed(0);
+    resumed.adopt(std::move(state));
+    resumed.set_render_factor(2);
+    EXPECT_EQ(resumed.prepare_sky_votes(1).views, 3);
+    EXPECT_EQ(resumed.sky_votes().sky.cpu().to_vector_int(), std::vector<int>{2});
+    resumed.set_render_factor(1);
+    EXPECT_EQ(resumed.prepare_sky_votes(1).views, 0);
+    EXPECT_EQ(resumed.sky_votes().sky.cpu().to_vector_int(), std::vector<int>{0});
+
+    std::stringstream legacy;
+    const int32_t views = votes.views;
+    legacy.write(reinterpret_cast<const char*>(&views), sizeof(views));
+    legacy << votes.vis << votes.sky << votes.fg;
+    EXPECT_EQ(BackgroundSH::deserialize_sky_votes(legacy, 1).views, 0);
 }
 
 TEST(BackgroundShTest, SerializeRoundTripsAndRejectsMalformedData) {
@@ -1779,8 +1881,7 @@ TEST(BackgroundShTest, SfmGeometryFloodRaceFreeStopsUnderRoofAndRejectsClippedBl
     }
 
     // 3) Globally auto-overexposed clipped sky (0.98, 0.99, 1.00) over a clear blue dome (0.42, 0.62, 0.90)
-    //    carves foreground floaters (-2.0f) so roof corners never grow white spikes, while photo_gain[1] > 1.22
-    //    keeps fg_bwd blocked (255) so blown-out white never bakes blotches into R_sky.
+    //    carves foreground floaters (-2.0f). Clipping keeps fg_bwd blocked (255) on these pixels.
     {
         const auto cam = make_upward_geom_cam(w2c, 256, 256);
         const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
@@ -1797,6 +1898,17 @@ TEST(BackgroundShTest, SfmGeometryFloodRaceFreeStopsUnderRoofAndRejectsClippedBl
                 EXPECT_EQ(blk[idx], 255u);
             }
         }
+    }
+
+    // A bright, unsaturated frame still contributes to the sky backward pass.
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
+            return std::array<float, 3>{0.52f, 0.78f, 0.91f};
+        });
+        const auto run = run_sfm_geom_labels(cam, {0.f, 0.f, -1.f}, photo, {0.4f, 0.6f, 0.7f}, 1, true, nullptr, 0.5f);
+        EXPECT_GT(run.gain.ptr<float>()[1], 1.22f);
+        EXPECT_EQ(run.blocked.ptr<uint8_t>()[128 * 256 + 128], 0u);
     }
 
     // 4) Clipped overcast sky under overhead roofline must NEVER trigger secondary_ok bypass.
@@ -3529,4 +3641,125 @@ TEST(BackgroundShTest, SfmSkyEvidencePpispSymmetricExposureAndOpenSkyGuard) {
     ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
         means, op, *cam, brick, brick, brick, sd_sky, Tensor{}, alpha_opaque, depth_front, vis, sky_c, fg_c, fg_bwd_open));
     EXPECT_EQ(fg_c.cpu().to_vector_int()[0], 1);
+
+    // A channel-dependent correction cannot be recovered from a scalar exposure.
+    const auto corrected_sky = make_solid(0.24f, 0.70f, 0.96f);
+    const auto before = sky_c.cpu().to_vector_int()[0];
+    ASSERT_TRUE(sky.accumulate_sfm_sky_evidence(
+        means, op, *cam, brick, corrected_sky, corrected_sky, sd_sky, Tensor{}, alpha_opaque,
+        depth_front, vis, sky_c, fg_c, fg_bwd_open, corrected_sky));
+    EXPECT_EQ(sky_c.cpu().to_vector_int()[0], before + 1);
+}
+
+TEST(BackgroundShTest, CombinedRadianceAndConfidenceAwareNadirMatchBakedSky) {
+    constexpr size_t w = 32, h = 16;
+    std::vector<float> residual(9 * w * h, 0.f);
+    std::vector<float> confidence(w * h, 0.f);
+    for (size_t i = 0; i < w * h; ++i) {
+        residual[3 * i] = -0.9f;
+        residual[3 * i + 1] = 0.42f;
+        residual[3 * i + 2] = 1.2f;
+        if (i >= w * h / 2)
+            confidence[i] = 12.f;
+    }
+    BackgroundSH::State state;
+    state.degree = 0;
+    state.values = Tensor::zeros({3, 1, 3}, Device::CUDA);
+    state.grad = Tensor::zeros({1, 3}, Device::CUDA);
+    state.c_init = Tensor::zeros({1, 3}, Device::CUDA);
+    state.res_width = w;
+    state.res_height = h;
+    state.res_el_min = -static_cast<float>(kPi / 2);
+    state.res_state = Tensor::from_vector(residual, {3, h, w, 3}, Device::CUDA);
+    state.confidence = Tensor::from_vector(confidence, {h, w}, Device::CUDA);
+    BackgroundSH model(0);
+    model.adopt(std::move(state));
+    lfs::core::SkyboxSHSnapshot snapshot;
+    snapshot.degree = 0;
+    model.bake_residual_to_snapshot(snapshot);
+    ASSERT_TRUE(snapshot.has_residual());
+    const auto zenith = lfs::core::eval_skybox_sh_rgb(snapshot, 0.f, -1.f, 0.f);
+    EXPECT_GT(zenith[0], 0.019f);
+    EXPECT_LT(zenith[0], 0.08f);
+    EXPECT_GT(zenith[2], 0.98f);
+    EXPECT_LE(zenith[2], 1.05f);
+    const auto nadir = lfs::core::eval_skybox_sh_rgb(snapshot, 0.f, 1.f, 0.f);
+    for (float channel : nadir)
+        EXPECT_NEAR(channel, 0.5f, 1e-5f);
+
+    const auto cam = make_camera(test_rot());
+    Tensor image;
+    model.render(*cam, image);
+    const auto pixels = image.cpu().to_vector();
+    const auto dirs = host_directions(*cam);
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        const auto d = dirs[i];
+        const auto expected = lfs::core::eval_skybox_sh_rgb(snapshot, d.x, d.y, d.z);
+        for (size_t c = 0; c < 3; ++c)
+            EXPECT_NEAR(pixels[c * dirs.size() + i], expected[c], 2.e-5f);
+    }
+}
+
+TEST(BackgroundShTest, CoarseRaysMasksAndGradientsMatchScaledCamera) {
+    const auto rotation = test_rot();
+    const auto cam = make_camera(rotation, 99, 73);
+    BackgroundSH model(3);
+    ASSERT_FALSE(model.fit_parallax_prior_from_views(make_outdoor_views(16, 48, 36)).closed_scene);
+    std::vector<float> coeffs(48);
+    for (size_t i = 0; i < coeffs.size(); ++i)
+        coeffs[i] = 0.07f * std::sin(static_cast<float>(i));
+    model.set_coefficient_values(coeffs);
+    Tensor image, seal, blocked, depth;
+    for (int factor : {4, 2, 1}) {
+        const int w = 99 / factor, h = 73 / factor;
+        const float sx = w / 99.f, sy = h / 73.f;
+        Camera scaled(Tensor::from_vector(std::vector<float>(rotation.begin(), rotation.end()), {3, 3}, Device::CPU),
+                      Tensor::from_vector(std::vector<float>{0.3f, -0.2f, 1.1f}, {3}, Device::CPU),
+                      24.f * sx, 22.f * sy, 49.5f * sx, 36.5f * sy, Tensor{}, Tensor{},
+                      CameraModelType::PINHOLE, "scaled", std::filesystem::path{}, std::filesystem::path{}, w, h, 0);
+        model.render(*cam, image, nullptr, {}, std::nullopt, w, h);
+        Tensor expected;
+        model.render(scaled, expected);
+        ASSERT_EQ(image.shape(), expected.shape());
+        const auto pixels = image.cpu().to_vector();
+        const auto target = expected.cpu().to_vector();
+        for (size_t i = 0; i < pixels.size(); ++i)
+            EXPECT_NEAR(pixels[i], target[i], 1.e-5f);
+        const lfs::core::TensorShape hw{static_cast<size_t>(h), static_cast<size_t>(w)};
+        const auto alpha = Tensor::full(hw, 0.25f, Device::CUDA);
+        ASSERT_TRUE(model.build_sfm_sky_masks(*cam, image, seal, blocked, depth, Tensor::ones(hw, Device::CUDA)));
+        EXPECT_EQ(seal.shape(), hw);
+        EXPECT_EQ(blocked.shape(), hw);
+        EXPECT_EQ(depth.shape(), hw);
+        model.zero_grad();
+        model.backward(*cam, image, alpha);
+        const auto coarse_grad = model.grad().cpu().to_vector();
+        model.zero_grad();
+        model.backward(scaled, image, alpha);
+        const auto expected_grad = model.grad().cpu().to_vector();
+        ASSERT_GT(coarse_grad[0], 0.f);
+        for (size_t i = 0; i < coarse_grad.size(); ++i)
+            EXPECT_NEAR(coarse_grad[i], expected_grad[i], 1.e-3f + std::abs(expected_grad[i]) * 1.e-5f);
+    }
+}
+
+TEST(BackgroundShTest, MultiviewApertureThumbsExcludeRollingShutterViews) {
+    auto views = make_outdoor_views(6, 32, 24);
+    BackgroundSH bg(3);
+
+    // All global-shutter views populate secondary aperture thumbnails.
+    const auto global_thumbs = BackgroundSHTestAccess::populate_thumbnails(bg, views);
+    EXPECT_EQ(global_thumbs.cameras.size(), 6u);
+
+    // Mixed capture: only global-shutter views participate as secondary reference thumbnails.
+    views[0].has_rolling_shutter = true;
+    views[2].has_rolling_shutter = true;
+    const auto mixed_thumbs = BackgroundSHTestAccess::populate_thumbnails(bg, views);
+    EXPECT_EQ(mixed_thumbs.cameras.size(), 4u);
+
+    // Pure rolling-shutter capture: thumbnails stay disabled rather than using midpoint poses.
+    for (auto& view : views)
+        view.has_rolling_shutter = true;
+    const auto rs_thumbs = BackgroundSHTestAccess::populate_thumbnails(bg, views);
+    EXPECT_TRUE(rs_thumbs.cameras.empty());
 }

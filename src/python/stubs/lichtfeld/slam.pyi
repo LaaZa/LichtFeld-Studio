@@ -28,12 +28,12 @@ def discover_video_files(path: str) -> list[str]:
 
 def resolve_capture_path(path: str) -> str:
     """
-    Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.
+    Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, .bag, Tersus/SHARE folder, multi-video folder, or image sequence) without matching training datasets.
     """
 
 def classify_capture_drop(paths: Sequence[str]) -> dict:
     """
-    Classify a mixed drag-and-drop list into SLAM videos, MCAPs, image sequences, calibration JSON, and masks.
+    Classify a mixed drag-and-drop list into SLAM videos, LiDAR containers (.mcap/.bag), image sequences, calibration JSON, and masks.
     """
 
 class Session:
@@ -74,6 +74,11 @@ class Session:
         """Final/current camera-to-world poses in processing-frame order"""
 
     def snapshot(self, since: int = 18446744073709551615) -> object: ...
+
+    def release_finished_resources(self) -> None:
+        """
+        Release heavy point/image/depth buffers retained after session completion
+        """
 
     def covisibility(self) -> list:
         """
@@ -146,6 +151,9 @@ class ScenePublisher:
     def visual_options(self) -> dict: ...
 
     def set_visual_options(self, options: dict) -> None: ...
+
+    def release_gpu_resources(self) -> None:
+        """Release resident GPU/host caches held by the SLAM scene publisher"""
 
     @property
     def name(self) -> str: ...

@@ -851,6 +851,7 @@
     "options.bg.image": "Görüntü",
     "options.bg.random": "Rastgele",
     "options.bg.skybox": "Gökyüzü küresi",
+    "options.bg.equirectangular": "Eşdikdörtgen",
     "button.clear": "Temizle",
     "button.switch_edit_mode": "Düzenleme modu",
     "tooltip": {
@@ -864,6 +865,8 @@
       "bg_image_path": "Eğitim için özel arka plan görüntüsü. Sahnenin bilinen bir arka plan görüntüsüne göre optimize edilmesi gerektiğinde kullanın.",
       "bg_image_browse": "Arka plan görüntüsü için göz at",
       "bg_image_clear": "Seçili arka plan görüntüsünü temizle",
+      "bg_equirect_auto_rotation": "Eğitim başlarken, fotoğraflarda maskelenen arka plan piksellerini panoramayla eşleştirerek panoramanın dönüşünü bulur. Maske gerektirir; dönüşü elle ayarlamak için kapatın.",
+      "bg_equirect_rotation": "Panoramanın dikey eksen etrafındaki dönüşü, derece cinsinden. Görünüm penceresinin ortam dönüşüyle aynıdır; böylece görünüm penceresi panoramayı eğitimin kullandığı yerde gösterir.",
       "eval_mask": "Değerlendirilecek pikselleri seçer: bir mesh, bir kutu, kırpma kutusu, maske klasörü, derinlik aralığı, noktalar veya bir splat. Eğitimi etkilemez.",
       "eval_mask_report": "Puanları metrics.csv dosyasına, günlüğe ve bu panele yazılan piksel kümesi. Puanlanan her küme, per_image_metrics.json dosyasında kendi girdisini alır.",
       "eval_mask_report_mask": "Aynı render üzerinden, değerlendirme maskesinin içindeki pikselleri de puanlar.",
@@ -913,7 +916,8 @@
           "modulation": "Düz bir RGB arka planı, sinüzoidal renklerle eğitim adımları boyunca değiştirir. Boş veya saydam bölgelerin tek bir sabit renge yerleşmesini istemediğiniz, ancak tam gürültünün fazla agresif kalacağı durumlarda kullanın.",
           "image": "Seçilen arka plan görüntüsünü kullanır. Eğitimin bilinen bir arka plan görüntüsüyle eşleşmesi gerektiğinde en iyi seçenektir.",
           "random": "Her adımda piksel başına RGB gürültüsünden oluşan bir arka plan üretir. Saydam bölgelerin herhangi bir sabit arka plana uyum sağlamasını kesin olarak önlemek istediğinizde kullanın.",
-          "skybox": "Sahnenin arkasında, ışın yönüne bağlı yumuşak bir gökyüzü küresi öğrenir. Dış mekân yakalamalarında kullanın; böylece gökyüzü ve uzak arka plan, havada asılı splat'lar yerine gökyüzü küresiyle modellenir."
+          "skybox": "Sahnenin arkasında, ışın yönüne bağlı yumuşak bir gökyüzü küresi öğrenir. Dış mekân yakalamalarında kullanın; böylece gökyüzü ve uzak arka plan, havada asılı splat'lar yerine gökyüzü küresiyle modellenir.",
+          "equirectangular": "Seçilen görüntüyü sahnenin arkasında 2:1 panorama olarak kullanır ve her pikselin kamera ışını boyunca örnekler. Gerçek ortam bilindiğinde, örneğin sentetik bir sahnenin gökyüzü kutusunda kullanın; böylece splat'lar pencerelerden görünenleri modellemek zorunda kalmaz."
         },
         "resize_factor": {
           "1": "Orijinal görüntü çözünürlüğünde eğit",
@@ -2288,6 +2292,8 @@
     "bg_image": "Görüntü:",
     "bg_image_browse": "Göz at...",
     "bg_image_clear": "Temizle",
+    "bg_equirect_auto_rotation": "Otomatik Döndürme:",
+    "bg_equirect_rotation": "Döndürme:",
     "ppisp": "PPISP:",
     "pose_opt": "Poz iyileştirme:",
     "calibration_correction": "Kalibrasyon düzeltmesi:",
@@ -3534,6 +3540,18 @@
     "training_session_not_ready": "Eğitim oturumu devam ettirilmeye hazır değil."
   },
   "align": {
+    "auto_level_label": "Otomatik seviyele",
+    "auto_level": "Otomatik seviyele: zemini düz yüzeylerden ve fotoğraflardan bulur, sonra önizlemesini gösterir.",
+    "auto_level_next": "Zemin yanlış mı? Sıradaki yönü dene.",
+    "auto_level_found": "Zemin bulundu. Kontrol et, sonra uygula.",
+    "auto_level_uncertain": "En iyi tahmin. Uygulamadan önce zeminin altta olduğunu kontrol et.",
+    "auto_level_photos_disagree": "Bazı fotoğraflar diğerlerine göre baş aşağı; kamera çözümü hatalı olabilir.",
+    "auto_level_original": "İlk hali. Seviyelenmiş halini görmek için Hizalamayı önizle seçeneğini aç.",
+    "auto_level_help": "Başka bir yön için Otomatik seviyele düğmesine tekrar bas. Uygula sonucu korur. {0}: ilk hale dön.",
+    "auto_level_no_height": "Belirgin bir zemin yüzeyi yok: yükseklik değişmedi.",
+    "auto_level_direction": "Yön {0} / {1}",
+    "auto_level_failed": "Zemini bulmak için yeterli nokta veya fotoğraf yok.",
+    "auto_level_moved": "Seçim hareket etti. Otomatik seviyelemeyi yeniden çalıştır.",
     "pair_recover_help": "{0}: önceki noktaları geri yükle.",
     "pair_edit_help": "Taşımak için bir işaretçiyi sürükleyin. {0}: seçili çifti sil. {1}: son düzenlemeyi geri al. {2}: uygulamadan çık.",
     "history_unavailable": "Sahne geçmişini değiştirmeden önce model hizalamayı bitirin.",

@@ -37,9 +37,12 @@ namespace lfs::core::param {
     // missing steps. A default policy is the classic one.
     struct LFS_CORE_API SchedulePolicy {
         SchedulePolicy() = default;
-        explicit SchedulePolicy(const OptimizationParameters& params);
+        explicit SchedulePolicy(const OptimizationParameters& params, size_t training_views = 0);
 
         bool fast = false;
+        // Requires the actual static training split. The GUI step scaler may be overridden.
+        bool paced_growth = false;
+        std::array<int, 3> sh_promotions{};
 
         // First steps and warm-up lengths.
         int gradient_loss_start = 2'000;
@@ -72,6 +75,15 @@ namespace lfs::core::param {
         std::array<int, 4> void_seed_starts{2'400, 4'400, 6'900, 9'900};
         int void_seed_end = 10'080;
         [[nodiscard]] bool in_void_seed_window(int iter) const noexcept;
+
+        // LiDAR phases use the same clock for projection, loss ramps, voxel classification and buffer release.
+        int lidar_shell_start = 200;
+        int lidar_solid_start = 1'500;
+        int lidar_solid_full = 4'500;
+        int lidar_sky_vote_start = 3'000;
+        std::array<int, 2> lidar_transient_finalize{3'000, 5'500};
+        int lidar_transient_end = 6'000;
+        [[nodiscard]] float lidar_solid_ramp(int iter) const noexcept;
 
         // Coarse-to-fine curriculum: quarter resolution until coarse_quarter_end for images of 1,600 pixels and more,
         // half resolution until coarse_end. Zero on the classic schedule.

@@ -81,7 +81,8 @@ namespace lfs::rendering::exportpp {
                 return {env_pixels[index], env_pixels[index + 1], env_pixels[index + 2]};
             };
             const envmath::Vec3 hdr = envmath::sampleEnvironmentBilinear(fetch, uv.u, uv.v, p.env_width, p.env_height);
-            const envmath::Vec3 background = envmath::shadeEnvironmentRadiance(hdr, p.exposure_factor);
+            const envmath::Vec3 background =
+                envmath::shadeEnvironmentSample(hdr, p.exposure_factor, p.env_display_referred);
 
             const size_t np = static_cast<size_t>(num_pixels);
             const envmath::Vec3 rgb{rgb_chw[idx], rgb_chw[np + idx], rgb_chw[2 * np + idx]};
@@ -147,8 +148,8 @@ namespace lfs::rendering::exportpp {
             if (idx >= num_pixels)
                 return;
 
-            const int x = idx % p.band_width;
-            const int y = idx / p.band_width;
+            const int x = (idx % p.band_width) * p.sample_stride;
+            const int y = (idx / p.band_width) * p.sample_stride;
             const float sample_y = flip_y ? static_cast<float>(p.full_height - 1 - (p.y_offset + y))
                                           : static_cast<float>(p.y_offset + y);
 

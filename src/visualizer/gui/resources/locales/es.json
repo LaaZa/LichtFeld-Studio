@@ -842,6 +842,7 @@
     "options.bg.image": "Imagen",
     "options.bg.random": "Aleatorio",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Equirectangular",
     "button.clear": "Limpiar",
     "button.switch_edit_mode": "Modo Edición",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Una imagen de fondo personalizada para entrenamiento. Úsala cuando la escena deba optimizarse contra una placa de fondo conocida.",
       "bg_image_browse": "Buscar una imagen de fondo",
       "bg_image_clear": "Borrar la imagen de fondo seleccionada",
+      "bg_equirect_auto_rotation": "Calcula la rotación del panorama al iniciar el entrenamiento comparando los píxeles de fondo enmascarados de las fotos con el panorama. Requiere máscaras; desactívalo para fijar la rotación a mano.",
+      "bg_equirect_rotation": "Rotación del panorama alrededor del eje vertical, en grados. Igual que la rotación del entorno del visor, para que el visor muestre el panorama donde lo usa el entrenamiento.",
       "eval_mask": "Selecciona los píxeles que se evalúan: una malla, una caja, la caja de recorte, una carpeta de máscaras, un rango de profundidad, puntos o un splat. El entrenamiento no cambia.",
       "eval_mask_report": "Conjunto de píxeles cuyas puntuaciones van a metrics.csv, al registro y a este panel. Cada conjunto evaluado tiene su propia entrada en per_image_metrics.json.",
       "eval_mask_report_mask": "Evalúa además los píxeles dentro de la máscara de evaluación, con el mismo renderizado.",
@@ -904,7 +907,8 @@
           "modulation": "Varía un fondo RGB sólido con colores sinusoidales durante el entrenamiento. Úsalo para que zonas vacías o transparentes no se fijen a un solo color, sin llegar al ruido completo.",
           "image": "Usa la imagen de fondo seleccionada. Mejor cuando el entrenamiento debe coincidir con una placa de fondo conocida.",
           "random": "Genera ruido RGB por píxel en cada paso. Úsalo para evitar con fuerza que regiones transparentes se ajusten a cualquier fondo fijo.",
-          "skybox": "Aprende una skysphere suave a partir de la dirección del rayo detrás de la escena. Úsala en capturas exteriores para que el cielo y el fondo lejano se modelen con la skysphere en lugar de splats flotantes."
+          "skybox": "Aprende una skysphere suave a partir de la dirección del rayo detrás de la escena. Úsala en capturas exteriores para que el cielo y el fondo lejano se modelen con la skysphere en lugar de splats flotantes.",
+          "equirectangular": "Usa la imagen seleccionada como panorama 2:1 detrás de la escena, muestreado a lo largo del rayo de cámara de cada píxel. Úsalo cuando el entorno real es conocido, por ejemplo el skybox de una escena sintética, para que los splats no tengan que modelar lo que se ve por las ventanas."
         },
         "resize_factor": {
           "1": "Entrenar a la resolución original de la imagen",
@@ -2277,6 +2281,8 @@
     "bg_image": "Imagen:",
     "bg_image_browse": "Examinar...",
     "bg_image_clear": "Limpiar",
+    "bg_equirect_auto_rotation": "Rotación automática:",
+    "bg_equirect_rotation": "Rotación:",
     "ppisp": "PPISP:",
     "pose_opt": "Refinamiento de poses:",
     "calibration_correction": "Corrección de calibración:",
@@ -3522,6 +3528,18 @@
     "training_session_not_ready": "La sesión de entrenamiento no está lista para reanudarse."
   },
   "align": {
+    "auto_level_label": "Nivelar automáticamente",
+    "auto_level": "Nivelar automáticamente: encuentra el suelo a partir de las superficies planas y las fotos, y muestra una vista previa.",
+    "auto_level_next": "¿Suelo incorrecto? Prueba la siguiente dirección.",
+    "auto_level_found": "Suelo encontrado. Compruébalo y aplica.",
+    "auto_level_uncertain": "Mejor estimación. Comprueba que el suelo esté abajo antes de aplicar.",
+    "auto_level_photos_disagree": "Algunas fotos están al revés respecto a las demás; el cálculo de las cámaras puede ser erróneo.",
+    "auto_level_original": "Escena original. Activa «Vista previa de alineación» para ver el resultado nivelado.",
+    "auto_level_help": "Pulsa Nivelar automáticamente otra vez para probar otra dirección. Aplicar conserva el resultado. {0}: restaurar el original.",
+    "auto_level_no_height": "No hay una superficie de suelo clara: la altura no cambia.",
+    "auto_level_direction": "Dirección {0} de {1}",
+    "auto_level_failed": "No hay suficientes puntos o fotos para encontrar el suelo.",
+    "auto_level_moved": "La selección se ha movido. Vuelve a nivelar automáticamente.",
     "pair_recover_help": "{0}: restaura los puntos anteriores.",
     "pair_edit_help": "Arrastra un punto para moverlo. {0}: elimina la pareja seleccionada. {1}: deshaz el último cambio. {2}: sal sin aplicar.",
     "history_unavailable": "Finaliza la alineación de modelos antes de cambiar el historial de la escena.",

@@ -14,8 +14,8 @@
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/signed_evidence.cuh"
-#include "native_projection.cuh"
 #include "rasterization_config.h"
+#include "rolling_shutter.cuh"
 #include "sh_rest_bounds.cuh"
 #include "utils.h"
 #include "warp_gradient_reduce.cuh"
@@ -703,6 +703,165 @@ namespace fast_lfs::rasterization::kernels::backward {
         return out;
     }
 
+    // The pose sees colour, covariance, and (unless value-only) external plane and normal
+    // derivatives. The caller adds the SH term separately in the split sparse pass.
+    template <typename... Lens>
+    __device__ __forceinline__ void camera_gradient(
+        float (&camera_grad)[15], const bool value_only, const float3 mean3d, const float3 cam_position,
+        const float3 dL_dmean3d_from_color, const float3 dL_dmean3d_cam, const float3 dL_djw_r1,
+        const float3 dL_djw_r2, const DepthPlaneBackwardOut& depth_plane_bwd, const NativePlaneBackward& native_plane,
+        const float3* grad_normal, const uint work_idx, const mat3x3& rotation, const float3 variance,
+        const GradGeom& gg, const float a, const float b, const float c, const float determinant_safe,
+        const float3 jwc_r1, const float3 jwc_r2, const EwaJacobian& jac, const native::Projection<float>& projection,
+        const float fx, const float fy, const float x, const float y, const float inv_depth,
+        const float clip_left, const float clip_right, const float clip_top, const float clip_bottom,
+        const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3, const Lens&... lens) {
+        constexpr bool NATIVE = native_lens_v<Lens...>;
+        float3 dL_dmean3d_cam_pose = dL_dmean3d_cam;
+        float3 dL_djw_r1_pose = dL_djw_r1;
+        float3 dL_djw_r2_pose = dL_djw_r2;
+        float3 dL_dn_pose{};
+        float3 normal_world{};
+        if (grad_normal && !value_only) {
+            dL_dn_pose = grad_normal[work_idx];
+            const float3 axis = variance.x <= variance.y && variance.x <= variance.z
+                                    ? make_float3(rotation.m11, rotation.m21, rotation.m31)
+                                : variance.y <= variance.z
+                                    ? make_float3(rotation.m12, rotation.m22, rotation.m32)
+                                    : make_float3(rotation.m13, rotation.m23, rotation.m33);
+            normal_world = dot(axis, mean3d - cam_position) > 0.f ? -1.f * axis : axis;
+        }
+        float3 dL_dW0_plane = depth_plane_bwd.dL_dW0;
+        float3 dL_dW1_plane = depth_plane_bwd.dL_dW1;
+        float3 dL_dcam_plane = depth_plane_bwd.dL_dmean3d;
+        if (value_only) {
+            const float3 conic_pose = make_float3(gg.conic_x, gg.conic_y, gg.conic_z);
+            const float2 raw_grad_mean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
+            float3 cov2d_pose;
+            if constexpr (NATIVE)
+                cov2d_pose = native::inverse_covariance_grad(a, b, c, determinant_safe, conic_pose);
+            else {
+                const float determinant_rcp = 1.f / determinant_safe;
+                const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
+                const float aa = a * a, bb = b * b, cc = c * c;
+                const float ac = a * c, ab = a * b, bc = b * c;
+                cov2d_pose = determinant_rcp_sq * make_float3(
+                                                      2.0f * bc * conic_pose.y - cc * conic_pose.x - bb * conic_pose.z,
+                                                      bc * conic_pose.x - (ac + bb) * conic_pose.y + ab * conic_pose.z,
+                                                      2.0f * ab * conic_pose.y - bb * conic_pose.x - aa * conic_pose.z);
+            }
+            dL_djw_r1_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.x, cov2d_pose.y);
+            dL_djw_r2_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.y, cov2d_pose.z);
+            if constexpr (NATIVE) {
+                dL_dmean3d_cam_pose = native::mean3d_cam_grad(lens..., projection, fx, fy, raw_grad_mean2d,
+                                                              0.f, dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
+            } else {
+                dL_dmean3d_cam_pose = ewa_mean3d_cam_gradient(
+                    jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, raw_grad_mean2d, 0.0f,
+                    dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
+            }
+            dL_dW0_plane = make_float3(0.0f);
+            dL_dW1_plane = make_float3(0.0f);
+            dL_dcam_plane = make_float3(0.0f);
+        }
+        float3 dL_dW0, dL_dW1, dL_dW2;
+        if constexpr (NATIVE) {
+            const auto row = [&](int i, float gp, float gn, float3 plane) {
+                return gp * mean3d + projection.j[i] * dL_djw_r1_pose + projection.j[i + 3] * dL_djw_r2_pose +
+                       gn * normal_world + plane;
+            };
+            dL_dW0 = row(0, dL_dmean3d_cam_pose.x, dL_dn_pose.x, dL_dW0_plane);
+            dL_dW1 = row(1, dL_dmean3d_cam_pose.y, dL_dn_pose.y, dL_dW1_plane);
+            dL_dW2 = row(2, dL_dmean3d_cam_pose.z, dL_dn_pose.z,
+                         value_only ? make_float3(0.f) : native_plane.dL_dW2);
+        } else {
+            dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + jac.j11 * dL_djw_r1_pose + dL_dn_pose.x * normal_world + dL_dW0_plane;
+            dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + jac.j22 * dL_djw_r2_pose + dL_dn_pose.y * normal_world + dL_dW1_plane;
+            dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + jac.j13 * dL_djw_r1_pose + jac.j23 * dL_djw_r2_pose +
+                     dL_dn_pose.z * normal_world;
+        }
+        const float3 dL_dcam_sum = dL_dmean3d_from_color + dL_dcam_plane;
+        const float3 dL_dcam_total = make_float3(-dL_dcam_sum.x, -dL_dcam_sum.y, -dL_dcam_sum.z);
+        const float values[15] = {
+            dL_dW0.x, dL_dW0.y, dL_dW0.z, dL_dmean3d_cam_pose.x,
+            dL_dW1.x, dL_dW1.y, dL_dW1.z, dL_dmean3d_cam_pose.y,
+            dL_dW2.x, dL_dW2.y, dL_dW2.z, dL_dmean3d_cam_pose.z,
+            dL_dcam_total.x, dL_dcam_total.y, dL_dcam_total.z};
+#pragma unroll
+        for (int i = 0; i < 15; ++i)
+            camera_grad[i] = !isfinite(values[i]) ? 0.f : values[i];
+    }
+
+    // Depth coherence is a Gaussian prior. External depth arrives via the plane adjoint.
+    template <typename... Lens>
+    __device__ __forceinline__ void add_depth_coherence(
+        float3& grad, const float* coherence, const uint work_idx,
+        const native::Projection<float>& projection, const Lens&... lens) {
+        if (!coherence)
+            return;
+        const float g = coherence[work_idx];
+        if constexpr (native_lens_v<Lens...>) {
+            if ((... && (lens.kind == ProjectionKind::Fisheye))) {
+                grad += g * make_float3(projection.ux, projection.uy, projection.uz);
+                return;
+            }
+        }
+        grad.z += g;
+    }
+
+    __device__ __forceinline__ void add_rolling_depth_coherence(
+        float3& mean_world, const float* coherence, const uint work_idx,
+        const rolling::Projection& rs, const RollingLens& lens) {
+        if (!coherence)
+            return;
+        const float g = coherence[work_idx];
+        const float3 g_cam = (lens.kind == ProjectionKind::Fisheye)
+                                 ? (g * make_float3(rs.p.ux, rs.p.uy, rs.p.uz))
+                                 : make_float3(0.0f, 0.0f, g);
+        const auto q = rolling::vec(g_cam);
+        const auto bk = rs.b.x * rs.k0 + rs.b.y * rs.k1;
+        mean_world += rs.world_row(q + glm::dot(q, rs.velocity) * bk);
+    }
+
+    __device__ __forceinline__ void accumulate_camera_gradient(
+        float (&camera_grad)[15], float4* grad_w2c, float3* grad_cam_position) {
+        lfs::core::warp_ops::block_reduce_sum_n(camera_grad);
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int i = 0; i < 15; ++i) {
+                float* out = i < 12 ? reinterpret_cast<float*>(grad_w2c) + i
+                                    : reinterpret_cast<float*>(grad_cam_position) + (i - 12);
+                if (isfinite(camera_grad[i]) && camera_grad[i] != 0.f)
+                    atomicAdd(out, camera_grad[i]);
+            }
+        }
+    }
+
+    // Both preprocessors use the same full VJP for geometry. In value-only
+    // mode replay just the photometric terms for the separate camera outputs.
+    template <bool CameraGrad>
+    __device__ inline rolling::Gradient rolling_gradients(
+        const RollingLens& lens, const rolling::Projection& rs, const float4* mid, float3 mean,
+        float fx, float fy, float2 guv, float depth, float3 g0, float3 g1, float3 color,
+        const NativePlaneBackward& plane, float3 gn, float3 normal, bool value_only,
+        const GradGeom& gg, float3 cov2d, float det, float3 jwc0, float3 jwc1) {
+        auto result = rolling::backward_rolling_shutter_projection<CameraGrad>(
+            lens, rs, mid, mean, fx, fy, guv, depth, g0, g1, color, plane, gn, normal);
+        if constexpr (CameraGrad) {
+            if (value_only) {
+                const float3 cov = native::inverse_covariance_grad(
+                    cov2d.x, cov2d.y, cov2d.z, det, make_float3(gg.conic_x, gg.conic_y, gg.conic_z));
+                const auto photo = rolling::backward_rolling_shutter_projection<true>(
+                    lens, rs, mid, mean, fx, fy, make_float2(gg.mean2d_x, gg.mean2d_y), 0.f,
+                    jw_row_gradient(jwc0, jwc1, cov.x, cov.y), jw_row_gradient(jwc0, jwc1, cov.y, cov.z),
+                    color, NativePlaneBackward{}, {}, {});
+#pragma unroll
+                for (int i = 0; i < 15; ++i)
+                    result.camera[i] = photo.camera[i];
+            }
+        }
+        return result;
+    }
     // minBlocks=3 budgets registers so shN Adam no longer lives across
     // the geometry backward (sweep 2..4; 3 is the measured default).
     // CAMERA_GRAD: adds the camera gradient to grad_w2c and grad_cam_position (FastGSFusedExtraGradients).
@@ -942,6 +1101,13 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         }
 
+        constexpr bool ROLLING = (std::is_same_v<RollingLens, NativeLensArg> || ...);
+        float3 center = cam_position[0];
+        if constexpr (ROLLING) {
+            if (contributed)
+                center = make_float3((lens.frame.samples[work_idx], ...));
+        }
+
         // Compute SH backward gradients before entering the geometry path.
         bool skip_shape_reg = false;
         if constexpr (!DISABLED_FEATURES)
@@ -962,7 +1128,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float3 mean3d = means[primitive_idx];
             dL_dmean3d_from_color = convert_sh_to_color_backward_grads_from_color<ACTIVE_SH_BASES>(
                 sh_coefficients_rest, image_grad,
-                mean3d, cam_position[0],
+                mean3d, center,
                 primitive_idx,
                 sh_layout_slots,
                 sh0_grads,
@@ -1006,7 +1172,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         adam_step_row<3, false>(sh0_grads, fused_adam.sh0, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         if constexpr (ACTIVE_SH_BASES > 1) {
             const float3 sh_mean = contributed ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
-            const float3 sh_cam = contributed ? cam_position[0] : make_float3(0.0f, 0.0f, 0.0f);
+            const float3 sh_cam = contributed ? center : make_float3(0.0f, 0.0f, 0.0f);
             const float3 sh_gc = contributed ? image_grad : make_float3(0.0f, 0.0f, 0.0f);
             apply_shN_grads_packed<ACTIVE_SH_BASES, !DISABLED_FEATURES>(
                 fused_adam, primitive_idx, sh_layout_slots,
@@ -1021,13 +1187,17 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (contributed) {
             const float3 mean3d = means[primitive_idx];
 
-            const float4 w2c_r3 = w2c[2];
+            [[maybe_unused]] rolling::Projection rs{};
+            if constexpr (ROLLING)
+                rs = rolling::solve_rolling_shutter_projection<true>(
+                    mean3d, lens..., fx, fy, cx, cy, (lens.frame.samples[work_idx].w, ...));
+            const float4 w2c_r3 = ROLLING ? rs.pose.row(2) : w2c[2];
             const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
             const float depth_safe = fmaxf(depth, 1e-4f);
             const float inv_depth = 1.0f / depth_safe;
-            const float4 w2c_r1 = w2c[0];
+            const float4 w2c_r1 = ROLLING ? rs.pose.row(0) : w2c[0];
             const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
-            const float4 w2c_r2 = w2c[1];
+            const float4 w2c_r2 = ROLLING ? rs.pose.row(1) : w2c[1];
             const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
 
             // compute 3d covariance from raw scale and rotation
@@ -1070,7 +1240,11 @@ namespace fast_lfs::rasterization::kernels::backward {
             EwaJacobian jac = ewa_jacobian(
                 x, y, inv_depth, fx, fy, clip_left, clip_right, clip_top, clip_bottom, w2c_r1, w2c_r2, w2c_r3);
             [[maybe_unused]] native::Projection<float> projection;
-            if constexpr (NATIVE) {
+            if constexpr (ROLLING) {
+                projection = rs.p;
+                jac.jw_r1 = rs.world_row(rs.k0);
+                jac.jw_r2 = rs.world_row(rs.k1);
+            } else if constexpr (NATIVE) {
                 projection = native::project<float>(
                     lens..., fx, fy, 0.0f, 0.0f,
                     w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
@@ -1108,13 +1282,13 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if constexpr (CAMERA_GRAD) {
                         depth_plane_bwd = accumulate_depth_plane_backward(
                             grad_depth_plane[work_idx], surface_depth, depth_safe,
-                            mean3d, cam_position[0],
+                            mean3d, center,
                             w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
                             pattrs.conic_opacity, kernel_size);
                     } else {
                         depth_plane_bwd = accumulate_depth_plane_backward_noinline(
                             grad_depth_plane[work_idx], surface_depth, depth_safe,
-                            mean3d, cam_position[0],
+                            mean3d, center,
                             w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
                             pattrs.conic_opacity, kernel_size);
                     }
@@ -1124,7 +1298,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             if constexpr (NATIVE) {
                 if (grad_depth_plane)
                     native_plane = native_plane_backward(
-                        lens..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - cam_position[0],
+                        lens..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - center,
                         w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance, make_float3(a, b, c),
                         pattrs.conic_opacity, kernel_size);
                 depth_plane_bwd = native_plane;
@@ -1162,7 +1336,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     primitive_idx < static_cast<uint>(fused_adam.signed_evidence_n)) {
                     int obs_bucket = fused_adam.signed_evidence_observer_bucket;
                     if (obs_bucket < 0) {
-                        const float3 obs_cam = cam_position[0];
+                        const float3 obs_cam = center;
                         const float obs_inv_cell =
                             (fused_adam.signed_evidence_inv_cell > 0.0f)
                                 ? fused_adam.signed_evidence_inv_cell
@@ -1210,7 +1384,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 fused_adam.sky_mask_x_offset, fused_adam.sky_mask_y_offset,
                                 projected_geometry[work_idx].mean2d,
                                 s_sky_coeffs, fused_adam.sky_sh_degree,
-                                mean3d, cam_position[0],
+                                mean3d, center,
                                 make_float3(fused_adam.sky_up_x, fused_adam.sky_up_y, fused_adam.sky_up_z),
                                 make_float3(pattrs.color_depth),
                                 op,
@@ -1239,15 +1413,25 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             const float2 raw_grad_mean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
             const float2 dL_dmean2d = raw_grad_mean2d + depth_plane_bwd.dL_dmean2d;
-            const float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
+            const float dL_ddepth = depth_plane_bwd.dL_ddepth;
             float3 dL_dmean3d_cam = ewa_mean3d_cam_gradient(
                 jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, dL_dmean2d, dL_ddepth,
                 dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
-            if constexpr (NATIVE)
+            if constexpr (NATIVE && !ROLLING)
                 dL_dmean3d_cam = native::mean3d_cam_grad(lens..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                          dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
                                                          native_plane.jac0, native_plane.jac1) +
                                  native_plane.ray_grad;
+
+            if constexpr (CAMERA_GRAD && !ROLLING) {
+                camera_gradient(camera_grad, fused_adam.value_only_geometry_grad, mean3d, cam_position[0],
+                                dL_dmean3d_from_color, dL_dmean3d_cam, dL_djw_r1, dL_djw_r2,
+                                depth_plane_bwd, native_plane, grad_normal, work_idx, rotation, variance,
+                                gg, a, b, c, determinant_safe, jwc_r1, jwc_r2, jac, projection, fx, fy,
+                                x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom,
+                                w2c_r1, w2c_r2, w2c_r3, lens...);
+            }
+            add_depth_coherence(dL_dmean3d_cam, grad_depth, work_idx, projection, lens...);
 
             // Combine the splatting gradient with the saved SH color gradient.
             const float3 dL_dmean3d_from_splatting = make_float3(
@@ -1308,7 +1492,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const float3 axis_dir = axis == 0   ? make_float3(rotation.m11, rotation.m21, rotation.m31)
                                         : axis == 1 ? make_float3(rotation.m12, rotation.m22, rotation.m32)
                                                     : make_float3(rotation.m13, rotation.m23, rotation.m33);
-                const float sign = dot(axis_dir, mean3d - cam_position[0]) > 0.0f ? -1.0f : 1.0f;
+                const float sign = dot(axis_dir, mean3d - center) > 0.0f ? -1.0f : 1.0f;
                 normal_world = sign * axis_dir;
                 const float3 dL_daxis = sign * g_world;
                 if (axis == 0) {
@@ -1326,70 +1510,22 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
             }
 
-            if constexpr (CAMERA_GRAD) {
-                // Through the camera-space centre W x + b, the covariance (J W) Sigma (J W)^T with J held (its
-                // dependence on the centre is in dL_dmean3d_cam) and the normal. The position enters both colour and plane.
-                // Under value_only_geometry_grad, keep external depth/normal/depth-plane gradients off the camera pose.
-                float3 dL_dmean3d_cam_pose = dL_dmean3d_cam;
-                float3 dL_djw_r1_pose = dL_djw_r1;
-                float3 dL_djw_r2_pose = dL_djw_r2;
-                float3 dL_dn_pose = dL_dnormal_cam;
-                float3 dL_dW0_plane = depth_plane_bwd.dL_dW0;
-                float3 dL_dW1_plane = depth_plane_bwd.dL_dW1;
-                float3 dL_dcam_plane = depth_plane_bwd.dL_dmean3d;
-                if (fused_adam.value_only_geometry_grad) {
-                    const float3 conic_pose = raw_grad_conic;
-                    float3 cov2d_pose;
-                    if constexpr (NATIVE)
-                        cov2d_pose = native::inverse_covariance_grad(a, b, c, determinant_safe, conic_pose);
-                    else
-                        cov2d_pose = determinant_rcp_sq * make_float3(
-                                                              2.0f * bc * conic_pose.y - cc * conic_pose.x - bb * conic_pose.z,
-                                                              bc * conic_pose.x - (ac + bb) * conic_pose.y + ab * conic_pose.z,
-                                                              2.0f * ab * conic_pose.y - bb * conic_pose.x - aa * conic_pose.z);
-                    dL_djw_r1_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.x, cov2d_pose.y);
-                    dL_djw_r2_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.y, cov2d_pose.z);
-                    if constexpr (NATIVE) {
-                        dL_dmean3d_cam_pose = native::mean3d_cam_grad(lens..., projection, fx, fy, raw_grad_mean2d,
-                                                                      0.f, dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
-                    } else {
-                        dL_dmean3d_cam_pose = ewa_mean3d_cam_gradient(
-                            jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, raw_grad_mean2d, 0.0f,
-                            dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
-                    }
-                    dL_dn_pose = make_float3(0.0f);
-                    dL_dW0_plane = make_float3(0.0f);
-                    dL_dW1_plane = make_float3(0.0f);
-                    dL_dcam_plane = make_float3(0.0f);
-                }
-                float3 dL_dW0, dL_dW1, dL_dW2;
-                if constexpr (NATIVE) {
-                    const auto row = [&](int i, float gp, float gn, float3 plane) {
-                        return gp * mean3d + projection.j[i] * dL_djw_r1_pose + projection.j[i + 3] * dL_djw_r2_pose +
-                               gn * normal_world + plane;
-                    };
-                    dL_dW0 = row(0, dL_dmean3d_cam_pose.x, dL_dn_pose.x, dL_dW0_plane);
-                    dL_dW1 = row(1, dL_dmean3d_cam_pose.y, dL_dn_pose.y, dL_dW1_plane);
-                    dL_dW2 = row(2, dL_dmean3d_cam_pose.z, dL_dn_pose.z,
-                                 fused_adam.value_only_geometry_grad ? make_float3(0.f) : native_plane.dL_dW2);
-                } else {
-                    dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + jac.j11 * dL_djw_r1_pose + dL_dn_pose.x * normal_world + dL_dW0_plane;
-                    dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + jac.j22 * dL_djw_r2_pose + dL_dn_pose.y * normal_world + dL_dW1_plane;
-                    dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + jac.j13 * dL_djw_r1_pose + jac.j23 * dL_djw_r2_pose +
-                             dL_dn_pose.z * normal_world;
-                }
-                const float3 dL_dcam_sum = dL_dmean3d_from_color + dL_dcam_plane;
-                const float3 dL_dcam_total = make_float3(-dL_dcam_sum.x, -dL_dcam_sum.y, -dL_dcam_sum.z);
-                const float values[15] = {
-                    dL_dW0.x, dL_dW0.y, dL_dW0.z, dL_dmean3d_cam_pose.x,
-                    dL_dW1.x, dL_dW1.y, dL_dW1.z, dL_dmean3d_cam_pose.y,
-                    dL_dW2.x, dL_dW2.y, dL_dW2.z, dL_dmean3d_cam_pose.z,
-                    dL_dcam_total.x, dL_dcam_total.y, dL_dcam_total.z};
+            if constexpr (ROLLING) {
+                auto result = rolling_gradients<CAMERA_GRAD>(
+                    lens..., rs, w2c, mean3d, fx, fy, dL_dmean2d, dL_ddepth, dL_djw_r1, dL_djw_r2,
+                    dL_dmean3d_from_color, native_plane, dL_dnormal_cam, normal_world,
+                    fused_adam.value_only_geometry_grad, gg, make_float3(a, b, c), determinant_safe, jwc_r1, jwc_r2);
+                add_rolling_depth_coherence(result.mean, grad_depth, work_idx, rs, lens...);
+                const float3 grad = clamp_grad3(result.mean);
+                mean_grads[0] = grad.x;
+                mean_grads[1] = grad.y;
+                mean_grads[2] = grad.z;
+                if constexpr (CAMERA_GRAD) {
 #pragma unroll
-                for (int i = 0; i < 15; ++i)
-                    camera_grad[i] = NATIVE && !isfinite(values[i]) ? 0.f : values[i];
+                    for (int i = 0; i < 15; ++i)
+                        camera_grad[i] = isfinite(result.camera[i]) ? result.camera[i] : 0.f;
+                }
             }
-
             const float dL_dqxx = -dL_drotation.m22 - dL_drotation.m33;
             const float dL_dqyy = -dL_drotation.m11 - dL_drotation.m33;
             const float dL_dqzz = -dL_drotation.m11 - dL_drotation.m22;
@@ -1409,24 +1545,8 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         } // contribution geometry
 
-        if constexpr (CAMERA_GRAD) {
-            lfs::core::warp_ops::block_reduce_sum_n(camera_grad);
-            if (threadIdx.x == 0) {
-                if constexpr (NATIVE) {
-#pragma unroll
-                    for (int i = 0; i < 15; ++i)
-                        if (!isfinite(camera_grad[i]))
-                            camera_grad[i] = 0.f;
-                }
-                float* w2c_out = reinterpret_cast<float*>(grad_w2c);
-#pragma unroll
-                for (int i = 0; i < 12; ++i)
-                    atomicAdd(w2c_out + i, camera_grad[i]);
-                atomicAdd(&grad_cam_position->x, camera_grad[12]);
-                atomicAdd(&grad_cam_position->y, camera_grad[13]);
-                atomicAdd(&grad_cam_position->z, camera_grad[14]);
-            }
-        }
+        if constexpr (CAMERA_GRAD)
+            accumulate_camera_gradient(camera_grad, grad_w2c, grad_cam_position);
 
         if (visible && densification_error != nullptr) {
             if (densification_weight != nullptr)
@@ -1445,8 +1565,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                     fused_adam.scaling.param != nullptr &&
                                                     fused_adam.rotation.param != nullptr &&
                                                     primitive_idx < static_cast<uint>(fused_adam.ray_depth_n);
+        // Zero active elements skip parameter writes but still decay and re-encode all three moments.
+        const uint mean_elements = !contributed && fused_adam.mrnf_fold.hold_invisible_means ? 0u : 3u;
         if constexpr (DISABLED_FEATURES) {
-            adam_step_row<3, false>(mean_grads, fused_adam.means, primitive_idx, 3,
+            adam_step_row<3, false>(mean_grads, fused_adam.means, primitive_idx, mean_elements,
                                     fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         } else {
             // Scale the applied mean step, not the raw gradient.
@@ -1476,7 +1598,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     primitive_idx, fused_adam.means.frozen_mask, fused_adam.means.frozen_mask_size,
                     fused_adam.means.frozen_lr_scale, fused_adam.means.crop_damping_mask,
                     fused_adam.means.crop_damping_mask_size, fused_adam.means.cropbox_lr_scale);
-                const float3 camera = cam_position[0];
+                const float3 camera = center;
                 const float camera_xyz[3] = {camera.x, camera.y, camera.z};
                 ray_depth = lfs::training::ray_depth::propose(
                     fused_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
@@ -1487,7 +1609,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         mean_step_ratio,
                     fused_adam.ray_depth_symmetric);
             }
-            adam_step_row<3, false>(mean_grads, means_p, primitive_idx, 3,
+            adam_step_row<3, false>(mean_grads, means_p, primitive_idx, mean_elements,
                                     fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         }
         adam_step_row<4, false>(rotation_grads, fused_adam.rotation, primitive_idx, 4, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
@@ -1516,7 +1638,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         adam_step_row<1, false>(opacity_grads, fused_adam.opacity, primitive_idx, 1, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         if constexpr (!DISABLED_FEATURES) {
             if (ray_depth_row) {
-                const float3 camera = cam_position[0];
+                const float3 camera = center;
                 const float camera_xyz[3] = {camera.x, camera.y, camera.z};
                 const auto* rd_clearance =
                     fused_adam.camera_clearance.num_spheres > 0 ? &fused_adam.camera_clearance : nullptr;
@@ -1526,10 +1648,13 @@ namespace fast_lfs::rasterization::kernels::backward {
                     camera_xyz, ray_depth.dt, ray_depth.bperp2 >= 0.0f, fused_adam.ray_depth_far_limit,
                     rd_clearance);
             }
-            if (in_range && fused_adam.lazy_last_step != nullptr && fused_adam.step_seed > 0u &&
-                primitive_idx < static_cast<uint>(fused_adam.lazy_last_step_n)) {
-                fused_adam.lazy_last_step[primitive_idx] = encode_lazy_step(fused_adam.step_seed);
-            }
+        }
+        if (in_range && fused_adam.enabled && fused_adam.step_seed > 0u) {
+            const auto step = encode_lazy_step(fused_adam.step_seed);
+            if (fused_adam.geom_last_step && primitive_idx < static_cast<uint>(fused_adam.geom_last_step_n))
+                fused_adam.geom_last_step[primitive_idx] = step;
+            if (fused_adam.lazy_last_step && primitive_idx < static_cast<uint>(fused_adam.lazy_last_step_n))
+                fused_adam.lazy_last_step[primitive_idx] = step;
         }
     }
 
@@ -2000,11 +2125,11 @@ namespace fast_lfs::rasterization::kernels::backward {
     // so every 32-splat SH tile is 100% warp-coalesced and block bounds live in CTA
     // shared memory. Inactive blocks exit on a single L1-cached byte read; active blocks
     // precompute a 256-entry SMEM LUT for inverse_sqrt_g2 (1 expf/thread vs 45/splat).
-    template <int ACTIVE_SH_BASES, bool UPDATE_SHN, bool VALUE_Q16, bool REPORT_REG_LOSS = false>
+    template <int ACTIVE_SH_BASES, bool UPDATE_SHN, bool VALUE_Q16, bool REPORT_REG_LOSS = false, class Camera>
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) preprocess_backward_sparse_sh_cu(
         const float3* __restrict__ means,
         const float4* sh_coefficients_rest,
-        const float3* __restrict__ cam_position,
+        const Camera* __restrict__ cam_position,
         const std::uint8_t* __restrict__ active_block_flag,
         const uint* __restrict__ active_block_ids,
         const uint* __restrict__ primitive_work_indices,
@@ -2012,6 +2137,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const ProjectedAttrs* __restrict__ projected_attrs,
         const GradColor* __restrict__ grad_color,
         float3* __restrict__ grad_color_mean_out,
+        float3* __restrict__ grad_cam_position,
         const uint n_primitives,
         const uint sh_layout_slots,
         const SparseShAdamArgs sh_adam,
@@ -2078,12 +2204,13 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         const uint active_mask = __ballot_sync(0xffffffffu, contributed);
         if constexpr (!UPDATE_SHN && !REPORT_REG_LOSS) {
-            if (active_mask == 0u)
+            if (active_mask == 0u && !grad_cam_position)
                 return;
         }
 
         float sh_rest_loss_local = 0.0f;
 
+        float3 dL_dmean3d_from_color{};
         if (active_mask != 0u && contributed) {
             const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
             const GradColor gc = grad_color[work_idx];
@@ -2103,7 +2230,11 @@ namespace fast_lfs::rasterization::kernels::backward {
                     (colour.z >= 0.0f || image_grad.z < 0.0f ? 4u : 0u);
             }
 
-            float3 dL_dmean3d_from_color;
+            float3 center;
+            if constexpr (std::is_same_v<Camera, float4>)
+                center = make_float3(cam_position[work_idx]);
+            else
+                center = cam_position[0];
             if constexpr (UPDATE_SHN) {
                 const uint32_t missed = lazy_missed_steps(
                     sh_adam.lazy_last_step, sh_adam.lazy_last_step_n, primitive_idx, sh_adam.current_step);
@@ -2111,7 +2242,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 s_lazy_aux[threadIdx.x] = make_float3(lazy.decay2_half, lazy.coast_sum, lazy.reg_sum);
                 dL_dmean3d_from_color =
                     shN_backward_and_adam_sparse<ACTIVE_SH_BASES, VALUE_Q16, REPORT_REG_LOSS>(
-                        sh_adam.shN, means[primitive_idx], cam_position[0],
+                        sh_adam.shN, means[primitive_idx], center,
                         primitive_idx, sh_layout_slots, image_grad,
                         colour_reg_mask, sh_adam.beta1, sh_adam.beta2, sh_adam.eps,
                         lazy.decay1, s_lazy_aux, s_meta, s_sqrt_g2_lut, s_over_state, sh_rest_loss_local);
@@ -2122,13 +2253,29 @@ namespace fast_lfs::rasterization::kernels::backward {
             } else {
                 float dummy_sh0[3];
                 dL_dmean3d_from_color = convert_sh_to_color_backward_grads_from_color<ACTIVE_SH_BASES>(
-                    sh_coefficients_rest, image_grad, means[primitive_idx], cam_position[0],
+                    sh_coefficients_rest, image_grad, means[primitive_idx], center,
                     primitive_idx, sh_layout_slots, dummy_sh0,
                     shN_value_bounds,
                     shN_value_bounds != nullptr ? shN_value_n_cells : 0u,
                     shN_value_bits == 16u ? 16u : 0u);
             }
             grad_color_mean_out[work_idx] = dL_dmean3d_from_color;
+        }
+
+        if (grad_cam_position) {
+            // SH uses normalize(mean - camera), so the two derivatives have opposite signs.
+            float center[3] = {-dL_dmean3d_from_color.x, -dL_dmean3d_from_color.y, -dL_dmean3d_from_color.z};
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+                if (!isfinite(center[i]))
+                    center[i] = 0.f;
+            lfs::core::warp_ops::block_reduce_sum_n(center);
+            if (threadIdx.x == 0) {
+#pragma unroll
+                for (int i = 0; i < 3; ++i)
+                    if (isfinite(center[i]) && center[i] != 0.f)
+                        atomicAdd(reinterpret_cast<float*>(grad_cam_position) + i, center[i]);
+            }
         }
 
         if constexpr (UPDATE_SHN) {
@@ -2397,7 +2544,7 @@ namespace fast_lfs::rasterization::kernels::backward {
     // Inactive blocks exit immediately via active_block_flag; contributing rows perform
     // closed-form lazy catch-up over missed steps before applying the current step gradient.
     template <bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, bool REPORT_REG_LOSS = false,
-              bool HAS_DEPTH_PLANE = false, typename... NativeLensArg>
+              bool HAS_DEPTH_PLANE = false, bool CAMERA_GRAD = false, typename... NativeLensArg>
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) preprocess_backward_sparse_geom_cu(
         const float3* means,
         const float3* raw_scales,
@@ -2418,6 +2565,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float3* __restrict__ grad_depth_plane,
         const float3* __restrict__ grad_normal,
         const float3* __restrict__ grad_mean3d_from_color_in,
+        float4* __restrict__ grad_w2c,
+        float3* __restrict__ grad_cam_position,
+        const bool value_only_geometry_grad,
         float* __restrict__ densification_weight,
         float* __restrict__ densification_error,
         const uint n_primitives,
@@ -2453,7 +2603,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const bool in_range = primitive_idx < n_primitives;
         const uint work_idx = in_range ? primitive_work_indices[primitive_idx] : 0xffffffffu;
         const bool visible = in_range && work_idx != 0xffffffffu;
-        if constexpr (!REPORT_REG_LOSS) {
+        if constexpr (!REPORT_REG_LOSS && !CAMERA_GRAD) {
             if (__ballot_sync(0xffffffffu, visible) == 0u)
                 return;
         }
@@ -2516,16 +2666,26 @@ namespace fast_lfs::rasterization::kernels::backward {
         const bool contributed =
             visible && (primitive_touched == nullptr || primitive_touched[work_idx] != 0u);
         const uint contrib_mask = __ballot_sync(0xffffffffu, contributed);
-        if constexpr (!REPORT_REG_LOSS) {
+        if constexpr (!REPORT_REG_LOSS && !CAMERA_GRAD) {
             if (contrib_mask == 0u)
                 return;
         }
 
+        // All warps take part in the pose reduction, including inactive and tail lanes.
+        [[maybe_unused]] float camera_grad[15] = {};
         float dc_loss_local = 0.0f;
         float scale_loss_local = 0.0f;
         float erank_loss_local = 0.0f;
 
+        constexpr bool ROLLING = (std::is_same_v<RollingLens, decltype(lens.calibration)> || ...);
+        [[maybe_unused]] rolling::Gradient rs_grad{};
         if (contrib_mask != 0u && contributed) {
+            [[maybe_unused]] float4 sample{};
+            float3 center = cam_position[0];
+            if constexpr (ROLLING) {
+                sample = (lens.calibration.frame.samples[work_idx], ...);
+                center = make_float3(sample);
+            }
             const uint32_t geom_missed = lazy_missed_steps(
                 geom_adam.geom_last_step, geom_adam.geom_last_step_n, primitive_idx, geom_adam.current_step);
             const LazyAdamFactors geom_lazy =
@@ -2544,7 +2704,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                                   geom_adam.sky_mask_x_offset, geom_adam.sky_mask_y_offset,
                                   projected_geometry[work_idx].mean2d,
                                   s_sky_coeffs, geom_adam.sky_sh_degree,
-                                  means[primitive_idx], cam_position[0],
+                                  means[primitive_idx], center,
                                   make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
                                   colour, raw_opacities[primitive_idx],
                                   make_float3(geom_adam.sky_cap_center_x, geom_adam.sky_cap_center_y, geom_adam.sky_cap_center_z),
@@ -2612,25 +2772,33 @@ namespace fast_lfs::rasterization::kernels::backward {
                     qxz - qry, qrx + qyz, 1.0f - (qxx + qyy)};
             }
 
+            [[maybe_unused]] rolling::Projection rs{};
+            if constexpr (ROLLING)
+                rs = rolling::solve_rolling_shutter_projection<true>(
+                    means[primitive_idx], lens.calibration..., fx, fy, 0.f, 0.f, sample.w);
             mat3x3_triu dL_dcov3d;
             float mean_grads[3];
             float op_grad = 0.0f;
             [[maybe_unused]] DepthPlaneBackwardOut depth_plane_bwd{};
             {
                 const float3 mean3d = means[primitive_idx];
-                const float4 w2c_r3 = w2c[2];
+                const float4 w2c_r3 = ROLLING ? rs.pose.row(2) : w2c[2];
                 const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
                 const float depth_safe = fmaxf(depth, 1e-4f);
                 const float inv_depth = 1.0f / depth_safe;
-                const float4 w2c_r1 = w2c[0];
+                const float4 w2c_r1 = ROLLING ? rs.pose.row(0) : w2c[0];
                 const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
-                const float4 w2c_r2 = w2c[1];
+                const float4 w2c_r2 = ROLLING ? rs.pose.row(1) : w2c[1];
                 const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
 
                 EwaJacobian jac = ewa_jacobian(
                     x, y, inv_depth, fx, fy, clip_left, clip_right, clip_top, clip_bottom, w2c_r1, w2c_r2, w2c_r3);
                 [[maybe_unused]] native::Projection<float> projection;
-                if constexpr (NATIVE) {
+                if constexpr (ROLLING) {
+                    projection = rs.p;
+                    jac.jw_r1 = rs.world_row(rs.k0);
+                    jac.jw_r2 = rs.world_row(rs.k1);
+                } else if constexpr (NATIVE) {
                     projection = native::project<float>(
                         lens.calibration..., fx, fy, 0.0f, 0.0f,
                         w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
@@ -2681,7 +2849,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         if (grad_depth_plane)
                             native_plane = native_plane_backward(
                                 lens.calibration..., projection, grad_depth_plane[work_idx], surface_depth,
-                                mean3d - cam_position[0], w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance,
+                                mean3d - center, w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance,
                                 make_float3(a, b, c), projected_attrs[work_idx].conic_opacity, kernel_size);
                     } else if (grad_depth_plane) {
                         native_plane.dL_ddepth = grad_depth_plane[work_idx].x;
@@ -2691,7 +2859,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if (grad_depth_plane != nullptr) {
                         depth_plane_bwd = accumulate_depth_plane_backward_noinline(
                             grad_depth_plane[work_idx], surface_depth, depth_safe,
-                            mean3d, cam_position[0],
+                            mean3d, center,
                             w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
                             projected_attrs[work_idx].conic_opacity, kernel_size);
                     }
@@ -2727,7 +2895,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         primitive_idx < static_cast<uint>(geom_adam.signed_evidence_n)) {
                         int obs_bucket = geom_adam.signed_evidence_observer_bucket;
                         if (obs_bucket < 0) {
-                            const float3 obs_cam = cam_position[0];
+                            const float3 obs_cam = center;
                             const float obs_inv_cell =
                                 (geom_adam.signed_evidence_inv_cell > 0.0f)
                                     ? geom_adam.signed_evidence_inv_cell
@@ -2764,7 +2932,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const float3 dL_djw_r2 = jw_row_gradient(jwc_r1, jwc_r2, dL_dcov2d.y, dL_dcov2d.z);
 
                 float2 dL_dmean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
-                float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f);
+                float dL_ddepth = 0.0f;
                 if constexpr (NATIVE || HAS_DEPTH_PLANE) {
                     dL_dmean2d += depth_plane_bwd.dL_dmean2d;
                     dL_ddepth += depth_plane_bwd.dL_ddepth;
@@ -2772,11 +2940,22 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float3 dL_dmean3d_cam = ewa_mean3d_cam_gradient(
                     jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, dL_dmean2d, dL_ddepth,
                     dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
-                if constexpr (NATIVE)
+                if constexpr (NATIVE && !ROLLING)
                     dL_dmean3d_cam = native::mean3d_cam_grad(lens.calibration..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                              dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
                                                              native_plane.jac0, native_plane.jac1) +
                                      native_plane.ray_grad;
+
+                if constexpr (CAMERA_GRAD && !ROLLING) {
+                    camera_gradient(camera_grad, value_only_geometry_grad, mean3d, cam_position[0],
+                                    make_float3(0.f), dL_dmean3d_cam, dL_djw_r1, dL_djw_r2,
+                                    depth_plane_bwd, native_plane, grad_normal, work_idx, rotation, variance,
+                                    gg, a, b, c, determinant_safe, jwc_r1, jwc_r2, jac, projection, fx, fy,
+                                    x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom,
+                                    w2c_r1, w2c_r2, w2c_r3, lens.calibration...);
+                }
+                if constexpr (!ROLLING)
+                    add_depth_coherence(dL_dmean3d_cam, grad_depth, work_idx, projection, lens.calibration...);
 
                 const float3 dL_dmean3d_from_splatting = make_float3(
                     w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
@@ -2787,6 +2966,26 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float3 mean_sum = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
                 if constexpr (NATIVE || HAS_DEPTH_PLANE)
                     mean_sum += depth_plane_bwd.dL_dmean3d;
+                if constexpr (ROLLING) {
+                    float3 gn{}, normal{};
+                    if (grad_normal) {
+                        gn = grad_normal[work_idx];
+                        normal = rolling::facing_normal(rotation, variance, mean3d - center);
+                    }
+                    const auto& calibration = (lens.calibration, ...);
+                    rs_grad = rolling_gradients<CAMERA_GRAD>(
+                        calibration, rs, w2c, mean3d, fx, fy, dL_dmean2d, dL_ddepth, dL_djw_r1, dL_djw_r2,
+                        dL_dmean3d_from_color, native_plane, gn, normal,
+                        value_only_geometry_grad, gg, make_float3(a, b, c),
+                        determinant_safe, jwc_r1, jwc_r2);
+                    mean_sum = rs_grad.mean;
+                    add_rolling_depth_coherence(mean_sum, grad_depth, work_idx, rs, calibration);
+                    if constexpr (CAMERA_GRAD) {
+#pragma unroll
+                        for (int i = 0; i < 15; ++i)
+                            camera_grad[i] = isfinite(rs_grad.camera[i]) ? rs_grad.camera[i] : 0.f;
+                    }
+                }
                 const float3 clamped_mean = clamp_grad3(mean_sum);
                 mean_grads[0] = clamped_mean.x;
                 mean_grads[1] = clamped_mean.y;
@@ -2829,7 +3028,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                     geom_adam.means.frozen_mask, geom_adam.means.frozen_mask_size, geom_adam.means.frozen_lr_scale,
                     geom_adam.means.crop_damping_mask, geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale,
                     geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
-                    cam_position[0], make_float3(mean_grads[0], mean_grads[1], mean_grads[2]),
+                    center, make_float3(mean_grads[0], mean_grads[1], mean_grads[2]),
                     mean_step_ratio, geom_adam.ray_depth_symmetric, primitive_idx);
                 mean_grads[0] = rd_out.mean_grads.x;
                 mean_grads[1] = rd_out.mean_grads.y;
@@ -2914,8 +3113,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                     const float3 axis_dir = axis == 0   ? make_float3(rotation.m11, rotation.m21, rotation.m31)
                                             : axis == 1 ? make_float3(rotation.m12, rotation.m22, rotation.m32)
                                                         : make_float3(rotation.m13, rotation.m23, rotation.m33);
-                    const float3 dL_daxis = compute_normal_axis_grad_noinline(
-                        grad_normal[work_idx], w2c, axis_dir, means[primitive_idx], cam_position[0]);
+                    float3 dL_daxis;
+                    if constexpr (ROLLING) {
+                        const float sign = dot(axis_dir, means[primitive_idx] - center) > 0.f ? -1.f : 1.f;
+                        dL_daxis = sign * rs.world_row(rolling::vec(grad_normal[work_idx]));
+                    } else {
+                        dL_daxis = compute_normal_axis_grad_noinline(
+                            grad_normal[work_idx], w2c, axis_dir, means[primitive_idx], center);
+                    }
                     if (axis == 0) {
                         dL_drotation.m11 += dL_daxis.x;
                         dL_drotation.m21 += dL_daxis.y;
@@ -2984,12 +3189,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                     geom_adam.camera_clearance.num_spheres > 0 ? &geom_adam.camera_clearance : nullptr;
                 ray_depth_commit_noinline(
                     geom_adam.ray_depth_state, geom_adam.means.param, geom_adam.scaling.param,
-                    geom_adam.ray_depth_far_limit, cam_position[0],
+                    geom_adam.ray_depth_far_limit, center,
                     ray_depth.dt, ray_depth.bperp2 >= 0.0f, rd_clearance, primitive_idx);
             }
             apply_mrnf_noise_fused(geom_adam.mrnf_noise, geom_adam.means.param, geom_adam.opacity.param, primitive_idx);
         }
 
+        if constexpr (CAMERA_GRAD)
+            accumulate_camera_gradient(camera_grad, grad_w2c, grad_cam_position);
         if constexpr (REPORT_REG_LOSS) {
             if (geom_adam.dc_reg_loss_out != nullptr) {
                 const float block_sum = lfs::core::warp_ops::block_reduce_sum(dc_loss_local);
@@ -3263,12 +3470,15 @@ namespace fast_lfs::rasterization::kernels::backward {
     // (refine, Morton reorder, evaluation, save).
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) flush_lazy_geom_cu(
         const uint n_primitives,
-        const SparseInvisGeomArgs geom) {
+        const SparseInvisGeomArgs geom, const bool before_step = false) {
         const uint primitive_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (primitive_idx >= n_primitives)
             return;
-        const uint32_t dt = lazy_flush_steps(
-            geom.geom_last_step, geom.geom_last_step_n, primitive_idx, geom.step_seed);
+        // A second backward at the same step must see zero debt, even across u16 wrap.
+        const uint32_t dt = before_step
+                                ? lazy_missed_steps(geom.geom_last_step, geom.geom_last_step_n, primitive_idx, geom.step_seed)
+                                : lazy_flush_steps(geom.geom_last_step, geom.geom_last_step_n, primitive_idx, geom.step_seed);
+        const uint target = geom.step_seed - static_cast<uint>(before_step);
         if (dt == 0u)
             return;
         const LazyAdamFactors lazy = compute_lazy_adam_factors(dt, geom.beta1, geom.beta2);
@@ -3277,15 +3487,15 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (geom.lazy_means) {
             adam_catchup_row_16_lazy<3, false>(
                 geom.means, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
-                lazy, dt, geom.step_seed, 0);
+                lazy, dt, target, 0);
         }
         adam_catchup_row_16_lazy<4, false>(
             geom.rotation, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
-            lazy, dt, geom.step_seed, 3);
+            lazy, dt, target, 3);
         adam_catchup_row_16_lazy<3, true>(
             geom.sh0, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
-            lazy, dt, geom.step_seed, 1, 0.5f / kSh0, dc_scale);
-        geom.geom_last_step[primitive_idx] = encode_lazy_step(geom.step_seed);
+            lazy, dt, target, 1, 0.5f / kSh0, dc_scale);
+        geom.geom_last_step[primitive_idx] = encode_lazy_step(target);
     }
 #endif
 
@@ -3294,13 +3504,14 @@ namespace fast_lfs::rasterization::kernels::backward {
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 3) flush_lazy_shN_cu(
         const uint n_primitives,
         const uint sh_layout_slots,
-        const SparseShAdamArgs sh_adam) {
+        const SparseShAdamArgs sh_adam, const bool before_step = false) {
         const uint primitive_idx = blockIdx.x * blockDim.x + threadIdx.x;
-        const bool in_range = primitive_idx < n_primitives;
-        const uint32_t dt =
-            in_range ? lazy_flush_steps(sh_adam.lazy_last_step, sh_adam.lazy_last_step_n,
-                                        primitive_idx, sh_adam.current_step)
-                     : 0u;
+        uint32_t dt = 0u;
+        if (primitive_idx < n_primitives) {
+            dt = before_step
+                     ? lazy_missed_steps(sh_adam.lazy_last_step, sh_adam.lazy_last_step_n, primitive_idx, sh_adam.current_step)
+                     : lazy_flush_steps(sh_adam.lazy_last_step, sh_adam.lazy_last_step_n, primitive_idx, sh_adam.current_step);
+        }
         if (__syncthreads_or(dt != 0u) == 0)
             return;
 
@@ -3329,7 +3540,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             sh_adam.sh_rest_reg_weight, sh_adam.sh_rest_band_weighted, sh_adam.eps, lazy, s_sqrt_g2_lut);
         if (sh_adam.lazy_last_step != nullptr && sh_adam.current_step > 0u &&
             primitive_idx < static_cast<uint>(sh_adam.lazy_last_step_n)) {
-            sh_adam.lazy_last_step[primitive_idx] = encode_lazy_step(sh_adam.current_step);
+            sh_adam.lazy_last_step[primitive_idx] = encode_lazy_step(sh_adam.current_step - static_cast<uint>(before_step));
         }
     }
 

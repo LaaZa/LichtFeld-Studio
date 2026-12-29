@@ -87,7 +87,7 @@ def test_sparsity_toggle_controls_popspa_rows_and_search(
         use_exposure_correction=False, ppisp_use_controller=False,
         use_bilateral_grid=False, strategy="mcmc", random=False,
         enable_sparsity=enabled, enable_eval=False, eval_mask="", undistort=False,
-        noise_infill_mesh="",
+        noise_infill_mesh="", bg_mode=SimpleNamespace(value=0), bg_equirect_auto_rotation=True,
     )
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     panel = module.TrainingPanel()
@@ -527,7 +527,7 @@ def test_failed_temporal_relock_shows_native_error_and_keeps_manual_state(
     assert not panel._step_scaling_auto_effective()
 
 
-def test_manual_iteration_edit_marks_native_static_override(
+def test_manual_iteration_edit_keeps_step_scaling_locked_and_scales_repeated_edits(
     training_panel_module, monkeypatch
 ):
     params = _ParamsStub()
@@ -537,14 +537,30 @@ def test_manual_iteration_edit_marks_native_static_override(
     panel = training_panel_module.TrainingPanel()
 
     assert panel._step_scaling_auto_effective()
-    assert panel._set_iterations(params, 50_000)
-    assert params.scaled_iteration_calls == [(50_000, True)]
+    assert panel._set_iterations(params, 90)
+    assert params.scaled_iteration_calls == [(90, True)]
     assert params.auto_schedule_static_manual_override
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
+
+    # Subsequent edits while the padlock remains locked must continue step-scaling.
+    assert panel._set_iterations(params, 60_000)
+    assert params.scaled_iteration_calls == [(90, True), (60_000, True)]
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
+
+    # Explicitly unlocking disables coupled step scaling until re-locked.
+    panel._on_step_scaling_lock_toggle()
+    assert params.lock_calls == [(False, False)]
     assert not panel._step_scaling_auto_effective()
     assert panel._step_scaling_lock_icon().endswith("/unlocked.png")
 
+    assert panel._set_iterations(params, 75_000)
+    assert params.iterations == 75_000
+    assert params.scaled_iteration_calls == [(90, True), (60_000, True)]
+
     panel._on_step_scaling_lock_toggle()
-    assert params.lock_calls == [(True, True)]
+    assert params.lock_calls == [(False, False), (True, True)]
     assert not params.auto_schedule_static_manual_override
     assert panel._step_scaling_auto_effective()
     assert panel._step_scaling_lock_icon().endswith("/locked.png")
@@ -3600,6 +3616,34 @@ def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
     assert 'data-if="!pv_search_active && show_training_schedule"' in row
     assert row.index('<option value="fast"') < row.index('<option value="linear"')
     assert row.count("<option ") == 2
+
+
+@pytest.mark.parametrize("locked", [True, False])
+def test_lidar_schedule_stays_visible_across_profile_changes(training_panel_module, monkeypatch, locked):
+    module = training_panel_module
+    params = _ScheduleParams()
+    params.training_profile = "sfm"
+    params.auto_schedule_locked = locked
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+    model = _ModelStub()
+    panel._bind_visibility(model, lambda: params, lambda: None)
+    panel._bind_select_props(model, lambda: params, lambda: None)
+    get_schedule, set_schedule = model.bindings["training_schedule"]
+    set_profile = model.bindings["training_profile"][1]
+    set_profile("lidar")
+    assert params.training_profile == "lidar"
+    assert model.bindings["show_training_schedule"][0]()
+    assert get_schedule() == "fast"
+    set_schedule("linear")
+    set_profile("sfm")
+    assert get_schedule() == "linear"
+    set_profile("lidar")
+    assert get_schedule() == "linear"
+    assert panel._apply_reset("training_schedule", "fast")
+    assert params.applied == ["linear", "fast"]
+    assert params.auto_schedule_locked is locked
 
 
 def test_training_schedule_row_shows_only_where_both_schedules_apply(training_panel_module):

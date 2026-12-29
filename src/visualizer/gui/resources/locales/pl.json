@@ -842,6 +842,7 @@
     "options.bg.image": "Obraz",
     "options.bg.random": "Losowe",
     "options.bg.skybox": "Skysphere",
+    "options.bg.equirectangular": "Równoprostokątne",
     "button.clear": "Wyczyść",
     "button.switch_edit_mode": "Tryb Edycji",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "Niestandardowy obraz tla dla treningu. Używaj, gdy scena ma byc optymalizowana wzgledem znanej background plate.",
       "bg_image_browse": "Przeglądaj obraz tła",
       "bg_image_clear": "Wyczyść wybrany obraz tła",
+      "bg_equirect_auto_rotation": "Wyznacza obrót panoramy na początku treningu, porównując zamaskowane piksele tła zdjęć z panoramą. Wymaga masek; wyłącz, aby ustawić obrót ręcznie.",
+      "bg_equirect_rotation": "Obrót panoramy wokół osi pionowej w stopniach. Taki sam jak obrót otoczenia w widoku, więc widok pokazuje panoramę tam, gdzie używa jej trening.",
       "eval_mask": "Wybiera piksele do ewaluacji: siatkę, prostopadłościan, crop box, folder masek, zakres głębi, punkty lub splat. Trening się nie zmienia.",
       "eval_mask_report": "Zestaw pikseli, którego wyniki trafiają do metrics.csv, logu i tego panelu. Każdy oceniany zestaw ma własny wpis w per_image_metrics.json.",
       "eval_mask_report_mask": "Ocenia też piksele wewnątrz maski ewaluacji, z tego samego renderu.",
@@ -904,7 +907,8 @@
           "modulation": "Zmienia jednolite tlo RGB kolorami sinusoidalnymi. Używaj, gdy puste/przezroczyste obszary nie powinny trzymac sie jednej barwy, ale pelny szum bylby zbyt mocny.",
           "image": "Uzywa wybranego obrazu tla. Najlepsze, gdy trening ma pasowac do znanej background plate.",
           "random": "Generuje pikselowy szum RGB w kazdym kroku. Używaj, aby mocno zapobiec dopasowaniu przezroczystych obszarow do stalego tla.",
-          "skybox": "Uczy gładkiej skysphere na podstawie kierunku promieni za sceną. Użyj przy ujęciach plenerowych, aby niebo i dalekie tło były modelowane przez skysphere zamiast unoszących się splatów."
+          "skybox": "Uczy gładkiej skysphere na podstawie kierunku promieni za sceną. Użyj przy ujęciach plenerowych, aby niebo i dalekie tło były modelowane przez skysphere zamiast unoszących się splatów.",
+          "equirectangular": "Używa wybranego obrazu jako panoramy 2:1 za sceną, próbkowanej wzdłuż promienia kamery każdego piksela. Używaj, gdy prawdziwe otoczenie jest znane, np. skybox sceny syntetycznej, aby splaty nie musiały modelować tego, co widać przez okna."
         },
         "resize_factor": {
           "1": "Trenuj w oryginalnej rozdzielczości obrazu",
@@ -2277,6 +2281,8 @@
     "bg_image": "Obraz:",
     "bg_image_browse": "Przeglądaj...",
     "bg_image_clear": "Wyczyść",
+    "bg_equirect_auto_rotation": "Automatyczny obrót:",
+    "bg_equirect_rotation": "Obrót:",
     "ppisp": "PPISP:",
     "pose_opt": "Korekta pozycji kamer:",
     "calibration_correction": "Korekta kalibracji:",
@@ -3522,6 +3528,18 @@
     "training_session_not_ready": "Sesja treningowa nie jest gotowa do wznowienia."
   },
   "align": {
+    "auto_level_label": "Poziomuj automatycznie",
+    "auto_level": "Poziomuj automatycznie: znajduje podłogę na podstawie płaskich powierzchni i zdjęć, a potem pokazuje podgląd.",
+    "auto_level_next": "Zła podłoga? Wypróbuj następny kierunek.",
+    "auto_level_found": "Znaleziono podłogę. Sprawdź ją i zastosuj.",
+    "auto_level_uncertain": "Najlepsze przybliżenie. Przed zastosowaniem sprawdź, czy podłoga jest na dole.",
+    "auto_level_photos_disagree": "Niektóre zdjęcia są odwrócone względem pozostałych; obliczone położenia kamer mogą być błędne.",
+    "auto_level_original": "Oryginalna scena. Włącz „Podgląd wyrównania”, aby zobaczyć wypoziomowany wynik.",
+    "auto_level_help": "Kliknij ponownie Poziomuj automatycznie, aby wypróbować inny kierunek. Zastosuj zachowuje wynik. {0}: przywróć oryginał.",
+    "auto_level_no_height": "Brak wyraźnej powierzchni podłogi: wysokość pozostaje bez zmian.",
+    "auto_level_direction": "Kierunek {0} z {1}",
+    "auto_level_failed": "Za mało punktów lub zdjęć, aby znaleźć podłogę.",
+    "auto_level_moved": "Zaznaczenie zostało przesunięte. Uruchom poziomowanie ponownie.",
     "pair_recover_help": "{0}: przywróć poprzednie punkty.",
     "pair_edit_help": "Przeciągnij punkt, aby go przesunąć. {0}: usuń wybraną parę. {1}: cofnij ostatnią zmianę. {2}: wyjdź bez stosowania.",
     "history_unavailable": "Zakończ wyrównywanie modeli przed zmianą historii sceny.",

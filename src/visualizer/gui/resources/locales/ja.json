@@ -842,6 +842,7 @@
     "options.bg.image": "画像",
     "options.bg.random": "ランダム",
     "options.bg.skybox": "スカイスフィア",
+    "options.bg.equirectangular": "正距円筒",
     "button.clear": "クリア",
     "button.switch_edit_mode": "編集モード",
     "tooltip": {
@@ -855,6 +856,8 @@
       "bg_image_path": "training 用の custom background image です。既知の background plate に合わせて scene を最適化したい場合に使います。",
       "bg_image_browse": "背景画像を参照",
       "bg_image_clear": "選択した背景画像をクリア",
+      "bg_equirect_auto_rotation": "学習開始時に、写真のマスク外の背景ピクセルとパノラマを照合してパノラマの回転を求めます。マスクが必要です。手動で回転を設定する場合はオフにします。",
+      "bg_equirect_rotation": "上方向の軸まわりのパノラマの回転（度）。ビューポートの環境回転と同じで、学習が使う位置にビューポートでもパノラマが表示されます。",
       "eval_mask": "評価するピクセルを選択します: メッシュ、ボックス、crop box、マスクフォルダー、深度範囲、ポイント、またはスプラット。学習には影響しません。",
       "eval_mask_report": "metrics.csv、ログ、このパネルにスコアが出るピクセルセットです。評価した各セットは per_image_metrics.json に個別の項目を持ちます。",
       "eval_mask_report_mask": "同じレンダリングから、評価マスク内のピクセルも評価します。",
@@ -904,7 +907,8 @@
           "modulation": "sinusoidal colors で solid RGB background を training step ごとに変化させます。empty/transparent area が単一色に固定されるのを避けたいが、完全な noise は強すぎる場合に使います。",
           "image": "選択した background image を使います。known background plate に training を合わせたい場合に適しています。",
           "random": "各 step で pixel ごとの RGB noise background を生成します。transparent region が固定背景に fit するのを強く防ぎたい場合に使います。",
-          "skybox": "シーン背後の視線方向から滑らかなスカイスフィアを学習します。屋外撮影で使用すると、空や遠景が浮遊スプラットではなくスカイスフィアで表現されます。"
+          "skybox": "シーン背後の視線方向から滑らかなスカイスフィアを学習します。屋外撮影で使用すると、空や遠景が浮遊スプラットではなくスカイスフィアで表現されます。",
+          "equirectangular": "選択した画像を 2:1 のパノラマとしてシーンの背後に置き、各ピクセルのカメラ光線に沿ってサンプリングします。合成シーンのスカイボックスなど実際の環境が分かっている場合に使い、窓越しに見えるものを splat で表現しなくて済むようにします。"
         },
         "resize_factor": {
           "1": "元の画像解像度で学習",
@@ -2277,6 +2281,8 @@
     "bg_image": "画像:",
     "bg_image_browse": "参照...",
     "bg_image_clear": "クリア",
+    "bg_equirect_auto_rotation": "自動回転:",
+    "bg_equirect_rotation": "回転:",
     "ppisp": "PPISP:",
     "pose_opt": "姿勢の最適化:",
     "calibration_correction": "キャリブレーション補正:",
@@ -3522,6 +3528,18 @@
     "training_session_not_ready": "トレーニングセッションはまだ再開できません。"
   },
   "align": {
+    "auto_level_label": "自動水平補正",
+    "auto_level": "自動水平補正：平らな面と写真から床を見つけ、プレビューを表示します。",
+    "auto_level_next": "床が違いますか？次の方向を試します。",
+    "auto_level_found": "床が見つかりました。確認してから適用してください。",
+    "auto_level_uncertain": "最も可能性の高い推定です。適用する前に床が下にあることを確認してください。",
+    "auto_level_photos_disagree": "一部の写真が他の写真に対して上下逆です。カメラの推定が誤っている可能性があります。",
+    "auto_level_original": "元のシーンです。「位置合わせをプレビュー」をオンにすると水平補正後の結果が表示されます。",
+    "auto_level_help": "もう一度「自動水平補正」を押すと別の方向を試します。「適用」で結果を保持します。{0}：元に戻す。",
+    "auto_level_no_height": "はっきりした床面がないため、高さは変わりません。",
+    "auto_level_direction": "方向 {0} / {1}",
+    "auto_level_failed": "床を見つけるための点または写真が足りません。",
+    "auto_level_moved": "選択対象が移動しました。自動水平補正をもう一度実行してください。",
     "pair_recover_help": "{0}：前の点を復元。",
     "pair_edit_help": "点をドラッグして移動。{0}：選択したペアを削除。{1}：直前の編集を元に戻す。{2}：適用せず終了。",
     "history_unavailable": "シーンの履歴を変更する前にモデルの位置合わせを終了してください。",
