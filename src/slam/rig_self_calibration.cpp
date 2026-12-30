@@ -1367,8 +1367,12 @@ namespace lfs::slam {
                 problem.cameras[1].t_sr.setZero();
                 SelfCalibProblem ext_free = ext_prob;
                 ext_only.fix_extrinsic_translation = false;
+                ext_only.enforce_opposing_lens_halfspace = (ext_free.cameras[1].R_sr(2, 2) < -0.5);
                 (void)optimizeRigSelfCalibrationBA(ext_free, ext_only);
-                if (ext_free.cameras[1].t_sr.allFinite() &&
+                const bool ext_halfspace_ok =
+                    !ext_only.enforce_opposing_lens_halfspace ||
+                    (-(ext_free.cameras[1].R_sr.transpose() * ext_free.cameras[1].t_sr)).z() <= 1e-6;
+                if (ext_halfspace_ok && ext_free.cameras[1].t_sr.allFinite() &&
                     ext_free.cameras[1].t_sr.norm() <= max_physical_baseline) {
                     problem.cameras[1].R_sr = ext_free.cameras[1].R_sr;
                     problem.cameras[1].t_sr = ext_free.cameras[1].t_sr;
@@ -1650,6 +1654,7 @@ namespace lfs::slam {
             SelfCalibProblem free_prob = problem;
             auto free_opts = ba_opts;
             free_opts.fix_extrinsic_translation = false;
+            free_opts.enforce_opposing_lens_halfspace = (free_prob.cameras[1].R_sr(2, 2) < -0.5);
             free_opts.max_iterations = 25;
             const auto free_res = optimizeRigSelfCalibrationBA(free_prob, free_opts);
 
@@ -1657,7 +1662,10 @@ namespace lfs::slam {
             const double baseline_ratio = (median_depth > 1e-4) ? (raw_baseline / median_depth) : 0.0;
             eval.report.extrinsic_baseline_ratio = baseline_ratio;
 
-            bool keep_baseline = (baseline_ratio >= 0.003 && baseline_ratio <= 0.12 &&
+            const bool free_halfspace_ok =
+                !free_opts.enforce_opposing_lens_halfspace ||
+                (-(free_prob.cameras[1].R_sr.transpose() * free_prob.cameras[1].t_sr)).z() <= 1e-6;
+            bool keep_baseline = (free_halfspace_ok && baseline_ratio >= 0.003 && baseline_ratio <= 0.12 &&
                                   free_prob.cameras[1].t_sr.allFinite());
             if (keep_baseline) {
                 const double free_err = free_res.median_reproj_px[1];
@@ -2151,8 +2159,10 @@ namespace lfs::slam {
                         auto& b = blocks[n_blocks++];
                         b.offset = ext_offset;
                         b.dim = ext_dim;
-                        // Left perturbation on T_10: dp_1 = -[p_1]_x * omega + dt
-                        b.J.block<2, 3>(0, 0) = -J_ps * engine::skew(p_s);
+                        // Left perturbation on T_10: when ext_dim == 6, dp_1 = -[p_1]_x * omega + dt;
+                        // when ext_dim == 3, t_10 is held fixed so dp_1 = -[p_1 - t_10]_x * omega.
+                        const Eigen::Vector3d rotation_point = (ext_dim == 3) ? (p_s - cam.t_sr) : p_s;
+                        b.J.block<2, 3>(0, 0) = -J_ps * engine::skew(rotation_point);
                         if (ext_dim == 6)
                             b.J.block<2, 3>(0, 3) = J_ps;
                     }
@@ -2369,7 +2379,8 @@ namespace lfs::slam {
                         for (size_t a = 0; a < blocks.size(); ++a) {
                             const auto Ba = blocks[a].block.topRows(blocks[a].rows);
                             rhs.segment(blocks[a].col_offset, blocks[a].rows).noalias() -= Ba * Hinv_gp;
-                            const Eigen::Matrix<double, 8, 3> Ba_Hinv = Ba * H_pp_inv[j];
+                            Eigen::Matrix<double, 8, 3> Ba_Hinv = Eigen::Matrix<double, 8, 3>::Zero();
+                            Ba_Hinv.topRows(blocks[a].rows).noalias() = Ba * H_pp_inv[j];
                             S.block(blocks[a].col_offset, blocks[a].col_offset, blocks[a].rows, blocks[a].rows).noalias() -=
                                 Ba_Hinv.topRows(blocks[a].rows) * Ba.transpose();
                             for (size_t b = a + 1; b < blocks.size(); ++b) {
@@ -2411,6 +2422,20 @@ namespace lfs::slam {
                     cand_cams[1].R_sr = T_new.R;
                     if (ext_dim == 6) {
                         cand_cams[1].t_sr = T_new.t;
+                        if (opts.enforce_opposing_lens_halfspace && cand_cams[1].R_sr(2, 2) < -0.5) {
+                            Eigen::Vector3d c1_in_c0 = -(cand_cams[1].R_sr.transpose() * cand_cams[1].t_sr);
+                            if (opts.max_opposing_lateral_baseline > 0.0) {
+                                c1_in_c0.x() = std::clamp(c1_in_c0.x(), -opts.max_opposing_lateral_baseline,
+                                                          opts.max_opposing_lateral_baseline);
+                                c1_in_c0.y() = std::clamp(c1_in_c0.y(), -opts.max_opposing_lateral_baseline,
+                                                          opts.max_opposing_lateral_baseline);
+                            }
+                            const double min_z = (opts.max_opposing_axial_baseline > 0.0)
+                                                     ? -opts.max_opposing_axial_baseline
+                                                     : -std::numeric_limits<double>::infinity();
+                            c1_in_c0.z() = std::clamp(c1_in_c0.z(), min_z, 0.0);
+                            cand_cams[1].t_sr = -(cand_cams[1].R_sr * c1_in_c0);
+                        }
                         if (opts.max_extrinsic_trans_norm > 0.0) {
                             const double t_norm = cand_cams[1].t_sr.norm();
                             if (t_norm > opts.max_extrinsic_trans_norm)
@@ -2935,11 +2960,23 @@ namespace lfs::slam {
         opts.optimize_points = true;
         opts.max_iterations = 40;
         opts.huber_delta_px = 2.0;
+        const bool opposing_dual_fisheye = !fix_trans && cameras.cameras[1].R_sr(2, 2) < -0.5;
+        if (opposing_dual_fisheye) {
+            // Enforce physical back-to-back lens half-space independently of metric magnitude bounds
+            // so unlocked opposing dual-fisheye baselines never invert when intrinsics optimize or
+            // when metric scale is unavailable.
+            opts.enforce_opposing_lens_halfspace = true;
+        }
         if (bounded_metric_trans_polish) {
             opts.use_extrinsic_trans_prior = true;
-            opts.extrinsic_trans_prior = cameras.cameras[1].t_sr;
-            opts.extrinsic_trans_prior_sigma = Eigen::Vector3d(0.005, 0.005, 0.020) * metric_units_per_meter;
+            opts.extrinsic_trans_prior = opposing_dual_fisheye ? Eigen::Vector3d::Zero() : cameras.cameras[1].t_sr;
+            opts.extrinsic_trans_prior_sigma =
+                Eigen::Vector3d(0.005, 0.005, opposing_dual_fisheye ? 0.025 : 0.020) * metric_units_per_meter;
             opts.max_extrinsic_trans_norm = max_metric_baseline;
+            if (opposing_dual_fisheye) {
+                opts.max_opposing_axial_baseline = 0.060 * metric_units_per_meter;
+                opts.max_opposing_lateral_baseline = 0.015 * metric_units_per_meter;
+            }
         }
         if (factory_calibrated_priors) {
             // Preserve calibrated physical baseline t_sr and anchor R_sr + principal points tightly
@@ -2990,11 +3027,25 @@ namespace lfs::slam {
         eval_only.optimize_points = false;
         const auto before_res = optimizeRigSelfCalibrationBA(problem, eval_only);
 
-        // Prune gross outliers before refining calibration. When unlocking t_10 from zero on a
-        // metric dual-fisheye map, keep near-field overlap observations up to 10 px so ~3 cm
-        // lens separation parallax at 1-2 m survives into Pass 1 before Pass 2 tightens to 2.5 px.
+        if (opposing_dual_fisheye) {
+            // Project any already-inverted starting baseline back onto the physical half-space
+            // after measuring before_res on the original calibration.
+            Eigen::Vector3d c1_in_c0 = -(problem.cameras[1].R_sr.transpose() * problem.cameras[1].t_sr);
+            c1_in_c0.x() = std::clamp(c1_in_c0.x(), -opts.max_opposing_lateral_baseline,
+                                      opts.max_opposing_lateral_baseline);
+            c1_in_c0.y() = std::clamp(c1_in_c0.y(), -opts.max_opposing_lateral_baseline,
+                                      opts.max_opposing_lateral_baseline);
+            c1_in_c0.z() = std::clamp(c1_in_c0.z(), -opts.max_opposing_axial_baseline, 0.0);
+            problem.cameras[1].t_sr = -(problem.cameras[1].R_sr * c1_in_c0);
+        }
+
+        // Prune gross outliers before refining calibration. When unlocking t_10 from zero or
+        // clamping an inverted opposing dual-fisheye baseline on a metric map, keep near-field
+        // overlap observations up to 15 px so ~3-5 cm lens separation parallax at 1-2 m survives
+        // into Pass 1 before Pass 2 tightens to 2.5 px.
         {
-            const double pre_pass1_err_sq = (bounded_metric_trans_polish && concentric) ? 100.0 : 16.0;
+            const double pre_pass1_err_sq =
+                opposing_dual_fisheye ? 225.0 : ((bounded_metric_trans_polish && concentric) ? 100.0 : 16.0);
             std::vector<SelfCalibObservation> clean;
             clean.reserve(problem.observations.size());
             std::vector<int> cnt(problem.points_w.size(), 0);
@@ -3090,6 +3141,14 @@ namespace lfs::slam {
             return false;
         if (bounded_metric_trans_polish && problem.cameras[1].t_sr.norm() > max_metric_baseline + 1e-6)
             return false;
+        if (opts.enforce_opposing_lens_halfspace && problem.cameras[1].R_sr(2, 2) < -0.5) {
+            const Eigen::Vector3d c1_in_c0 = -(problem.cameras[1].R_sr.transpose() * problem.cameras[1].t_sr);
+            if (c1_in_c0.z() > 1e-5) {
+                LOG_INFO("Post-SLAM rig calibration polish rejected (non-physical opposing baseline z={:.4f})",
+                         c1_in_c0.z());
+                return false;
+            }
+        }
 
         const double before_med = 0.5 * (before_res.median_reproj_px[0] + before_res.median_reproj_px[1]);
         const double after_med = 0.5 * (after_res.median_reproj_px[0] + after_res.median_reproj_px[1]);

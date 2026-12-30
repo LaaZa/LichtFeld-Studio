@@ -9648,6 +9648,84 @@ TEST(RigSelfCalibration, MetricPolishRecoversZBaselineAndStaysBoundedUnderNoise)
             metric_map, est_user_rig, /*optimize_intrinsics=*/false, nullptr, {}, /*factory_calibrated_priors=*/false);
         EXPECT_EQ(est_user_rig.cameras[1].t_sr, locked_t);
     }
+
+    // 4. Fixed-translation extrinsic BA (ext_dim == 3) with nonzero t_10 recovers rotation accurately and preserves t_10.
+    {
+        SCOPED_TRACE("Fixed-translation extrinsic Jacobian and 3-row Schur blocks with nonzero t_10");
+        const Eigen::Vector3d nonzero_t(0.015, -0.010, -0.060);
+        const auto gt_rig = make_osmo_rig(nonzero_t);
+        SelfCalibProblem prob;
+        prob.cameras = gt_rig.cameras;
+        prob.cameras[1].R_sr =
+            orthonormalizeSO3(expSO3(Eigen::Vector3d(0.012, -0.009, 0.007)) * gt_rig.cameras[1].R_sr);
+        prob.cameras[1].t_sr = nonzero_t;
+        for (int i = 0; i < 12; ++i) {
+            const double s = double(i) / 11.0;
+            const Eigen::Vector3d C(0.4 * std::sin(2.5 * s), 0.2 * std::cos(2.0 * s), 4.0 * s);
+            const Eigen::Matrix3d R = expSO3(Eigen::Vector3d(0.06 * std::sin(2.0 * s), 0.18 * s, 0.05));
+            prob.poses_rw.push_back(SE3{R, -(R * C)});
+        }
+        for (int p = 0; p < 240; ++p) {
+            const double u = double(p);
+            const double ang = 2.0 * std::numbers::pi * std::fmod(u * 0.61803398875, 1.0);
+            const double rad = 1.2 + 2.2 * std::fmod(u * 0.38196601125 + 0.17, 1.0);
+            const double z = -0.5 + 5.0 * std::fmod(u * 0.75487766625 + 0.23, 1.0);
+            const Eigen::Vector3d X(rad * std::cos(ang), rad * std::sin(ang), z);
+            std::vector<SelfCalibObservation> pobs;
+            for (size_t i = 0; i < prob.poses_rw.size(); ++i) {
+                const Eigen::Vector3d p_rig = prob.poses_rw[i] * X;
+                for (unsigned s = 0; s < 2; ++s) {
+                    const Eigen::Vector3d p_s = gt_rig.cameras[s].R_sr * p_rig + gt_rig.cameras[s].t_sr;
+                    const auto uv = rig::project(gt_rig.cameras[s].calibration, p_s.normalized(),
+                                                 gt_rig.cameras[s].image, true);
+                    if (uv)
+                        pobs.push_back({int(i), -1, s, *uv, 1.0});
+                }
+            }
+            if (pobs.size() < 4)
+                continue;
+            const int pid = int(prob.points_w.size());
+            prob.points_w.push_back(X);
+            for (auto& o : pobs) {
+                o.point_index = pid;
+                prob.observations.push_back(o);
+            }
+        }
+        SelfCalibBaOptions ba_opts;
+        ba_opts.optimize_intrinsics = false;
+        ba_opts.optimize_extrinsics = true;
+        ba_opts.fix_extrinsic_translation = true;
+        ba_opts.optimize_poses = true;
+        ba_opts.optimize_points = true;
+        ba_opts.max_iterations = 25;
+        const auto res = optimizeRigSelfCalibrationBA(prob, ba_opts);
+        EXPECT_TRUE(res.converged || res.final_rmse_px < 1e-4);
+        EXPECT_LT(res.final_rmse_px, 1e-4);
+        EXPECT_EQ(prob.cameras[1].t_sr, nonzero_t);
+        const Eigen::Matrix3d dR = prob.cameras[1].R_sr * gt_rig.cameras[1].R_sr.transpose();
+        const double rot_err_rad = std::acos(std::clamp((dR.trace() - 1.0) * 0.5, -1.0, 1.0));
+        EXPECT_LT(rot_err_rad, 1e-4);
+    }
+
+    // 5. Opposing dual-fisheye metric polish enforces physical back-to-back half-space (c1_in_c0.z <= 0)
+    //    even when initialized from an inverted baseline (+4.7 cm) or corrupted observations.
+    {
+        SCOPED_TRACE("Opposing dual-fisheye half-space prevents inverted Z baseline");
+        const auto gt_rig = make_osmo_rig(Eigen::Vector3d(0.0, 0.0, -0.025));
+        SlamMap map;
+        build_map(map, gt_rig, /*metric_map=*/true, /*noise_sigma_px=*/0.12, 1.3, 4.2);
+
+        rig::RigFrontendOptions inverted_rig = gt_rig;
+        inverted_rig.cameras[1].t_sr = Eigen::Vector3d(0.002, -0.001, +0.047);
+        const bool ok = refineRigCalibrationFromSlamMap(
+            map, inverted_rig, /*optimize_intrinsics=*/false, nullptr, {}, /*factory_calibrated_priors=*/false);
+        ASSERT_TRUE(ok);
+        const Eigen::Vector3d c1_in_c0 = -(inverted_rig.cameras[1].R_sr.transpose() * inverted_rig.cameras[1].t_sr);
+        EXPECT_LE(c1_in_c0.z(), 1e-6);
+        EXPECT_NEAR(c1_in_c0.z(), -0.025, 0.005);
+        EXPECT_LE(std::abs(c1_in_c0.x()), 0.015 + 1e-6);
+        EXPECT_LE(std::abs(c1_in_c0.y()), 0.015 + 1e-6);
+    }
 }
 
 TEST(SubmapMerge, HeterogeneousRemapAndUnificationKeepObservationSensorsInSync) {
@@ -12331,6 +12409,232 @@ TEST(SubmapMerge, RobustAutoPinholeClusteringAbsorbsUnlockedOutliersAndSeparates
     }
 }
 
+TEST(EmbeddedGpsMotion, FlightScaleUsesClipTimeAndRejectsTurnsStopsAndSparseCoverage) {
+    RecordingMetadata metadata;
+    auto& track = metadata.flight_tracks.emplace_back();
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    // Clip-local t starts at 2.25 s. Speed = 2 + t, so the exact integrated
+    // distance is quadratic. Neither whole cues nor global timestamps suffice.
+    for (int i = 0; i <= 20; ++i)
+        track.push_back({double(i), {}, {}, 2.0 + i, 0.0});
+    for (int i = 0; i <= 16; ++i) {
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        const double t = 2.25 + i;
+        kf->timestamp = 200.0 + t;
+        kf->source_local_timestamp = t;
+        kf->pose_cw.t.x() = -(2.0 * t + 0.5 * t * t) / 4.0;
+    }
+    const auto scale = estimateFlightAlignment(map, camera, metadata, {});
+    ASSERT_TRUE(scale);
+    EXPECT_NEAR(scale->meters_per_unit, 4.0, 1e-10);
+    auto& mid = *map.getKeyframe(2);
+    mid.erased = true;
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
+    mid.erased = false;
+    mid.pose_cw.t.y() = 10.0;
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
+    mid.pose_cw.t.y() = 0.0;
+    track[3].horizontal_speed_mps = 0.0;
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
+    track[3].horizontal_speed_mps = 5.0;
+    map.getKeyframe(17)->source_local_timestamp += 3.0;
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
+}
+
+TEST(EmbeddedGpsMotion, ShortFlightSegmentMustConfirmAnIndependentlySupportedScale) {
+    RecordingMetadata metadata;
+    auto& track = metadata.flight_tracks.emplace_back();
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    for (int i = 0; i < 22; ++i) {
+        track.push_back({double(i), {}, {}, 5.0, 0.0});
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        kf->spanning_root = i < 17 ? 1 : 18;
+        kf->source_local_timestamp = i;
+        kf->pose_cw.t.x() = -double(i);
+    }
+    // Two straight windows alone cannot establish the scale after a reset.
+    auto estimate = [&] { return estimateFlightAlignment(map, camera, metadata, {}); };
+    EXPECT_FALSE(estimate());
+    auto link = [&](uint32_t a, uint32_t b, uint32_t count) {
+        map.getKeyframe(a)->covisibility[b] = count;
+        map.getKeyframe(b)->covisibility[a] = count;
+    };
+    link(18, 17, 24);
+    link(19, 17, 24);
+    link(19, 16, 1);
+    EXPECT_FALSE(estimate()); // One external view and a weak fallback edge.
+    link(19, 16, 24);
+    const auto scale = estimate();
+    ASSERT_TRUE(scale);
+    EXPECT_NEAR(scale->meters_per_unit, 5.0, 1e-10);
+    track[20].horizontal_speed_mps = 10.0;
+    EXPECT_FALSE(estimate()); // An inconsistent window vetoes the result.
+    track[20].horizontal_speed_mps = 5.0;
+    track[1].horizontal_speed_mps.reset();
+    EXPECT_FALSE(estimate()); // The short segment cannot supply a missing vote.
+    track[1].horizontal_speed_mps = 5.0;
+    for (int i = 22; i < 27; ++i) {
+        track.push_back({double(i), {}, {}, 5.0, 0.0});
+        auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+        kf->spanning_root = 23;
+        kf->source_local_timestamp = i;
+        kf->pose_cw.t.x() = -double(i);
+    }
+    link(23, 21, 24);
+    link(24, 22, 24);
+    EXPECT_FALSE(estimate()); // A chain of short segments is not independent support.
+    link(23, 16, 24);
+    link(24, 17, 24);
+    EXPECT_TRUE(estimate());
+}
+
+TEST(EmbeddedGpsMotion, FlightHeightNeedsConsistentIndependentThreeDimensionalTracks) {
+    RecordingMetadata metadata;
+    SlamMap map;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    const Eigen::Matrix3d rotation = Eigen::AngleAxisd(0.7, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    // Two helical climbs with different local altitude datums and origins.
+    for (uint32_t clip = 0; clip < 2; ++clip) {
+        auto& track = metadata.flight_tracks.emplace_back();
+        for (int i = 0; i <= 80; ++i) {
+            track.push_back({double(i), {}, 300.0 * clip + i, 1.2, 1.0});
+            auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+            kf->clip_id = clip;
+            kf->source_local_timestamp = i;
+            const Eigen::Vector3d center(12 * std::cos(i * 0.1) + 60 * clip, 12 * std::sin(i * 0.1), i);
+            kf->pose_cw.t = -rotation * center / 5.0;
+        }
+    }
+    const auto fit = estimateFlightAlignment(map, camera, metadata, {});
+    ASSERT_TRUE(fit);
+    EXPECT_NEAR(fit->meters_per_unit, 5.0, 0.02);
+    const auto& g = fit->gravity;
+    ASSERT_TRUE(g.available);
+    EXPECT_EQ(g.source, GravitySource::FlightHeight);
+    const glm::dvec3 down(0, std::sin(0.7), -std::cos(0.7));
+    EXPECT_LT(glm::length(g.down_map - down), 1e-6);
+    EXPECT_LT(glm::length(gravityOutputRotation(g, true) * down - glm::dvec3(0, 1, 0)), 1e-6);
+    EXPECT_EQ(gravityOutputRotation(g, false), glm::dmat3(1));
+
+    auto reject_height = [&](const RecordingMetadata& invalid) {
+        const auto result = estimateFlightAlignment(map, camera, invalid, {});
+        ASSERT_TRUE(result);
+        EXPECT_FALSE(result->gravity.available);
+    };
+    auto bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.relative_height_m = 0.0;
+    reject_height(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.front())
+        if (sample.time_s > 40.0)
+            sample.relative_height_m = 80.0 - sample.time_s;
+    reject_height(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.relative_height_m.reset();
+    reject_height(bad);
+    bad = metadata;
+    for (auto& track : bad.flight_tracks)
+        for (auto& sample : track)
+            sample.relative_height_m = -sample.time_s;
+    reject_height(bad); // A perfect inverted fit contradicts signed climb speed.
+    bad = metadata;
+    for (auto& track : bad.flight_tracks)
+        for (auto& sample : track)
+            sample.relative_height_m = sample.time_s + 0.85 * std::cos(0.65 * sample.time_s);
+    reject_height(bad); // Small relative to the climb, large on the weakest axis.
+    // A tilted plane can perfectly predict height but cannot determine up.
+    for (auto& [id, kf] : map.keyframes) {
+        const double t = kf->source_local_timestamp;
+        kf->pose_cw.t = -rotation * Eigen::Vector3d(1.2 * t, 3 * std::sin(0.1 * t), t) / 5.0;
+    }
+    reject_height(metadata);
+}
+
+TEST(EmbeddedGpsMotion, FlightSpeedSetsOneScaleForTheFinishedMapAndTrackedCameras) {
+    RecordingMetadata metadata;
+    const auto camera = CameraModel::fromMono(makePinhole());
+    SlamEngine engine(camera, EngineConfig{.deterministic_ordered_mapping = true}, {});
+    auto& map = engine.map();
+    for (uint32_t clip = 0; clip < 2; ++clip) {
+        auto& samples = metadata.flight_tracks.emplace_back();
+        for (int i = 0; i <= 12; ++i) {
+            // Same local times, different speeds. The distance from home is constant.
+            const double rate = clip == 0 ? 1.0 : 2.0;
+            samples.push_back({double(i), 50.0, {}, 3.0 * rate, -4.0 * rate});
+            auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+            kf->frame_id = 100 * clip + 2 * i;
+            kf->timestamp = 100.0 * clip + i;
+            kf->clip_id = clip;
+            kf->source_local_timestamp = i;
+            kf->pose_cw.t.x() = -(100.0 * clip + i * rate);
+            kf->map_units_per_meter = 0.2;
+            map.recordTrackedPose(kf->frame_id, kf->timestamp, kf->id, kf->pose_cw, i == 0, clip);
+            if (i < 12) {
+                auto mid = kf->pose_cw;
+                mid.t.x() -= 0.5 * rate;
+                mid.t.y() = 0.125;
+                map.recordTrackedPose(kf->frame_id + 1, kf->timestamp + 0.5, kf->id, mid, false, clip);
+            }
+        }
+    }
+    auto point = map.createLandmark({1, 2, 3}, 1, {});
+    auto before = map.resolveTrajectoryPoses();
+    const auto version = map.geometry_version;
+    auto reject = [&](const RecordingMetadata& invalid) {
+        EXPECT_FALSE(estimateFlightAlignment(map, camera, invalid, {}));
+        EXPECT_EQ(map.geometry_version, version);
+        EXPECT_DOUBLE_EQ(point->position.z(), 3);
+        EXPECT_DOUBLE_EQ(map.getKeyframe(2)->pose_cw.t.x(), -1);
+    };
+    reject({});
+    auto bad = metadata;
+    for (auto& sample : bad.flight_tracks.back())
+        sample.vertical_speed_mps = 0.0;
+    reject(bad); // Neither clip can impose its scale on the other.
+    bad = metadata;
+    bad.flight_tracks.back().erase(bad.flight_tracks.back().begin() + 2, bad.flight_tracks.back().end() - 2);
+    reject(bad);
+    bad = metadata;
+    bad.flight_tracks.front()[4].time_s = 3.0;
+    reject(bad);
+    bad = metadata;
+    for (auto& sample : bad.flight_tracks.front())
+        sample.horizontal_speed_mps.reset();
+    reject(bad);
+    std::stop_source stop;
+    stop.request_stop();
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, stop.get_token()));
+    EXPECT_FALSE(estimateFlightAlignment(map, CameraModel::fromRig({}), metadata, {}));
+    map.getKeyframe(1)->spanning_root = 9;
+    reject(metadata);
+    map.getKeyframe(1)->spanning_root = 1;
+    map.getKeyframe(1)->motion.position_enu = Eigen::Vector3d::Zero();
+    reject(metadata);
+    map.getKeyframe(1)->motion.position_enu.reset();
+
+    metadata.flight_tracks.front()[1].horizontal_speed_mps = 30.0; // Single outlier.
+    const auto scale = estimateFlightAlignment(map, camera, metadata, {});
+    ASSERT_TRUE(scale);
+    engine.rescaleWorld(scale->meters_per_unit);
+    EXPECT_EQ(map.geometry_version, version + 1);
+    EXPECT_TRUE(map.publication_reset);
+    EXPECT_DOUBLE_EQ(point->position.z(), 15);
+    EXPECT_DOUBLE_EQ(map.getKeyframe(2)->map_units_per_meter, 1);
+    const auto after = map.resolveTrajectoryPoses();
+    ASSERT_EQ(before.size(), after.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+        EXPECT_TRUE(after[i].t.isApprox(before[i].t * 5.0));
+        EXPECT_TRUE(after[i].R.isApprox(before[i].R));
+        EXPECT_TRUE(map.resolvePose(map.trajectory[i]).t.isApprox(after[i].t));
+    }
+    EXPECT_FALSE(estimateFlightAlignment(map, camera, metadata, {}));
+    EXPECT_EQ(map.geometry_version, version + 1);
+}
+
 TEST(EmbeddedGpsMotion, CaptureMotionParsesEnuInterpolatesAndSharesOriginAcrossClips) {
     constexpr double kLat0 = 10.0;
     constexpr double kLon0 = 20.0;
@@ -12601,12 +12905,21 @@ TEST(EmbeddedGpsMotion, SlamEngineRecoversGpsTimeOffsetAndRescalesToMetricMeters
     for (const auto& kf : kfs)
         map.updateCovisibility(kf->id);
 
+    // The tracker publishes the live camera separately from the map.
+    FrameData live;
+    live.frame_id = kfs.back()->frame_id;
+    live.timestamp = kfs.back()->timestamp;
+    live.pose_cw = scaled_poses.back();
+    (void)eng.processFrame(live);
+    ASSERT_TRUE(eng.currentFrame().pose_cw.t.isApprox(scaled_poses.back().t));
     (void)eng.finish();
 
     const auto& gps_rep = eng.lastGpsMetricReport();
     EXPECT_TRUE(gps_rep.valid);
     EXPECT_TRUE(gps_rep.rescaled);
     EXPECT_NEAR(gps_rep.time_offset_s, true_dt_shift, 0.10);
+    EXPECT_TRUE(eng.currentFrame().pose_cw.t.isApprox(scaled_poses.back().t * gps_rep.scale_applied));
+    EXPECT_TRUE(eng.currentFrame().pose_cw.R.isApprox(scaled_poses.back().R));
 
     double gt_chord = 0.0;
     double est_chord = 0.0;
@@ -16284,6 +16597,90 @@ TEST(SlamMapRefinement, PreservesVisuallyCorroboratedTurnAndDemotesAlternatingSp
     }
 }
 
+TEST(SlamMapRefinement, MonocularSpikeDecisionSurvivesChangeOfMapUnits) {
+    Calibration cal;
+    cal.model = Calibration::Model::Pinhole;
+    cal.width = 640;
+    cal.height = 480;
+    cal.fx = cal.fy = 500.0;
+    cal.cx = 320.0;
+    cal.cy = 240.0;
+    const auto camera = CameraModel::fromMono(cal);
+
+    enum class Motion {
+        Spike,
+        Alternating,
+        RealTurn,
+        TwoPlanes,
+        ForegroundLoss,
+    };
+    for (double scale : {1.0 / 64.0, 1.0, 64.0}) {
+        for (auto motion : {Motion::Spike, Motion::Alternating, Motion::RealTurn, Motion::TwoPlanes, Motion::ForegroundLoss}) {
+            SCOPED_TRACE(::testing::Message() << scale << " motion " << int(motion));
+            const bool alternating = motion == Motion::Alternating;
+            const bool real_turn = motion == Motion::RealTurn;
+            const bool two_planes = motion == Motion::TwoPlanes;
+            const bool foreground_loss = motion == Motion::ForegroundLoss;
+            SlamMap map;
+            uint32_t ref = 0;
+            for (int i = 0; i <= 16; ++i) {
+                const double t = i / 30.0;
+                // Keep all fits inside the upstream motion gate even without its
+                // absolute floor. This exercises the decision on refined poses.
+                const Eigen::Vector3d center = scale * Eigen::Vector3d(0.0016 * i, 0, 0);
+                SE3 pose(Eigen::Matrix3d::Identity(), -center);
+                std::vector<TrackedPoseAnchor> anchors;
+                if (std::abs(i - 8) > (alternating ? 1 : 0)) {
+                    auto kf = std::make_shared<Keyframe>();
+                    kf->frame_id = i;
+                    kf->timestamp = t;
+                    kf->pose_cw = pose;
+                    ref = map.addKeyframe(kf)->id;
+                } else {
+                    if (!alternating || i != 8)
+                        pose.t.y() -= scale * 0.016;
+                    // A small foreground cluster biases the fit. In the control the
+                    // background also sees the excursion, so it must be preserved.
+                    for (int k = 0; k < 60; ++k) {
+                        const bool near_point = k < 12;
+                        // On two planes the median gain is marginal. A closer
+                        // foreground makes the bracket lose 12 inliers.
+                        constexpr double depths[] = {4.0, 7.0, 10.0, 14.0, 20.0};
+                        const double z = near_point ? (foreground_loss ? 1.0 : depths[0]) : (two_planes ? 12.0 : depths[k / 12]);
+                        const Eigen::Vector3d x = center + scale * z * Eigen::Vector3d((k % 4 - 1.5) * 0.2, ((k / 4) % 3 - 1) * 0.2, 1.0);
+                        auto lm = map.createLandmark(x, ref, {});
+                        Eigen::Vector2d uv;
+                        const Eigen::Vector3d view = near_point || real_turn ? pose * x : Eigen::Vector3d(x - center);
+                        ASSERT_TRUE(camera.projectRig(0, view, uv, true));
+                        anchors.push_back({lm->id, float(uv.x()), float(uv.y()), 1.0f, 0});
+                    }
+                }
+                map.recordTrackedPose(i, t, ref, pose, false, 0, 0, nullptr, std::move(anchors));
+            }
+            const auto stats = map.refineTrajectoryAgainstMap(camera);
+            const bool keep = real_turn || two_planes || foreground_loss;
+            EXPECT_EQ(stats.bridged, keep ? 0u : (alternating ? 2u : 1u));
+            EXPECT_EQ(stats.refined, motion == Motion::Spike ? 0u : 1u);
+            EXPECT_EQ(stats.fallback, 0u);
+            for (size_t i = 7; i <= 9; ++i) {
+                const Eigen::Vector3d center = map.trajectory[i].cached_pose_cw.center() / scale;
+                if ((two_planes || foreground_loss) && i == 8)
+                    EXPECT_GT(center.y(), 0.01);
+                else
+                    EXPECT_NEAR(center.y(), real_turn && i == 8 ? 0.016 : 0.0, 1e-5);
+                const auto& record = map.trajectory[i];
+                for (const auto& anchor : record.anchors) {
+                    const auto lm = map.getLandmark(anchor.lm_id);
+                    ASSERT_TRUE(lm);
+                    Eigen::Vector2d projected;
+                    ASSERT_TRUE(camera.projectRig(0, record.cached_pose_cw * lm->position, projected, true));
+                    EXPECT_LT((projected - Eigen::Vector2d(anchor.u, anchor.v)).norm(), 2.45);
+                }
+            }
+        }
+    }
+}
+
 TEST(OptimizerLiveBudget, DenseLargeLiveGraphProgressesWithinShortBudget) {
     Calibration cal;
     cal.model = Calibration::Model::Pinhole;
@@ -17289,15 +17686,13 @@ TEST(HighResMonocularRefinement, CancellationDuringStage3ELeavesMapUntouched) {
     }
 }
 
-TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupport) {
+static void checkLocalizedHighResFailure(const bool disconnected) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
         GTEST_SKIP() << "CUDA device required";
 
-    // 30-KF arc where 29/30 KFs (~96.7%) agree with the tracking map while 1 KF (~3.3%) has an
-    // off-by-1-frame shifted high-res image (~4.5 px pixel shift). HR BA converges cleanly across
-    // all 30 KFs, global median stays unchanged, global truncated cost remains low, and landmark
-    // survival stays ~100%, YET the localized >=3 px outlier-fraction and per-KF guards must reject.
+    // A shifted view in a fully supported arc must trip the frozen-support guard.
+    // In a weak independent group it should instead keep its tracking alignment.
     Calibration cal;
     cal.model = Calibration::Model::RadialTangential;
     cal.width = 1920;
@@ -17399,6 +17794,9 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     Calibration pre_hr_cal;
     bool cb_invoked = false;
     constexpr size_t kCorruptedKfIdx = 15;
+    constexpr size_t kSupportedKfIdx = 8;
+    const auto island = makeDistinctDescriptors(kNumPts, 443);
+    const auto unmatched = makeDistinctDescriptors(kNumPts, 444);
 
     SlamEngine::HighResExtractFn localized_bad_cb =
         [&](const std::vector<SlamEngine::HighResKeyframeRequest>& requests,
@@ -17412,8 +17810,7 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
             if (lm && !lm->erased)
                 pre_hr_lms[lm_id] = lm->position;
         }
-        // Shift ONLY KF 15 by a small pose offset (~4.5 px projection shift) so Pass 1 & Pass 2 HR BA
-        // accept all 30 KFs with ~0 px HR error while breaking KF 15's frozen tracking support (~3.3%).
+        // The shifted high-res observations are internally consistent but disagree with tracking.
         SE3 shifted_pose = pre_hr_poses[kf_ids[kCorruptedKfIdx]];
         shifted_pose.t.x() += 0.012; // ~4.8 px shift at Z=4m, f=1600 -> within Pass 1 gate, > 3 px frozen error
         const CameraModel pre_cam_model = engine.camera();
@@ -17426,7 +17823,9 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
             dst.kf_id = requests[i].kf_id;
             dst.extract_width = 3200;
             dst.extract_height = 1800;
-            const SE3& pose_use = (k == kCorruptedKfIdx) ? shifted_pose : pre_hr_poses[kf_ids[k]];
+            SE3 pose_use = (k == kCorruptedKfIdx) ? shifted_pose : pre_hr_poses[kf_ids[k]];
+            if (disconnected && k == kSupportedKfIdx)
+                pose_use.t.y() += 0.002;
             for (const auto& [lm_id, lm_pos] : pre_hr_lms) {
                 (void)lm_id;
                 Eigen::Vector2d uv;
@@ -17444,7 +17843,14 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
                 }
                 dst.pixels.push_back(uv);
                 dst.sigmas.push_back(0.6f);
-                dst.descriptors.insert(dst.descriptors.end(), descs[best_p].begin(), descs[best_p].end());
+                // A separate descriptor set disconnects five views in the high-res solve.
+                // One of them shares too few features, although overall coverage is high.
+                if (disconnected && k >= 13 && k <= 17) {
+                    const auto& d = k == 17 && dst.pixels.size() > 19 ? unmatched[best_p] : island[best_p];
+                    dst.descriptors.insert(dst.descriptors.end(), d.begin(), d.end());
+                } else {
+                    dst.descriptors.insert(dst.descriptors.end(), descs[best_p].begin(), descs[best_p].end());
+                }
             }
         }
         return true;
@@ -17454,11 +17860,26 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     EXPECT_TRUE(cb_invoked);
     EXPECT_TRUE(stats.applied);
 
-    // Prove high-res BA actually ran and was specifically rejected by the frozen-support guard
-    // (not skipped or failed earlier in extraction/matching/BA).
+    // Both cases must reach the frozen-support guard after high-res BA.
     const auto diag = engine.lastHighResRefinementDiag();
     EXPECT_TRUE(diag.ran_ba);
     EXPECT_TRUE(diag.frozen_guard_evaluated);
+    if (disconnected) {
+        EXPECT_TRUE(diag.frozen_guard_accepted);
+        ASSERT_TRUE(diag.committed);
+        for (size_t k = 13; k <= 17; ++k) {
+            const auto id = kf_ids[k];
+            const auto kf = map.getKeyframe(id);
+            ASSERT_NE(kf, nullptr);
+            EXPECT_LT((kf->pose_cw.center() - pre_hr_poses.at(id).center()).norm(), 0.003);
+        }
+        // The independent, well-supported part still follows its high-res observations.
+        const auto id = kf_ids[kSupportedKfIdx];
+        const auto kf = map.getKeyframe(id);
+        ASSERT_NE(kf, nullptr);
+        EXPECT_NEAR(kf->pose_cw.t.y() - pre_hr_poses.at(id).t.y(), 0.002, 0.001);
+        return;
+    }
     EXPECT_FALSE(diag.frozen_guard_accepted);
     EXPECT_FALSE(diag.committed);
     EXPECT_GE(diag.degraded_kfs, 1u);
@@ -17472,6 +17893,14 @@ TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupp
     ASSERT_NE(kf15, nullptr);
     EXPECT_TRUE(kf15->pose_cw.R.isApprox(pre_hr_poses[kf_ids[kCorruptedKfIdx]].R, 1e-12));
     EXPECT_TRUE(kf15->pose_cw.t.isApprox(pre_hr_poses[kf_ids[kCorruptedKfIdx]].t, 1e-12));
+}
+
+TEST(HighResMonocularRefinement, RejectsLocalizedThreePercentFailureOnFrozenSupport) {
+    checkLocalizedHighResFailure(false);
+}
+
+TEST(HighResMonocularRefinement, RealignsUndercoveredComponentWithoutDiscardingHighResResult) {
+    checkLocalizedHighResFailure(true);
 }
 
 TEST(HighResMonocularRefinement, CancellationAfterExtractionBeforeCommitLeavesMapUntouched) {
@@ -18211,6 +18640,9 @@ INSTANTIATE_TEST_SUITE_P(KltCommit, KltGeometryEpochTest, ::testing::Bool(),
 
 namespace lfs::slam::engine {
     struct SlamEngineTestAccess {
+        static void markAtlasRoot(SlamEngine& engine, uint32_t id) {
+            engine.atlas_submap_roots_.insert(id);
+        }
         static bool refineAfterFocalOnlyPass(SlamEngine& engine) {
             engine.early_mono_calib_passes_ = 1;
             engine.runEarlyMonoIntrinsicsCalibration();
@@ -18304,17 +18736,20 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
         bool ordered = false;
         bool live = false;
         bool expect_locked = false;
+        bool atlas = false;
     };
     const Scenario scenarios[] = {
         {.focal = 826.0},
         {.focal = 826.0, .ordered = true},
+        {.focal = 826.0, .ordered = true, .atlas = true},
         {.focal = 845.0, .expect_locked = true},
         {.focal = 826.0, .live = true, .expect_locked = true},
     };
-    for (const auto& [focal, ordered, live, expect_locked] : scenarios) {
+    for (const auto& [focal, ordered, live, expect_locked, atlas] : scenarios) {
         SCOPED_TRACE(focal);
         SCOPED_TRACE(ordered);
         SCOPED_TRACE(live);
+        SCOPED_TRACE(atlas);
         auto cal = makePinhole(1280, 720, focal);
         cal.source = "Automatic pinhole estimate (synthetic)";
         EngineConfig cfg;
@@ -18322,12 +18757,31 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
         cfg.allow_load_shedding = live;
         SlamEngine engine(CameraModel::fromMono(cal), cfg, std::stop_token{});
         auto& map = engine.map();
+        const Eigen::Vector3d remote_point(3.0, 1.0, 8.0);
+        const Eigen::Vector3d single_point(-1.0, 0.0, 8.0);
+        uint32_t remote_id = 0, single_id = 0;
+        uint32_t shared_id = 0;
+        Eigen::Vector3d shared_truth = Eigen::Vector3d::Zero();
         {
             std::lock_guard lock(map.mutex);
             std::vector<uint32_t> landmarks;
+            auto observe = [&](const std::shared_ptr<Keyframe>& kf, uint32_t id, const Eigen::Vector3d& point) {
+                Observation obs;
+                ASSERT_TRUE(truth.projectRig(0, kf->pose_cw * point, obs.pixel, true));
+                const auto ray = engine.camera().unprojectSensor(0, obs.pixel);
+                ASSERT_TRUE(ray);
+                obs.rig_dir = obs.bearing_sensor = *ray;
+                const auto idx = static_cast<uint32_t>(kf->observations.size());
+                kf->observations.push_back(obs);
+                kf->descriptors.insert(kf->descriptors.end(), descriptors[idx % descriptors.size()].begin(), descriptors[idx % descriptors.size()].end());
+                kf->landmark_ids.push_back(0);
+                map.addObservation(kf->id, idx, id);
+            };
             for (int i = 0; i < 28; ++i) {
                 auto kf = map.addKeyframe(std::make_shared<Keyframe>());
                 kf->frame_id = i;
+                if (atlas && i > 0)
+                    kf->spanning_parent = map.keyframe_order[i - 1];
                 kf->timestamp = 0.25 * i;
                 const double t = double(i) / 27.0 - 0.5;
                 kf->pose_cw.R = Eigen::AngleAxisd(0.65 * t, Eigen::Vector3d::UnitY()).toRotationMatrix();
@@ -18336,20 +18790,54 @@ TEST(SlamNativeEngine, EarlyMonoOfflineCalibrationKeepsRefiningAfterLargeFocalCo
                     const Eigen::Vector3d point(0.22 * (j % 16 - 7.5), 0.18 * (j / 16 - 7.5), 6.0 + j % 7);
                     if (i == 0)
                         landmarks.push_back(map.createLandmark(point, kf->id, {})->id);
-                    Observation obs;
-                    ASSERT_TRUE(truth.projectRig(0, kf->pose_cw * point, obs.pixel, true));
-                    const auto ray = engine.camera().unprojectSensor(0, obs.pixel);
-                    ASSERT_TRUE(ray);
-                    obs.rig_dir = obs.bearing_sensor = *ray;
-                    kf->observations.push_back(obs);
-                    kf->descriptors.insert(kf->descriptors.end(), descriptors[j].begin(), descriptors[j].end());
-                    kf->landmark_ids.push_back(0);
-                    map.addObservation(kf->id, j, landmarks[j]);
+                    observe(kf, landmarks[j], point);
+                }
+            }
+            if (atlas) {
+                // A disconnected pair has its own scale. Perturb the main baseline
+                // so the calibration must normalize the optimized map.
+                map.getKeyframe(map.keyframe_order[1])->pose_cw.t.x() += 0.02;
+                shared_id = landmarks.front();
+                shared_truth = map.getLandmark(shared_id)->position;
+                map.getLandmark(shared_id)->position.x() += 0.02;
+                for (int i = 0; i < 2; ++i) {
+                    auto kf = map.addKeyframe(std::make_shared<Keyframe>());
+                    kf->frame_id = 28 + i;
+                    kf->timestamp = 0.25 * kf->frame_id;
+                    kf->pose_cw.t.x() = -i;
+                    if (i == 0) {
+                        Access::markAtlasRoot(engine, kf->id);
+                        remote_id = map.createLandmark(remote_point, kf->id, {})->id;
+                        single_id = map.createLandmark(single_point, kf->id, {})->id;
+                    } else {
+                        kf->spanning_parent = map.keyframe_order[28];
+                    }
+                    observe(kf, remote_id, remote_point);
+                    observe(kf, single_id, single_point);
+                    if (i == 0) {
+                        // Only the second link has enough support in the selected component.
+                        observe(map.getKeyframe(map.keyframe_order.front()), single_id, single_point);
+                        observe(kf, shared_id, shared_truth);
+                    }
                 }
             }
         }
         EXPECT_EQ(Access::refineAfterFocalOnlyPass(engine), expect_locked);
         EXPECT_NEAR(engine.camera().monoCalibration().fx, truth.monoCalibration().fx, 1.0);
+        if (atlas) {
+            const auto remote = map.getLandmark(remote_id);
+            ASSERT_TRUE(remote);
+            EXPECT_EQ(remote->observations.size(), 2u);
+            EXPECT_EQ(remote->position, remote_point);
+            EXPECT_EQ(map.getKeyframe(map.keyframe_order.back())->pose_cw.center(), Eigen::Vector3d(1, 0, 0));
+            const auto shared = map.getLandmark(shared_id);
+            ASSERT_TRUE(shared);
+            EXPECT_LT((shared->position - shared_truth).norm(), 1e-3);
+            const auto single = map.getLandmark(single_id);
+            ASSERT_TRUE(single);
+            EXPECT_EQ(single->position, single_point);
+            EXPECT_EQ(single->observations.size(), 3u);
+        }
     }
 }
 

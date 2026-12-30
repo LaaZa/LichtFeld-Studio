@@ -7405,7 +7405,7 @@ namespace lfs::slam::engine {
                 if (!lm || lm->erased || lm->observations.size() < 2)
                     continue;
                 const int pidx = int(ba_points.size());
-                ba_points.push_back({lm_id, lm->position, false});
+                const size_t edges_before = ba_edges.size();
                 for (const auto& [okf_id, obs_idx] : lm->observations) {
                     const auto it = kf_to_idx.find(okf_id);
                     if (it == kf_to_idx.end())
@@ -7417,6 +7417,11 @@ namespace lfs::slam::engine {
                     const double iv = 1.0 / std::max(0.25, double(obs.sigma_px) * double(obs.sigma_px));
                     ba_edges.push_back({it->second, pidx, obs_idx, obs.sensor, obs.pixel, iv, false});
                 }
+                // Only points supported by the selected component can follow its scale change.
+                if (ba_edges.size() - edges_before >= 2)
+                    ba_points.push_back({lm_id, lm->position, false});
+                else
+                    ba_edges.resize(edges_before);
             }
             for (size_t i = 1; i < ordered_kfs.size(); ++i) {
                 const auto& ka = ordered_kfs[i - 1];
@@ -13131,16 +13136,16 @@ namespace lfs::slam::engine {
         // Anchor every connected component in monocular BA that lacks sufficient per-component GPS
         // coverage (never leaving a GPS-less disconnected component unanchored just because another
         // component has GPS priors).
-        void anchorMonocularBaComponents(std::vector<BaPose>& ba_poses,
-                                         const std::vector<BaPoint>& ba_points,
-                                         const std::vector<BaEdge>& ba_edges,
-                                         const std::vector<uint32_t>& pose_clips,
-                                         const std::vector<BaPosPrior>& pos_priors,
-                                         std::vector<BaDistPrior>& dist_priors,
-                                         const bool opt_mono_intrinsics) {
+        std::vector<std::vector<int>> anchorMonocularBaComponents(std::vector<BaPose>& ba_poses,
+                                                                  const std::vector<BaPoint>& ba_points,
+                                                                  const std::vector<BaEdge>& ba_edges,
+                                                                  const std::vector<uint32_t>& pose_clips,
+                                                                  const std::vector<BaPosPrior>& pos_priors,
+                                                                  std::vector<BaDistPrior>& dist_priors,
+                                                                  const bool opt_mono_intrinsics) {
             const size_t n_kf = ba_poses.size();
             if (n_kf == 0)
-                return;
+                return {};
             std::vector<int> uf(n_kf);
             std::iota(uf.begin(), uf.end(), 0);
             auto uf_find = [&](int x) {
@@ -13201,6 +13206,7 @@ namespace lfs::slam::engine {
             }
             const double med_b = steps.empty() ? 0.1 : std::max(1e-4, medianOf(std::move(steps)));
 
+            std::vector<std::vector<int>> independent_groups;
             for (auto& [root, members] : comps) {
                 if (members.empty())
                     continue;
@@ -13237,8 +13243,11 @@ namespace lfs::slam::engine {
                     } else {
                         ba_poses[size_t(anchor_b)].fixed = true;
                     }
+                    if (comps.size() > 1)
+                        independent_groups.push_back(std::move(members));
                 }
             }
+            return independent_groups;
         }
 
         struct LandmarkSnapshotObs {
@@ -15182,6 +15191,7 @@ namespace lfs::slam::engine {
             cur_poses[i] = hr_kfs[i].pose_cw;
         CameraModel cur_cam = camera_;
 
+        std::vector<std::vector<int>> independent_groups;
         auto run_hr_ba_pass = [&](std::vector<SE3>& poses_io,
                                   CameraModel& cam_io,
                                   std::vector<BaPoint>& ba_points,
@@ -15225,8 +15235,8 @@ namespace lfs::slam::engine {
                     }
                 }
             }
-            anchorMonocularBaComponents(ba_poses, ba_points, ba_edges, pose_clips, pos_priors, dist_priors,
-                                        opt_mono_intrinsics);
+            auto groups = anchorMonocularBaComponents(ba_poses, ba_points, ba_edges, pose_clips, pos_priors, dist_priors,
+                                                      opt_mono_intrinsics);
 
             BaOptions opts;
             opts.max_iterations = max_iters;
@@ -15263,6 +15273,7 @@ namespace lfs::slam::engine {
                 ps.applied = false;
                 return ps;
             }
+            independent_groups = std::move(groups);
             for (size_t i = 0; i < n_kf; ++i)
                 poses_io[i] = ba_poses[i].pose_cw;
             if (opt_mono_intrinsics)
@@ -15354,12 +15365,14 @@ namespace lfs::slam::engine {
         const double med_err_trk = exactMedian(hr_errs);
         if (!std::isfinite(med_err_trk) || med_err_trk > 1.5)
             return {};
+        const auto well_supported = [&](size_t i) { return hr_kf_surviving_obs[i] >= 20; };
+        const auto covered = [](size_t count, size_t total) { return count * 100 >= total * 85; };
         size_t hr_well_supported_kfs = 0;
         for (size_t i = 0; i < n_kf; ++i) {
-            if (hr_kf_surviving_obs[i] >= 20)
+            if (well_supported(i))
                 ++hr_well_supported_kfs;
         }
-        if (hr_well_supported_kfs * 100 < orig_kfs.size() * 85) {
+        if (!covered(hr_well_supported_kfs, orig_kfs.size())) {
             LOG_WARN("High-res monocular refinement rejected: insufficient post-BA total-KF coverage ({}/{})",
                      hr_well_supported_kfs, orig_kfs.size());
             return {};
@@ -15441,6 +15454,16 @@ namespace lfs::slam::engine {
         }
         if (expired(0.0))
             return {};
+
+        // A well-covered component cannot constrain a disconnected one. Keep the tracking
+        // poses as seeds for the existing pose-only alignment in under-covered groups.
+        for (const auto& group : independent_groups) {
+            const size_t count = std::count_if(group.begin(), group.end(), well_supported);
+            if (!covered(count, group.size())) {
+                for (const int idx : group)
+                    kf_id_to_hr.erase(hr_kfs[size_t(idx)].kf_id);
+            }
+        }
 
         std::unordered_map<uint32_t, SE3> cand_kf_poses;
         cand_kf_poses.reserve(kf_snaps.size());
@@ -16815,6 +16838,8 @@ namespace lfs::slam::engine {
                                 if (wit == kf_omega_imu.end())
                                     continue;
                                 const Eigen::Vector3d w_rig = vi_state.R_rig_imu * wit->second;
+                                std::vector<uint8_t> changed_sensors(camera_.sensorCount(), 0);
+                                bool any_changed = false;
                                 for (auto& obs : kf->observations) {
                                     const unsigned s = camera_.effectiveSensor(obs.sensor, kf->mono_camera_index);
                                     const double h = double(std::max(1, camera_.height(s)));
@@ -16826,8 +16851,26 @@ namespace lfs::slam::engine {
                                     Eigen::Vector2d uv_gs;
                                     if (camera_.projectSensor(s, b_gs, uv_gs, true)) {
                                         obs.pixel = uv_gs;
+                                        obs.bearing_sensor = b_gs;
                                         obs.rig_dir = (R_sr.transpose() * b_gs).normalized();
+                                        if (s < changed_sensors.size())
+                                            changed_sensors[s] = 1;
+                                        any_changed = true;
                                         ++deskewed_obs;
+                                    }
+                                }
+                                if (any_changed) {
+                                    if (camera_.isRig()) {
+                                        for (unsigned s = 0; s < camera_.sensorCount(); ++s) {
+                                            if (changed_sensors[s]) {
+                                                kf->gridForSensor(s).build(
+                                                    kf->observations, s, camera_.width(s), camera_.height(s));
+                                            }
+                                        }
+                                    } else {
+                                        const unsigned s = camera_.effectiveSensor(0, kf->mono_camera_index);
+                                        kf->gridForSensor(0).build(
+                                            kf->observations, kf->mono_camera_index, camera_.width(s), camera_.height(s));
                                     }
                                 }
                             }
@@ -17485,40 +17528,8 @@ namespace lfs::slam::engine {
                 final_gps.median_err_m <= max_metric_err_m) {
                 const double sc = 1.0 / final_gps.scale;
                 if (std::isfinite(sc) && sc >= 1e-3 && sc <= 1e3) {
-                    if (std::abs(sc - 1.0) > 1e-3) {
-                        {
-                            std::lock_guard lock(map_.mutex);
-                            for (auto& [id, kf] : map_.keyframes) {
-                                if (!kf)
-                                    continue;
-                                kf->pose_cw.t *= sc;
-                                if (!kf->erased)
-                                    map_.markKeyframePoseDirty(kf->id);
-                            }
-                            for (auto& [id, lm] : map_.landmarks) {
-                                if (!lm || lm->erased)
-                                    continue;
-                                lm->position *= sc;
-                                map_.updateLandmarkGeometry(*lm);
-                                map_.dirty_landmarks.insert(lm->id);
-                            }
-                            map_.rescaleCameraUnits([&](uint32_t) { return sc; });
-                            for (auto& rec : map_.trajectory) {
-                                rec.rel_pose_from_ref.t *= sc;
-                                rec.cached_pose_cw.t *= sc;
-                            }
-                            if (live_gps_anchor_.valid) {
-                                live_gps_anchor_.scale *= sc;
-                                live_gps_anchor_.t_map *= sc;
-                            }
-                            loop_consistency_.clear();
-                            map_.advanceWarpEpoch();
-                            map_.publication_reset = true;
-                            map_.bumpGeometryVersion();
-                        }
-                        prev_median_depth_ *= sc;
-                        has_velocity_ = false;
-                    }
+                    if (std::abs(sc - 1.0) > 1e-3)
+                        rescaleWorld(sc);
                     last_gps_metric_report_.rescaled = true;
                     last_gps_metric_report_.scale_applied = sc;
                     last_gps_metric_report_.scale = 1.0;
@@ -17723,6 +17734,20 @@ namespace lfs::slam::engine {
         return report;
     }
 
+    void SlamEngine::rescaleWorld(const double scale) {
+        std::lock_guard lock(map_.mutex);
+        map_.rescaleWorld(scale);
+        // The live camera is published separately from the map's trajectory.
+        curr_frame_.pose_cw.t *= scale;
+        if (live_gps_anchor_.valid) {
+            live_gps_anchor_.scale *= scale;
+            live_gps_anchor_.t_map *= scale;
+        }
+        loop_consistency_.clear();
+        prev_median_depth_ *= scale;
+        has_velocity_ = false;
+    }
+
     SlamEngine::GpsMetricReport SlamEngine::applyGpsMetricRescalingToMap(SlamMap& map,
                                                                          const CameraModel& camera) {
         GpsMetricReport report = fitGpsSim3OnMap(map);
@@ -17738,28 +17763,7 @@ namespace lfs::slam::engine {
             return report;
         if (std::abs(sc - 1.0) > 1e-3) {
             std::lock_guard lock(map.mutex);
-            for (auto& [id, kf] : map.keyframes) {
-                if (!kf)
-                    continue;
-                kf->pose_cw.t *= sc;
-                if (!kf->erased)
-                    map.markKeyframePoseDirty(kf->id);
-            }
-            for (auto& [id, lm] : map.landmarks) {
-                if (!lm || lm->erased)
-                    continue;
-                lm->position *= sc;
-                map.updateLandmarkGeometry(*lm);
-                map.dirty_landmarks.insert(lm->id);
-            }
-            map.rescaleCameraUnits([&](uint32_t) { return sc; });
-            for (auto& rec : map.trajectory) {
-                rec.rel_pose_from_ref.t *= sc;
-                rec.cached_pose_cw.t *= sc;
-            }
-            map.advanceWarpEpoch();
-            map.publication_reset = true;
-            map.bumpGeometryVersion();
+            map.rescaleWorld(sc);
         }
         report.rescaled = true;
         report.scale_applied = sc;

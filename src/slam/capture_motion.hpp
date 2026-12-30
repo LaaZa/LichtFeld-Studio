@@ -7,6 +7,8 @@
 #include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <slam/gravity_alignment.hpp>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,18 @@ namespace lfs::slam {
     struct GpmfMetadata;
     struct RecordingMetadata;
     struct SrtMetadata;
+    namespace engine {
+        class SlamMap;
+        class CameraModel;
+    } // namespace engine
+
+    struct FlightAlignment {
+        double meters_per_unit;
+        GravityAlignment gravity;
+    };
+    [[nodiscard]] std::optional<FlightAlignment> estimateFlightAlignment(const engine::SlamMap& map, const engine::CameraModel& camera,
+                                                                         const RecordingMetadata& metadata, std::stop_token stop);
+
     namespace rig {
         struct RigFrontendOptions;
     }

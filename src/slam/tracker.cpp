@@ -3737,8 +3737,10 @@ namespace lfs::slam {
         return result;
     }
 
-    void Tracker::finish(Snapshot& state, const std::function<void()>& publish,
-                         const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera) {
+    GravityAlignment Tracker::finish(Snapshot& state, const std::function<void()>& publish,
+                                     const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera,
+                                     const RecordingMetadata* metadata) {
+        GravityAlignment flight_gravity;
         auto& p = *impl_;
         state.phase = SlamPhase::Refining;
         state.state = "Refining";
@@ -4356,6 +4358,12 @@ namespace lfs::slam {
                          refined.width, refined.height, refined.fx, refined.fy,
                          refined.cx, refined.cy, refined.k[0], refined.k[1]);
             }
+            if (metadata && !p.engine->isMetricMap() && !p.engine->lastGpsMetricReport().valid) {
+                if (auto flight = estimateFlightAlignment(p.engine->map(), p.camera, *metadata, p.stop_token)) {
+                    p.engine->rescaleWorld(flight->meters_per_unit);
+                    flight_gravity = std::move(flight->gravity);
+                }
+            }
             p.publishMonoSnapshot(state, true);
         }
         LOG_INFO("SLAM sky filter: ignore_sky={}, active={}, mode={}, probes={}, "
@@ -4373,6 +4381,7 @@ namespace lfs::slam {
             state.jpeg_encodes = p.jpeg_encodes.load(std::memory_order_relaxed);
             state.jpeg_failures = p.jpeg_failures.load(std::memory_order_relaxed);
         }
+        return flight_gravity;
     }
 
 } // namespace lfs::slam

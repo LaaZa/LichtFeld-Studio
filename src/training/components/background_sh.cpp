@@ -716,8 +716,54 @@ namespace lfs::training {
             return true;
         }
 
-        [[nodiscard]] std::vector<size_t> select_parallax_indices(const size_t total) {
-            const size_t stride = total > kParallaxMaxTrainImgs ? std::max<size_t>(1, total / kParallaxMaxTrainImgs) : 1;
+        [[nodiscard]] std::vector<size_t> select_parallax_indices(const size_t total,
+                                                                  const std::vector<int>& camera_ids = {}) {
+            if (total == 0)
+                return {};
+            if (total <= kParallaxMaxTrainImgs) {
+                std::vector<size_t> selected(total);
+                for (size_t i = 0; i < total; ++i)
+                    selected[i] = i;
+                return selected;
+            }
+            if (camera_ids.size() == total) {
+                std::map<int, std::vector<size_t>> by_camera;
+                for (size_t i = 0; i < total; ++i)
+                    by_camera[camera_ids[i]].push_back(i);
+                if (by_camera.size() > 1 && by_camera.size() <= kParallaxMaxTrainImgs) {
+                    std::vector<size_t> selected;
+                    selected.reserve(kParallaxMaxTrainImgs + by_camera.size());
+                    for (const auto& [cam_id, indices] : by_camera) {
+                        (void)cam_id;
+                        const size_t quota = std::max<size_t>(
+                            1, static_cast<size_t>(std::llround(
+                                   static_cast<double>(kParallaxMaxTrainImgs) *
+                                   static_cast<double>(indices.size()) / static_cast<double>(total))));
+                        if (indices.size() <= quota) {
+                            selected.insert(selected.end(), indices.begin(), indices.end());
+                        } else {
+                            for (size_t k = 0; k < quota; ++k) {
+                                const size_t pos =
+                                    (quota == 1) ? 0 : (k * (indices.size() - 1)) / (quota - 1);
+                                selected.push_back(indices[pos]);
+                            }
+                        }
+                    }
+                    std::sort(selected.begin(), selected.end());
+                    selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+                    if (selected.size() > kParallaxMaxTrainImgs) {
+                        std::vector<size_t> trimmed;
+                        trimmed.reserve(kParallaxMaxTrainImgs);
+                        for (size_t k = 0; k < kParallaxMaxTrainImgs; ++k) {
+                            const size_t pos = (k * (selected.size() - 1)) / (kParallaxMaxTrainImgs - 1);
+                            trimmed.push_back(selected[pos]);
+                        }
+                        return trimmed;
+                    }
+                    return selected;
+                }
+            }
+            const size_t stride = std::max<size_t>(1, total / kParallaxMaxTrainImgs);
             std::vector<size_t> selected;
             selected.reserve(std::min(total, kParallaxMaxTrainImgs + 1));
             for (size_t i = 0; i < total; i += stride)
@@ -1061,8 +1107,76 @@ namespace lfs::training {
             float fisheye_radial_limit = 0.0f;
             bool native_lens_domain = false;
             bool has_rolling_shutter = false;
+            bool rs_thumbnail_safe = false;
             int photograph_uid = -1;
+            int camera_id = -1;
             std::vector<ParallaxThumbnailFace> thumbnail_faces;
+        };
+
+        double cam_min[3] = {1e30, 1e30, 1e30};
+        double cam_max[3] = {-1e30, -1e30, -1e30};
+        int cam_bounds_n = 0;
+        for (const auto& cam : cameras) {
+            if (!cam || !cam->R().is_valid() || !cam->T().is_valid())
+                continue;
+            const auto r_v = cam->R().cpu().contiguous().to_vector();
+            const auto t_v = cam->T().cpu().contiguous().to_vector();
+            if (r_v.size() != 9 || t_v.size() != 3)
+                continue;
+            for (int a = 0; a < 3; ++a) {
+                const double c = -(static_cast<double>(r_v[a]) * static_cast<double>(t_v[0]) +
+                                   static_cast<double>(r_v[3 + a]) * static_cast<double>(t_v[1]) +
+                                   static_cast<double>(r_v[6 + a]) * static_cast<double>(t_v[2]));
+                if (std::isfinite(c)) {
+                    cam_min[a] = std::min(cam_min[a], c);
+                    cam_max[a] = std::max(cam_max[a], c);
+                }
+            }
+            ++cam_bounds_n;
+        }
+        double thumb_trans_limit = 0.002;
+        if (cam_bounds_n >= 2) {
+            const double dx = cam_max[0] - cam_min[0];
+            const double dy = cam_max[1] - cam_min[1];
+            const double dz = cam_max[2] - cam_min[2];
+            const double extent = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(extent) && extent > 0.0)
+                thumb_trans_limit = std::clamp(0.0015 * extent, 1e-4, 0.025);
+        }
+        auto rolling_shutter_thumbnail_safe = [&](const lfs::core::Camera& cam) noexcept -> bool {
+            if (!cam.has_rolling_shutter())
+                return true;
+            const auto& rs = cam.rolling_shutter();
+            const auto rel_motion = [](const std::array<float, 16>& m) -> std::pair<double, double> {
+                const double tr = static_cast<double>(m[0]) + static_cast<double>(m[5]) + static_cast<double>(m[10]);
+                const double cos_a = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+                const double ang = std::acos(cos_a);
+                const double tx = static_cast<double>(m[3]);
+                const double ty = static_cast<double>(m[7]);
+                const double tz = static_cast<double>(m[11]);
+                return {ang, std::sqrt(tx * tx + ty * ty + tz * tz)};
+            };
+            const auto [ang_s, trans_s] = rel_motion(rs.start_rel);
+            const auto [ang_e, trans_e] = rel_motion(rs.end_rel);
+            double max_ang = std::max(ang_s, ang_e);
+            double max_trans = std::max(trans_s, trans_e);
+            if (rs.readout_seconds > 0.0f) {
+                const double half_dt = 0.5 * static_cast<double>(rs.readout_seconds);
+                const double w_norm = std::sqrt(
+                    static_cast<double>(rs.omega_camera[0]) * static_cast<double>(rs.omega_camera[0]) +
+                    static_cast<double>(rs.omega_camera[1]) * static_cast<double>(rs.omega_camera[1]) +
+                    static_cast<double>(rs.omega_camera[2]) * static_cast<double>(rs.omega_camera[2]));
+                const double v_norm = std::sqrt(
+                    static_cast<double>(rs.velocity_camera[0]) * static_cast<double>(rs.velocity_camera[0]) +
+                    static_cast<double>(rs.velocity_camera[1]) * static_cast<double>(rs.velocity_camera[1]) +
+                    static_cast<double>(rs.velocity_camera[2]) * static_cast<double>(rs.velocity_camera[2]));
+                max_ang = std::max(max_ang, w_norm * half_dt);
+                max_trans = std::max(max_trans, v_norm * half_dt);
+            }
+            // At 96x96 90-deg thumbnail scale (f=48 px), 0.006 rad is <= 0.29 px rotational skew
+            // and thumb_trans_limit bounds translational parallax relative to capture spatial extent.
+            return std::isfinite(max_ang) && std::isfinite(max_trans) &&
+                   max_ang <= 0.006 && max_trans <= thumb_trans_limit;
         };
 
         std::unordered_map<int, size_t> split_job_by_photograph;
@@ -1103,7 +1217,9 @@ namespace lfs::training {
                                  cam->has_alpha();
             }
             job.photograph_uid = cam->photograph_uid();
+            job.camera_id = cam->camera_id();
             job.has_rolling_shutter = cam->has_rolling_shutter();
+            job.rs_thumbnail_safe = rolling_shutter_thumbnail_safe(*cam);
             // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
             for (int j = 0; j < 3; ++j)
                 job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
@@ -1190,23 +1306,31 @@ namespace lfs::training {
                     split_job_by_photograph.emplace(job.photograph_uid, jobs.size());
                 if (inserted)
                     jobs.push_back(std::move(job));
-                else
+                else {
                     jobs[it->second].has_rolling_shutter =
                         jobs[it->second].has_rolling_shutter || job.has_rolling_shutter;
+                    jobs[it->second].rs_thumbnail_safe =
+                        jobs[it->second].rs_thumbnail_safe && job.rs_thumbnail_safe;
+                }
                 jobs[it->second].thumbnail_faces.push_back(std::move(face));
             } else {
                 jobs.push_back(std::move(job));
             }
         }
 
-        const auto selected = select_parallax_indices(jobs.size());
+        std::vector<int> job_camera_ids;
+        job_camera_ids.reserve(jobs.size());
+        for (const auto& job : jobs)
+            job_camera_ids.push_back(job.camera_id);
+        const auto selected = select_parallax_indices(jobs.size(), job_camera_ids);
         std::vector<ParallaxViewInput> decoded(selected.size());
         std::vector<size_t> footprint_of_slot;
         size_t masked_slots = 0;
-        if (masks.ignored_below > 0.0f) {
+        if (masks.ignored_below > 0.0f || !masks.aperture_circles.empty()) {
             for (const size_t idx : selected) {
                 const auto& job = jobs[idx];
-                if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                const bool has_circle = masks.aperture_circles.contains(job.camera_id);
+                if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask || has_circle)
                     ++masked_slots;
             }
             if (masked_slots > 0) {
@@ -1214,7 +1338,8 @@ namespace lfs::training {
                 size_t next_fp = 0;
                 for (size_t slot = 0; slot < selected.size(); ++slot) {
                     const auto& job = jobs[selected[slot]];
-                    if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                    const bool has_circle = masks.aperture_circles.contains(job.camera_id);
+                    if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask || has_circle)
                         footprint_of_slot[slot] = next_fp++;
                 }
             }
@@ -1257,6 +1382,7 @@ namespace lfs::training {
                 out.fisheye_radial_limit = job.fisheye_radial_limit;
                 out.native_lens_domain = job.native_lens_domain;
                 out.has_rolling_shutter = job.has_rolling_shutter;
+                out.rs_thumbnail_safe = job.rs_thumbnail_safe;
                 out.photograph_uid = job.photograph_uid;
                 out.thumbnail_faces = job.thumbnail_faces;
                 lfs::core::free_image(raw_u8);
@@ -1264,8 +1390,77 @@ namespace lfs::training {
                 LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
             }
         });
-        if (!(masks.ignored_below > 0.0f))
+        const auto apply_aperture_circles = [&]() {
+            if (masks.aperture_circles.empty())
+                return;
+            for (size_t slot = 0; slot < selected.size(); ++slot) {
+                auto& view = decoded[slot];
+                if (view.width <= 0 || view.height <= 0)
+                    continue;
+                const auto it = masks.aperture_circles.find(jobs[selected[slot]].camera_id);
+                if (it == masks.aperture_circles.end())
+                    continue;
+                const auto [cx_n, cy_n, r_n] = it->second;
+                if (!(r_n > 0.0f))
+                    continue;
+                const size_t n_px = static_cast<size_t>(view.width) * static_cast<size_t>(view.height);
+                if (view.valid.size() != n_px)
+                    view.valid.assign(n_px, uint8_t{1});
+                const lfs::core::PreviewFootprint* fp =
+                    (!footprint_of_slot.empty() && footprint_of_slot[slot] < footprints.size() &&
+                     footprints[footprint_of_slot[slot]].source_width > 0 &&
+                     footprints[footprint_of_slot[slot]].source_height > 0 &&
+                     static_cast<int>(footprints[footprint_of_slot[slot]].columns.size()) == view.width &&
+                     static_cast<int>(footprints[footprint_of_slot[slot]].rows.size()) == view.height)
+                        ? &footprints[footprint_of_slot[slot]]
+                        : nullptr;
+                if (fp) {
+                    // Reject any preview pixel whose full-resolution source footprint crosses the aperture boundary.
+                    const double cx_src = static_cast<double>(cx_n) * static_cast<double>(fp->source_width);
+                    const double cy_src = static_cast<double>(cy_n) * static_cast<double>(fp->source_height);
+                    const double r_src =
+                        static_cast<double>(r_n) * static_cast<double>(std::min(fp->source_width, fp->source_height));
+                    const double r2 = r_src * r_src;
+                    for (int y = 0; y < view.height; ++y) {
+                        const auto [ry0, ry1] = fp->rows[static_cast<size_t>(y)];
+                        const double dy0 = static_cast<double>(ry0) - cy_src;
+                        const double dy1 = static_cast<double>(ry1 + 1) - cy_src;
+                        const double dy_max2 = std::max(dy0 * dy0, dy1 * dy1);
+                        uint8_t* row = view.valid.data() + static_cast<size_t>(y) * static_cast<size_t>(view.width);
+                        for (int x = 0; x < view.width; ++x) {
+                            const auto [rx0, rx1] = fp->columns[static_cast<size_t>(x)];
+                            const double dx0 = static_cast<double>(rx0) - cx_src;
+                            const double dx1 = static_cast<double>(rx1 + 1) - cx_src;
+                            const double dx_max2 = std::max(dx0 * dx0, dx1 * dx1);
+                            if (dx_max2 + dy_max2 > r2)
+                                row[x] = 0;
+                        }
+                    }
+                } else {
+                    const double cx_px = static_cast<double>(cx_n) * static_cast<double>(view.width);
+                    const double cy_px = static_cast<double>(cy_n) * static_cast<double>(view.height);
+                    const double r_px = static_cast<double>(r_n) * static_cast<double>(std::min(view.width, view.height));
+                    const double r2 = r_px * r_px;
+                    for (int y = 0; y < view.height; ++y) {
+                        const double dy0 = static_cast<double>(y) - cy_px;
+                        const double dy1 = static_cast<double>(y + 1) - cy_px;
+                        const double dy_max2 = std::max(dy0 * dy0, dy1 * dy1);
+                        uint8_t* row = view.valid.data() + static_cast<size_t>(y) * static_cast<size_t>(view.width);
+                        for (int x = 0; x < view.width; ++x) {
+                            const double dx0 = static_cast<double>(x) - cx_px;
+                            const double dx1 = static_cast<double>(x + 1) - cx_px;
+                            const double dx_max2 = std::max(dx0 * dx0, dx1 * dx1);
+                            if (dx_max2 + dy_max2 > r2)
+                                row[x] = 0;
+                        }
+                    }
+                }
+            }
+        };
+        if (!(masks.ignored_below > 0.0f)) {
+            apply_aperture_circles();
             return decoded;
+        }
 
         std::unordered_map<std::string, std::vector<size_t>> slots_by_mask;
         for (size_t slot = 0; slot < selected.size(); ++slot) {
@@ -1346,6 +1541,7 @@ namespace lfs::training {
                     decoded[slot] = {};
             }
         });
+        apply_aperture_circles();
         return decoded;
     }
 
@@ -1535,7 +1731,7 @@ namespace lfs::training {
             candidates.push_back({.source = &view, .face = &synthesized_faces.back(), .width = width, .height = height});
         };
         for (const auto& view : views) {
-            if (view.has_rolling_shutter)
+            if (view.has_rolling_shutter && !view.rs_thumbnail_safe)
                 continue;
             const bool valid_source = view.width > 0 && view.height > 0 && view.fx > 0.0 && view.fy > 0.0 &&
                                       view.rgb_hwc.size() >= static_cast<size_t>(view.width) *
@@ -1696,17 +1892,81 @@ namespace lfs::training {
             clear_multiview_thumbs();
             return;
         }
-        std::vector<std::shared_ptr<lfs::core::Camera>> global_shutter_cameras;
-        global_shutter_cameras.reserve(cameras.size());
+        double mv_min[3] = {1e30, 1e30, 1e30};
+        double mv_max[3] = {-1e30, -1e30, -1e30};
+        int mv_bounds_n = 0;
         for (const auto& cam : cameras) {
-            if (cam && !cam->has_rolling_shutter())
-                global_shutter_cameras.push_back(cam);
+            if (!cam || !cam->R().is_valid() || !cam->T().is_valid())
+                continue;
+            const auto r_v = cam->R().cpu().contiguous().to_vector();
+            const auto t_v = cam->T().cpu().contiguous().to_vector();
+            if (r_v.size() != 9 || t_v.size() != 3)
+                continue;
+            for (int a = 0; a < 3; ++a) {
+                const double c = -(static_cast<double>(r_v[a]) * static_cast<double>(t_v[0]) +
+                                   static_cast<double>(r_v[3 + a]) * static_cast<double>(t_v[1]) +
+                                   static_cast<double>(r_v[6 + a]) * static_cast<double>(t_v[2]));
+                if (std::isfinite(c)) {
+                    mv_min[a] = std::min(mv_min[a], c);
+                    mv_max[a] = std::max(mv_max[a], c);
+                }
+            }
+            ++mv_bounds_n;
         }
-        if (global_shutter_cameras.empty()) {
+        double mv_trans_limit = 0.002;
+        if (mv_bounds_n >= 2) {
+            const double dx = mv_max[0] - mv_min[0];
+            const double dy = mv_max[1] - mv_min[1];
+            const double dz = mv_max[2] - mv_min[2];
+            const double extent = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(extent) && extent > 0.0)
+                mv_trans_limit = std::clamp(0.0015 * extent, 1e-4, 0.025);
+        }
+        std::vector<std::shared_ptr<lfs::core::Camera>> eligible_cameras;
+        eligible_cameras.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (!cam)
+                continue;
+            if (!cam->has_rolling_shutter()) {
+                eligible_cameras.push_back(cam);
+                continue;
+            }
+            const auto& rs = cam->rolling_shutter();
+            const auto rel_motion = [](const std::array<float, 16>& m) -> std::pair<double, double> {
+                const double tr = static_cast<double>(m[0]) + static_cast<double>(m[5]) + static_cast<double>(m[10]);
+                const double cos_a = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+                const double ang = std::acos(cos_a);
+                const double tx = static_cast<double>(m[3]);
+                const double ty = static_cast<double>(m[7]);
+                const double tz = static_cast<double>(m[11]);
+                return {ang, std::sqrt(tx * tx + ty * ty + tz * tz)};
+            };
+            const auto [ang_s, trans_s] = rel_motion(rs.start_rel);
+            const auto [ang_e, trans_e] = rel_motion(rs.end_rel);
+            double max_ang = std::max(ang_s, ang_e);
+            double max_trans = std::max(trans_s, trans_e);
+            if (rs.readout_seconds > 0.0f) {
+                const double half_dt = 0.5 * static_cast<double>(rs.readout_seconds);
+                const double w_norm = std::sqrt(
+                    static_cast<double>(rs.omega_camera[0]) * static_cast<double>(rs.omega_camera[0]) +
+                    static_cast<double>(rs.omega_camera[1]) * static_cast<double>(rs.omega_camera[1]) +
+                    static_cast<double>(rs.omega_camera[2]) * static_cast<double>(rs.omega_camera[2]));
+                const double v_norm = std::sqrt(
+                    static_cast<double>(rs.velocity_camera[0]) * static_cast<double>(rs.velocity_camera[0]) +
+                    static_cast<double>(rs.velocity_camera[1]) * static_cast<double>(rs.velocity_camera[1]) +
+                    static_cast<double>(rs.velocity_camera[2]) * static_cast<double>(rs.velocity_camera[2]));
+                max_ang = std::max(max_ang, w_norm * half_dt);
+                max_trans = std::max(max_trans, v_norm * half_dt);
+            }
+            if (std::isfinite(max_ang) && std::isfinite(max_trans) &&
+                max_ang <= 0.006 && max_trans <= mv_trans_limit)
+                eligible_cameras.push_back(cam);
+        }
+        if (eligible_cameras.empty()) {
             clear_multiview_thumbs();
             return;
         }
-        populate_multiview_thumbs(decode_parallax_views(global_shutter_cameras, masks));
+        populate_multiview_thumbs(decode_parallax_views(eligible_cameras, masks));
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
@@ -2209,6 +2469,21 @@ namespace lfs::training {
 
         Tensor mask_storage, fg_bwd_storage;
         auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
+        if (mask && mask->skip_outside_circle) {
+            const auto& c = *mask->skip_outside_circle;
+            if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) && c[2] > 0.0f) {
+                const double cx_px = static_cast<double>(c[0]) * static_cast<double>(width);
+                const double cy_px = static_cast<double>(c[1]) * static_cast<double>(height);
+                const double r_px = static_cast<double>(c[2]) * static_cast<double>(std::min(width, height));
+                const double r2_px = r_px * r_px;
+                if (std::isfinite(cx_px) && std::isfinite(cy_px) && std::isfinite(r2_px)) {
+                    kernel_mask.has_skip_outside_circle = true;
+                    kernel_mask.skip_cx_px = static_cast<float>(cx_px);
+                    kernel_mask.skip_cy_px = static_cast<float>(cy_px);
+                    kernel_mask.skip_r2_px = static_cast<float>(r2_px);
+                }
+            }
+        }
         Tensor kept;
         if (kept_solid_rgb) {
             kernel_mask.has_kept_solid = true;
@@ -2592,7 +2867,8 @@ namespace lfs::training {
         const size_t ex_cells = static_cast<size_t>(scols + 2 * off_x) * static_cast<size_t>(srows + 2 * off_y);
         const size_t scells = static_cast<size_t>(scols) * static_cast<size_t>(srows);
         const size_t links_u32 = (patches + 1u) / 2u;
-        const size_t u32_needed = 2u * ex_cells + static_cast<size_t>(2 * scols) + 128u + links_u32;
+        const size_t patch_sup_words = (patches + 31u) / 32u;
+        const size_t u32_needed = 2u * ex_cells + static_cast<size_t>(2 * scols) + 128u + links_u32 + patch_sup_words;
         const size_t u8_needed = scells + 2u * patches;
         if (!sfm_geom_u32_.is_valid() || sfm_geom_u32_.numel() < u32_needed)
             sfm_geom_u32_ = Tensor::empty({u32_needed}, Device::CUDA, DataType::Int32);
@@ -2641,6 +2917,7 @@ namespace lfs::training {
             .flood_links = reinterpret_cast<uint16_t*>(gain_hist_ptr + 128u),
             .flood_a = u8_base + scells,
             .flood_b = u8_base + scells + patches,
+            .patch_sup = gain_hist_ptr + 128u + links_u32,
             .mv_thumbs = mv_thumbs};
 
         const float* points_ptr = nullptr;
@@ -3600,6 +3877,47 @@ namespace lfs::training {
             res_grad_ = {};
             res_hits_ = {};
         }
+    }
+
+    std::optional<std::array<float, 3>> compute_fisheye_skybox_skip_circle(
+        const std::array<float, 3>& guard_circle,
+        const int render_width,
+        const int render_height,
+        const bool calibration_active,
+        const float solver_reach_frac,
+        const float loaded_displacement_px,
+        const float safety_margin_px) noexcept {
+        const float cx_norm = guard_circle[0];
+        const float cy_norm = guard_circle[1];
+        const float r_norm = guard_circle[2];
+        if (render_width <= 0 || render_height <= 0 ||
+            !std::isfinite(cx_norm) || !std::isfinite(cy_norm) || !std::isfinite(r_norm) || r_norm <= 0.0f ||
+            !std::isfinite(safety_margin_px) || safety_margin_px < 0.0f) {
+            return std::nullopt;
+        }
+        const float min_render_dim = static_cast<float>(std::min(render_width, render_height));
+        float max_warp_px = 0.0f;
+        if (calibration_active) {
+            if (!std::isfinite(solver_reach_frac) || solver_reach_frac < 0.0f ||
+                !std::isfinite(loaded_displacement_px) || loaded_displacement_px < 0.0f) {
+                return std::nullopt;
+            }
+            const float solver_reach_px = solver_reach_frac * min_render_dim;
+            max_warp_px = std::max(solver_reach_px, loaded_displacement_px);
+            if (!std::isfinite(max_warp_px) || max_warp_px < 0.0f) {
+                return std::nullopt;
+            }
+        }
+        const float r_skip_px = r_norm * min_render_dim + max_warp_px + safety_margin_px;
+        const float cx_px = cx_norm * static_cast<float>(render_width);
+        const float cy_px = cy_norm * static_cast<float>(render_height);
+        const float max_corner_dist = std::hypot(
+            std::max(cx_px, static_cast<float>(render_width) - cx_px),
+            std::max(cy_px, static_cast<float>(render_height) - cy_px));
+        if (!std::isfinite(r_skip_px) || r_skip_px <= 0.0f || r_skip_px >= max_corner_dist) {
+            return std::nullopt;
+        }
+        return std::array<float, 3>{cx_norm, cy_norm, r_skip_px / min_render_dim};
     }
 
 } // namespace lfs::training

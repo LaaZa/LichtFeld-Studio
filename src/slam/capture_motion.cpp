@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "capture_motion.hpp"
+#include "engine/map.hpp"
 #include "gpmf_metadata.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
@@ -10,7 +11,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/logger.hpp>
+#include <iterator>
+#include <map>
 #include <numbers>
+#include <set>
+#include <span>
 
 namespace lfs::slam {
     namespace {
@@ -20,6 +26,35 @@ namespace lfs::slam {
             const size_t index = std::min(values.size() - 1, static_cast<size_t>(fraction * (values.size() - 1)));
             std::nth_element(values.begin(), values.begin() + index, values.end());
             return values[index];
+        }
+
+        // Integrate the reported 3D speed on the exact video interval. Never
+        // extrapolate through the ends of the clip, a missing cue or a hover.
+        std::optional<double> flightDistance(const std::vector<DjiFlightSample>& track, double start, double end) {
+            auto next = std::upper_bound(track.begin(), track.end(), start,
+                                         [](double t, const auto& sample) { return t < sample.time_s; });
+            if (next == track.begin() || end > track.back().time_s)
+                return std::nullopt;
+            auto speed = [](const DjiFlightSample& sample) {
+                if (!sample.horizontal_speed_mps || !sample.vertical_speed_mps ||
+                    !(*sample.horizontal_speed_mps >= 0.0))
+                    return 0.0;
+                return std::hypot(*sample.horizontal_speed_mps, *sample.vertical_speed_mps);
+            };
+            double distance = 0.0;
+            double v0 = speed(*std::prev(next));
+            for (; next != track.end() && start < end; ++next) {
+                const double t0 = std::prev(next)->time_s;
+                const double dt = next->time_s - t0;
+                const double v1 = speed(*next);
+                if (!(dt > 0.0 && dt <= 1.5 && v0 >= 1.0 && v0 <= 60.0 && v1 >= 1.0 && v1 <= 60.0))
+                    return std::nullopt;
+                const double t1 = std::min(end, next->time_s);
+                distance += (t1 - start) * std::lerp(v0, v1, (0.5 * (start + t1) - t0) / dt);
+                start = t1;
+                v0 = v1;
+            }
+            return distance;
         }
 
         Eigen::Vector3d estimateStationaryGyroBias(const std::vector<ViImuSample>& imu) {
@@ -1306,4 +1341,214 @@ namespace lfs::slam {
         }
         return result;
     }
+
+    namespace {
+        struct HeightFix {
+            double time;
+            glm::dvec3 center;
+            double height;
+            double rise;
+            double expected_rise;
+        };
+
+        // Fit h = dot(up, center) + offset in meters. A plane or line of
+        // camera centers cannot distinguish gravity from an inclined route.
+        std::optional<glm::dvec3> flightUp(std::span<const HeightFix> fixes) {
+            if (fixes.size() < 12)
+                return std::nullopt;
+            const double n = double(fixes.size());
+            glm::dvec3 mean(0.0);
+            double height = 0.0;
+            double rise_error = 0.0, rise_energy = 0.0;
+            for (const auto& f : fixes) {
+                mean += f.center / n;
+                height += f.height / n;
+                const double error = f.rise - f.expected_rise;
+                rise_error += error * error;
+                rise_energy += f.expected_rise * f.expected_rise;
+            }
+            // Speed magnitude alone cannot distinguish up from down.
+            if (!(rise_error < 0.25 * rise_energy))
+                return std::nullopt;
+            double scatter[3][3]{}, values[3]{}, axes[3][3]{};
+            glm::dvec3 rhs(0.0);
+            double variance = 0.0;
+            for (const auto& f : fixes) {
+                const auto x = f.center - mean;
+                const double h = f.height - height;
+                rhs += x * h;
+                variance += h * h;
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j)
+                        scatter[i][j] += x[i] * x[j];
+            }
+            detail::symmetricEigen3x3(scatter, values, axes);
+            // Require measurable relief, at least 0.5 m RMS on the weakest
+            // axis and a well-conditioned fit independent of flight length.
+            if (variance < 4.0 * n || values[0] < std::max(0.25 * n, 0.001 * values[2]))
+                return std::nullopt;
+            glm::dvec3 up(0.0);
+            for (int i = 0; i < 3; ++i) {
+                const glm::dvec3 axis(axes[0][i], axes[1][i], axes[2][i]);
+                up += axis * (glm::dot(axis, rhs) / values[i]);
+            }
+            // Height must agree with the speed-derived units. Even a small
+            // residual can overwhelm the weakest axis of a near-planar flight.
+            const double residual = variance - glm::dot(up, rhs);
+            if (!gravityDirectionValid(up) || std::abs(glm::length(up) - 1.0) > 0.15 ||
+                !(residual <= std::min({n, 0.01 * variance, 0.1 * values[0]})))
+                return std::nullopt;
+            return glm::normalize(up);
+        }
+
+        GravityAlignment flightGravity(const engine::SlamMap& map, const RecordingMetadata& metadata, double scale) {
+            std::vector<std::vector<HeightFix>> clips(metadata.flight_tracks.size());
+            for (const auto& [id, kf] : map.keyframes) {
+                if (!kf || kf->erased)
+                    continue;
+                const auto& track = metadata.flight_tracks[kf->clip_id];
+                const auto time = kf->source_local_timestamp;
+                const auto b = std::ranges::lower_bound(track, time, {}, &DjiFlightSample::time_s);
+                if (b == track.begin() || b == track.end())
+                    continue;
+                const auto& a = *std::prev(b);
+                const double dt = b->time_s - a.time_s;
+                if (!a.relative_height_m || !b->relative_height_m || !a.vertical_speed_mps || !b->vertical_speed_mps || dt > 1.5)
+                    continue;
+                const double h = std::lerp(*a.relative_height_m, *b->relative_height_m, (time - a.time_s) / dt);
+                const Eigen::Vector3d center = scale * kf->pose_cw.center();
+                if (!center.allFinite() || !std::isfinite(h))
+                    return {};
+                const double rise = *b->relative_height_m - *a.relative_height_m;
+                const double expected = 0.5 * dt * (*a.vertical_speed_mps + *b->vertical_speed_mps);
+                clips[kf->clip_id].push_back({time, {center.x(), center.y(), center.z()}, h, rise, expected});
+            }
+            // Each clip has its own altitude datum. Require independent halves
+            // and all clips to agree before replacing the visual estimate.
+            GravityAlignment result;
+            glm::dvec3 sum(0.0);
+            for (auto& clip : clips) {
+                std::ranges::sort(clip, {}, &HeightFix::time);
+                const std::span<const HeightFix> fixes(clip);
+                const auto mid = fixes.size() / 2;
+                for (auto part : {fixes.first(mid), fixes.subspan(mid)}) {
+                    const auto up = flightUp(part);
+                    if (!up || (result.samples && glm::dot(glm::normalize(sum), *up) < std::cos(5.0 * kDegToRad)))
+                        return {};
+                    sum += *up * double(part.size());
+                    result.samples += part.size();
+                }
+            }
+            result.down_map = -glm::normalize(sum);
+            result.rotation = gravityShortestArc(result.down_map);
+            result.source = GravitySource::FlightHeight;
+            result.available = true;
+            return result;
+        }
+    } // namespace
+
+    std::optional<FlightAlignment> estimateFlightAlignment(const engine::SlamMap& map, const engine::CameraModel& camera,
+                                                           const RecordingMetadata& metadata, const std::stop_token stop) {
+        const auto& tracks = metadata.flight_tracks;
+        if (tracks.empty() || camera.isRig() || stop.stop_requested())
+            return std::nullopt;
+
+        std::lock_guard lock(map.mutex);
+        struct Segment {
+            std::vector<const engine::Keyframe*> views;
+            std::vector<double> ratios;
+        };
+        std::map<std::pair<uint32_t, uint32_t>, Segment> groups;
+        for (const auto& [id, kf] : map.keyframes) {
+            if (!kf || kf->erased)
+                continue;
+            if (kf->clip_id >= tracks.size() || kf->motion.position_enu || kf->motion.gps_track ||
+                kf->motion.source || !std::isfinite(kf->source_local_timestamp))
+                return std::nullopt;
+            groups[{kf->clip_id, kf->spanning_root}].views.push_back(kf.get());
+        }
+
+        // A speed integral measures path length, not displacement. Use disjoint,
+        // nearly straight stretches with at least one intermediate visual check.
+        // Never fit across clip boundaries, relocalizations or long tracking gaps.
+        std::vector<double> votes;
+        for (auto& [key, segment] : groups) {
+            auto& [views, ratios] = segment;
+            const auto& track = tracks[key.first];
+            if (track.size() < 2 || stop.stop_requested())
+                return std::nullopt;
+            for (size_t i = 1; i < track.size(); ++i)
+                if (!(track[i].time_s > track[i - 1].time_s))
+                    return std::nullopt;
+            std::ranges::sort(views, {}, &engine::Keyframe::source_local_timestamp);
+            size_t start = 0;
+            double path = 0.0;
+            for (size_t i = 1; i < views.size(); ++i) {
+                const auto& a = *views[start];
+                const auto& b = *views[i];
+                const auto& prev = *views[i - 1];
+                const double dt = b.source_local_timestamp - prev.source_local_timestamp;
+                if (dt > 0.0 && dt <= 3.0) {
+                    path += (b.pose_cw.center() - prev.pose_cw.center()).norm();
+                    const double duration = b.source_local_timestamp - a.source_local_timestamp;
+                    if (i == start + 1 || duration < 2.0)
+                        continue;
+                    const double chord = (b.pose_cw.center() - a.pose_cw.center()).norm();
+                    if (duration <= 6.0 && chord > 1e-6 && chord >= 0.97 * path) {
+                        if (const auto meters = flightDistance(track, a.source_local_timestamp, b.source_local_timestamp))
+                            ratios.push_back(*meters / chord);
+                    }
+                }
+                start = i;
+                path = 0.0;
+            }
+            if (ratios.size() < 2)
+                return std::nullopt;
+            if (ratios.size() >= 3)
+                votes.insert(votes.end(), ratios.begin(), ratios.end());
+        }
+        if (votes.size() < 8)
+            return std::nullopt;
+        const double scale = quantile(votes, 0.5);
+        if (!(scale >= 1e-3 && scale <= 1e3) || std::abs(scale - 1.0) <= 1e-3)
+            return std::nullopt;
+        // A long segment must not outvote another segment with incompatible units.
+        for (const auto& [key, segment] : groups) {
+            const auto& [views, ratios] = segment;
+            const auto inliers = std::ranges::count_if(ratios, [scale](double r) { return std::abs(r / scale - 1.0) <= 0.15; });
+            if (3 * size_t(inliers) < 2 * ratios.size())
+                return std::nullopt;
+            if (ratios.size() >= 3)
+                continue;
+            // A reconnected segment keeps its original spanning root. Two
+            // agreeing windows may confirm (never vote for) the scale only if
+            // distinct views on both sides share strong, direct visual links.
+            std::set<uint32_t> local, external;
+            for (const auto* view : views) {
+                for (auto [id, weight] : view->covisibility) {
+                    if (weight < 12)
+                        continue;
+                    const auto other = map.getKeyframe(id);
+                    if (!other || other->clip_id != key.first || other->spanning_root == key.second)
+                        continue;
+                    const auto anchor = groups.find({key.first, other->spanning_root});
+                    if (anchor != groups.end() && anchor->second.ratios.size() >= 3) {
+                        local.insert(view->id);
+                        external.insert(id);
+                    }
+                }
+            }
+            if (local.size() < 2 || external.size() < 2)
+                return std::nullopt;
+        }
+        if (stop.stop_requested())
+            return std::nullopt;
+        auto gravity = flightGravity(map, metadata, scale);
+        if (stop.stop_requested())
+            return std::nullopt;
+        LOG_INFO("Flight speed map rescaling: {:.5f} m/unit across {} intervals in {} segments",
+                 scale, votes.size(), groups.size());
+        return FlightAlignment{scale, std::move(gravity)};
+    }
+
 } // namespace lfs::slam
