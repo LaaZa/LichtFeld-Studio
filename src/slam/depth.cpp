@@ -13,6 +13,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <compare>
 #include <core/cuda/undistort/undistort.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -2045,10 +2046,6 @@ namespace lfs::slam {
         }
 
         bool eligible_camera(const CameraSample& c, const DepthStepRequest& req) {
-            if (c.id == UINT32_MAX)
-                return false;
-            if (req.inference_view_ids && !req.inference_view_ids->contains(c.id))
-                return false;
             if (!depthCameraHasAdmissionAnchors(c)) {
                 // The native calibrated provider has already materialized this view;
                 // its optical-Z map does not require sparse anchors for fusion.
@@ -5515,9 +5512,15 @@ namespace lfs::slam {
         }
 
         std::unordered_set<uint32_t> present;
-        for (const auto& c : depthCameraSamples(state))
-            if (c.id != UINT32_MAX && (!request.inference_view_ids || request.inference_view_ids->contains(c.id)))
-                present.insert(c.id);
+        std::vector<const CameraSample*> eligible, need_infer;
+        for (const auto& c : depthCameraSamples(state)) {
+            if (c.id == UINT32_MAX || !std::isfinite(c.timestamp) ||
+                (request.inference_view_ids && !request.inference_view_ids->contains(c.id)))
+                continue;
+            present.insert(c.id);
+            if (eligible_camera(c, request))
+                eligible.push_back(&c);
+        }
         for (auto it = p.cache.begin(); it != p.cache.end();) {
             if (!present.contains(it->first)) {
                 if (p.have_surface && p.surface_dependency_complete && p.depends_on_surface(it->first))
@@ -5528,33 +5531,38 @@ namespace lfs::slam {
                 ++it;
         }
 
-        std::vector<const CameraSample*> eligible, need_infer;
+        // Submaps attach in seam order, including chunks of the same video.
+        // Space views on each clip's timeline without reordering the snapshot
+        // or changing the live worker's preselected inference queue.
+        if (!request.views_preselected) {
+            const auto by_clip_time = [](const CameraSample* a, const CameraSample* b) {
+                if (a->source_video_index != b->source_video_index)
+                    return a->source_video_index < b->source_video_index;
+                return std::weak_order(a->timestamp, b->timestamp) < 0;
+            };
+            if (!std::is_sorted(eligible.begin(), eligible.end(), by_clip_time))
+                std::stable_sort(eligible.begin(), eligible.end(), by_clip_time);
+        }
         const double gap = view_gap(state, request);
-        double last_time = -1;
-        for (const auto& c : depthCameraSamples(state)) {
-            if (!eligible_camera(c, request))
-                continue;
-            eligible.push_back(&c);
-            auto cached = p.cache.find(c.id);
+        const CameraSample* last = nullptr;
+        for (const auto* c : eligible) {
+            auto cached = p.cache.find(c->id);
             if (cached != p.cache.end()) {
-                if (!p.cache_input_matches(cached->second, c, state, request)) {
-                    if (p.have_surface && p.surface_dependency_complete && p.depends_on_surface(c.id))
+                if (!p.cache_input_matches(cached->second, *c, state, request)) {
+                    if (p.have_surface && p.surface_dependency_complete && p.depends_on_surface(c->id))
                         p.invalidate_surface_certificate();
                     p.cache.erase(cached);
                     ++diag.views_superseded;
-                    need_infer.push_back(&c);
-                    last_time = c.timestamp;
-                    continue;
+                    need_infer.push_back(c);
                 }
-                last_time = c.timestamp;
-                continue;
-            }
-            if (!request.views_preselected && last_time >= 0 && c.timestamp - last_time < gap) {
+            } else if (!request.views_preselected && last && last->source_video_index == c->source_video_index &&
+                       c->timestamp - last->timestamp < gap) {
                 ++diag.views_deferred;
                 continue;
+            } else {
+                need_infer.push_back(c);
             }
-            need_infer.push_back(&c);
-            last_time = c.timestamp;
+            last = c;
         }
         diag.eligible_keyframes = eligible.size();
         state.depth_total = eligible.size();
