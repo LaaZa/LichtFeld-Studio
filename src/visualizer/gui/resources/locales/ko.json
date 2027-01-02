@@ -1244,6 +1244,7 @@
     "zoom": "줌"
   },
   "preferences": {
+    "default_focal_length_hint": "새 프로젝트의 초점 거리(10–200 mm)입니다. 기본값을 적용해도 현재 초점 거리는 유지됩니다.",
     "marketplace": "마켓플레이스",
     "marketplace_layout": "레이아웃",
     "marketplace_git_checkout_description": "소스 압축 파일 대신 Git 저장소를 복제하여 플러그인 폴더에서 변경 사항을 살펴보고 Git 도구를 사용할 수 있습니다. Git이 필요하며, 없으면 압축 파일을 사용합니다.",
@@ -1524,6 +1525,8 @@
     "scale_distance": "거리 기준 크기 조절"
   },
   "toolbar": {
+    "move_speed_hint": "WASD 이동 속도입니다. 드래그하여 조절하거나 클릭하여 값을 입력하세요.",
+    "walk_speed_hint": "걷기 속도(장면 단위/초)입니다. 드래그하여 조절하거나 클릭하여 값을 입력하세요.",
     "selection": "선택",
     "translate": "이동",
     "rotate": "회전",
@@ -1600,6 +1603,10 @@
     "render_modes": "렌더링 모드"
   },
   "transform": {
+    "bake_done": "변환을 적용했습니다. 업데이트된 노드 수: {}",
+    "scale_done": "{}배로 크기를 조정했습니다",
+    "scale_locked": "모든 대상이 잠겨 있습니다.",
+    "scale_failed": "선택한 대상의 크기를 조정할 수 없습니다.",
     "scale_apriltag": "AprilTag로 장면 크기 조정",
     "node": "노드: %s",
     "world": "월드",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "시작 플러그인 {}을(를) 사용할 수 없습니다: 매니페스트가 올바르지 않습니다",
     "plugin_incompatible_api": "시작 플러그인 {}을(를) 불러올 수 없습니다: 플러그인 API 버전이 일치하지 않습니다",
     "plugin_load_failed": "시작 플러그인 {}을(를) 불러오지 못했습니다",
+    "plugin_interrupted": "시작이 중단되어 {} 플러그인을 건너뛰었습니다. 다시 시도하려면 직접 로드하세요.",
     "gpu_kernels_checking": "GPU 커널 확인 중",
     "gpu_kernels_waiting": "다른 인스턴스가 GPU 커널을 준비하기를 기다리는 중",
     "gpu_kernels_progress": "GPU 커널 준비 중...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "예",
     "confirm_uninstall_no": "아니요",
     "load_on_startup": "시작 시 로드",
+    "settings_unreadable": "설정을 읽을 수 없습니다. 권한을 확인하세요.",
     "view.grid": "그리드 보기",
     "view.list": "목록 보기",
     "registry_loaded.one": "레지스트리를 불러왔습니다: 마켓플레이스 카탈로그에 플러그인 {count}개가 있습니다.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "실시간 SLAM 카메라 미리보기에 마스크 영역을 표시하여 제외된 부분을 확인합니다."
   },
   "capture": {
+    "exact_operator_masks": "프레임별 촬영자 마스크 정밀 조정",
+    "exact_operator_masks_hint": "추적 샘플 사이에서 선택한 프레임에 SAM 2를 적용합니다. 시간이 더 걸리며 확실하지 않으면 추적 마스크를 유지합니다.",
     "flight_height_alignment": "DJI 비행 고도로 수직 방향 추정",
     "range_reset_all_intervals": "모든 구간 및 프레임 밀도 초기화",
     "range_reset_clip_intervals": "이 클립의 구간 초기화",

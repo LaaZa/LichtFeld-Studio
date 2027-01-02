@@ -14,6 +14,7 @@ import time
 import traceback
 import types
 import uuid
+from contextlib import ExitStack
 from _lfs_path_io import Path
 from typing import Callable, Dict, List, Optional
 
@@ -43,6 +44,7 @@ from .installer import (
     write_plugin_source_metadata,
 )
 from .plugin import PluginInfo, PluginInstance, PluginState, validate_plugin_name
+from .private_directory import locked_sidecar
 from .registry import RegistryClient, RegistryPluginInfo, RegistryVersionInfo
 from .watcher import PluginWatcher
 
@@ -87,6 +89,7 @@ except Exception:
     pass
 
 MODULE_PREFIX = "lfs_plugins"
+_PRELOAD_WARNING_SECONDS = 30
 
 
 class PluginManager:
@@ -428,7 +431,102 @@ class PluginManager:
     ) -> bool:
         """Load a plugin by name."""
         with self._plugin_lifecycle(name):
-            return self._load_locked(name, on_progress, on_stage, should_cancel)
+            loaded = self._load_locked(name, on_progress, on_stage, should_cancel)
+            if loaded:
+                # Only a successful explicit retry lifts a previous quarantine.
+                marker = self._preload_marker(name)
+                try:
+                    if marker.exists():
+                        with locked_sidecar(marker.with_suffix(".lock"), blocking=False):
+                            marker.unlink(missing_ok=True)
+                except OSError as error:
+                    _log.warning("Could not clear startup marker for %s: %s", name, error)
+            return loaded
+
+    def _preload_marker(self, name: str) -> Path:
+        root = Path(os.environ.get("LFS_RESOLVED_DATA_DIR", self._plugins_dir.parent / "data"))
+        return root / "plugin-preload" / f"plugin-{name}.loading"
+
+    def load_startup(
+        self,
+        name: str,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_stage: Optional[Callable[[str, str], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ) -> bool | None:
+        """Load a pre-registered plugin, returning None for an interrupted startup."""
+        with self._plugin_lifecycle(name), ExitStack() as locks:
+            plugin = self._plugins[name]
+            if plugin.state == PluginState.ACTIVE:
+                return True
+            self._raise_if_cancelled(should_cancel)
+            marker = self._preload_marker(name)
+            try:
+                # Never mistake another running instance for a crashed one.
+                locks.enter_context(locked_sidecar(marker.with_suffix(".lock"), blocking=False))
+                if marker.exists():
+                    plugin.state = PluginState.DISABLED
+                    plugin.error = _localized_progress(
+                        "startup.plugin_interrupted",
+                        "{} skipped after an interrupted startup. Load it manually to retry.", name,
+                    )
+                    plugin.error_traceback = None
+                    _log.warning("Skipping startup of %s: %s", name, plugin.error)
+                    return None
+            except OSError as error:
+                _log.warning("Startup recovery unavailable for %s: %s", name, error)
+                marker = None
+
+            armed = False
+            phase = "environment"
+            worker = threading.get_ident()
+
+            def report_stall():
+                frame = sys._current_frames().get(worker)
+                if frame is None:
+                    return
+                # Do not log source lines or locals from third-party plugins.
+                stack = traceback.StackSummary.extract(traceback.walk_stack(frame), limit=20, lookup_lines=False)
+                locations = "\n".join(f"  {item.filename}:{item.lineno} in {item.name}" for item in stack)
+                _log.warning("Plugin %s still loading after %ss (phase=%s)\n%s",
+                             name, _PRELOAD_WARNING_SECONDS, phase, locations)
+
+            def stage(current, detail):
+                nonlocal phase, armed
+                phase = current
+                _log.info("Plugin preload: %s (phase=%s)", name, phase)
+                if on_stage:
+                    on_stage(current, detail)
+                # An interrupted uv sync has its own recovery path. Only mark
+                # stages executing plugin code, including activation callbacks.
+                if marker is not None:
+                    try:
+                        if phase == "import":
+                            marker.touch(exist_ok=False)
+                            armed = True
+                        elif phase == "dependencies" and armed:
+                            marker.unlink(missing_ok=True)
+                            armed = False
+                    except OSError as error:
+                        _log.warning("Could not update startup marker for %s: %s", name, error)
+
+            watchdog = threading.Timer(_PRELOAD_WARNING_SECONDS, report_stall)
+            watchdog.daemon = True
+            try:
+                watchdog.start()
+            except RuntimeError as error:
+                _log.warning("Could not start plugin watchdog for %s: %s", name, error)
+            try:
+                return self._load_locked(name, on_progress, stage, should_cancel)
+            finally:
+                watchdog.cancel()
+                if watchdog.is_alive():
+                    watchdog.join()
+                if armed:
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError as error:
+                        _log.warning("Could not clear startup marker for %s: %s", name, error)
 
     def _load_locked(
         self,
@@ -470,26 +568,26 @@ class PluginManager:
             installer.install_dependencies(progress_fn, should_cancel)
             t_deps = time.monotonic()
 
-            self._raise_if_cancelled(should_cancel)
-            plugin.state = PluginState.LOADING
-            self._emit_stage(on_stage, "import", f"Importing {name}")
-            try:
-                self._load_module(plugin)
-            except ImportError as import_err:
-                if not self._attempt_venv_import_repair(
-                    plugin, installer, import_err, progress_fn, should_cancel, on_stage
-                ):
-                    raise
+            # Dependencies may first be imported by on_load. Both stages share
+            # one repair attempt and must restart together after rollback.
+            for attempt in range(2):
                 self._raise_if_cancelled(should_cancel)
                 plugin.state = PluginState.LOADING
                 self._emit_stage(on_stage, "import", f"Importing {name}")
-                self._load_module(plugin)
-            t_module = time.monotonic()
-
-            self._raise_if_cancelled(should_cancel)
-            self._emit_stage(on_stage, "activation", f"Activating {name}")
-            if hasattr(plugin.module, "on_load"):
-                plugin.module.on_load()
+                try:
+                    self._load_module(plugin)
+                    t_module = time.monotonic()
+                    self._raise_if_cancelled(should_cancel)
+                    self._emit_stage(on_stage, "activation", f"Activating {name}")
+                    if hasattr(plugin.module, "on_load"):
+                        plugin.module.on_load()
+                    break
+                except ImportError as import_err:
+                    self._raise_if_cancelled(should_cancel)
+                    if attempt or not self._attempt_venv_import_repair(
+                        plugin, installer, import_err, progress_fn, should_cancel, on_stage
+                    ):
+                        raise
             t_onload = time.monotonic()
 
             self._raise_if_cancelled(should_cancel)
@@ -523,7 +621,7 @@ class PluginManager:
             raise
         except Exception as e:
             error_traceback = traceback.format_exc()
-            self._rollback_failed_load(plugin)
+            self._rollback_failed_load(plugin, e)
             plugin.state = PluginState.ERROR
             plugin.error = str(e)
             plugin.error_traceback = error_traceback
@@ -598,14 +696,17 @@ class PluginManager:
         if total_ms >= self._SLOW_TOTAL_THRESHOLD_MS:
             _log.warning("Plugin '%s' module load took %.0fms", plugin_name, total_ms)
 
-    def _rollback_failed_load(self, plugin: PluginInstance) -> None:
+    def _rollback_failed_load(self, plugin: PluginInstance, cause: Exception | None = None) -> None:
         """Best-effort cleanup after import or activation fails."""
         name = plugin.info.name
         if plugin.module and hasattr(plugin.module, "on_unload"):
             try:
                 plugin.module.on_unload()
-            except Exception:
-                _log.exception("Failed to run on_unload while rolling back '%s'", name)
+            except Exception as error:
+                # Cleanup may repeat the same lazy import that failed on activation.
+                if not (isinstance(cause, ImportError) and isinstance(error, ImportError)
+                        and str(error) == str(cause)):
+                    _log.exception("Failed to run on_unload while rolling back '%s'", name)
 
         try:
             CapabilityRegistry.instance().unregister_all_for_plugin(name)
@@ -736,8 +837,11 @@ class PluginManager:
 
         venv_site = self._get_venv_site_packages(plugin)
         corrupted = installer.find_corrupted_distributions(venv_site)
-        in_venv = self._traceback_originates_in_venv(import_err, plugin.venv_path)
-        if not corrupted and not in_venv:
+        # _load_module publishes the module only after import succeeds. During
+        # activation a missing driver can also raise inside a healthy venv.
+        # Only replay on_load when RECORD identifies a broken distribution.
+        if not corrupted and (plugin.module is not None or
+                              not self._traceback_originates_in_venv(import_err, plugin.venv_path)):
             return False
 
         _log.warning(
@@ -747,7 +851,7 @@ class PluginManager:
             import_err,
             corrupted or "unknown",
         )
-        self._rollback_failed_load(plugin)
+        self._rollback_failed_load(plugin, import_err)
         self._evict_venv_modules(plugin)
 
         self._raise_if_cancelled(should_cancel)
@@ -958,7 +1062,7 @@ class PluginManager:
             prefs = SettingsManager.instance().get(info.name)
             if prefs.get("load_on_startup", False):
                 _log.info("load_all: loading %s (user-enabled)", info.name)
-                success = self.load(info.name)
+                success = bool(self.load_startup(info.name))
                 results[info.name] = success
                 if not success:
                     plugin = self._plugins.get(info.name)

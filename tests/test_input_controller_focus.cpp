@@ -329,6 +329,54 @@ namespace lfs::vis {
         services().clear();
     }
 
+    TEST_F(InputControllerFocusTest, MovementSpeedFollowsFocusAndWalkWithoutMovingEitherCamera) {
+        SceneManager manager;
+        services().set(&manager);
+        auto& scene = manager.getScene();
+        const auto floor = scene.addCollision("Floor", collision_test::box({-8, -1, -8}, {16, 1, 16}));
+        scene.setNodeTransform(floor, lfs::rendering::VISUALIZER_TO_DATA_WORLD_AXES_4);
+        Viewport primary;
+        InputController controller(nullptr, primary);
+        RenderingManager rendering;
+        services().set(&rendering);
+        rendering.restoreSplitViewMode(SplitViewMode::IndependentDual, primary);
+        auto& secondary = rendering.resolvePanelViewport(primary, SplitViewPanelId::Right);
+        primary.camera.t = {-4, 1.7f, 0};
+        secondary.camera.t = {4, 1.7f, 0};
+        controller.setMovementSpeed(6.5f);
+        rendering.setFocusedSplitPanel(SplitViewPanelId::Right);
+        EXPECT_TRUE(controller.movementUsesSecondaryViewport());
+        controller.setMovementSpeed(12.5f);
+        EXPECT_FLOAT_EQ(primary.camera.getWasdSpeed(), 6.5f);
+        EXPECT_FLOAT_EQ(secondary.camera.getWasdSpeed(), 12.5f);
+        using Mode = InputController::CameraNavigationMode;
+        ASSERT_TRUE(controller.setCameraNavigationMode(Mode::Walk));
+        const auto before = secondary.camera.t;
+        controller.setMovementSpeed(0.5f);
+        controller.handleKey(input::KEY_EQUAL, input::ACTION_PRESS, input::KEYMOD_CTRL);
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 0.6f);
+        EXPECT_FLOAT_EQ(controller.walk_settings.speed, 0.6f);
+        EXPECT_EQ(secondary.camera.t, before);
+        controller.setMovementSpeed(std::numeric_limits<float>::quiet_NaN());
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 0.6f);
+        controller.setMovementSpeed(1000.f);
+        controller.handleKey(input::KEY_EQUAL, input::ACTION_PRESS, input::KEYMOD_CTRL);
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 1000.f);
+        EXPECT_EQ(secondary.camera.t, before);
+        controller.setMovementSpeed(0.6f);
+        for (auto mode : {Mode::Orbit, Mode::Trackball, Mode::FPV, Mode::Drone}) {
+            ASSERT_TRUE(controller.setCameraNavigationMode(mode));
+            EXPECT_FLOAT_EQ(controller.movementSpeed(), 12.5f);
+            EXPECT_FLOAT_EQ(controller.walk_settings.speed, 0.6f);
+        }
+        controller.setMovementSpeed(200.0f);
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 100.0f);
+        rendering.setFocusedSplitPanel(SplitViewPanelId::Left);
+        EXPECT_FALSE(controller.movementUsesSecondaryViewport());
+        EXPECT_FLOAT_EQ(controller.movementSpeed(), 6.5f);
+        services().clear();
+    }
+
     TEST_F(InputControllerFocusTest, NavigationModeChangesRequestGuiRedraw) {
         using Mode = InputController::CameraNavigationMode;
         const Mode modes[] = {Mode::Orbit, Mode::Trackball, Mode::FPV, Mode::Drone};
@@ -938,6 +986,43 @@ namespace lfs::vis {
         controller.handleKey(input::KEY_ESCAPE, input::ACTION_PRESS, input::KEYMOD_NONE);
         EXPECT_EQ(router.keyboardFocus(), input::InputTarget::Gui);
         EXPECT_FALSE(router.isViewportKeyboardFocused());
+    }
+
+    TEST_F(InputControllerFocusTest, SceneShortcutsUseLiveViewportSelectionAndRespectTextFocus) {
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        input::InputRouter router;
+        router.setInputController(&controller);
+        controller.setInputRouter(&router);
+        SceneManager manager;
+        services().set(&manager);
+        auto& scene = manager.getScene();
+        const auto first = scene.addGroup("First");
+        const auto second = scene.addGroup("Second");
+        manager.selectNodesById({first});
+        const auto press = [&](int key) {
+            controller.handleKey(key, input::ACTION_PRESS, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+            controller.handleKey(key, input::ACTION_RELEASE, input::KEYMOD_CTRL | input::KEYMOD_SHIFT);
+        };
+        press(input::KEY_H);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        router.focusViewportKeyboard();
+        gui::guiFocusState().want_text_input = true;
+        press(input::KEY_A);
+        press(input::KEY_H);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 1u);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        gui::guiFocusState().want_text_input = false;
+        router.focusViewportKeyboard();
+        press(input::KEY_H);
+        EXPECT_FALSE(scene.getNodeById(first)->visible);
+        EXPECT_TRUE(scene.getNodeById(second)->visible);
+        press(input::KEY_A);
+        EXPECT_EQ(manager.getSelectedNodeIds().size(), 2u);
+        press(input::KEY_H);
+        EXPECT_TRUE(scene.getNodeById(first)->visible);
+        EXPECT_TRUE(scene.getNodeById(second)->visible);
+        services().clear();
     }
 
     TEST_F(InputControllerFocusTest, ProgrammaticViewportFocusAllowsViewportHotkeys) {

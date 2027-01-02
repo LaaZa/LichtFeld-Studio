@@ -2266,7 +2266,8 @@ def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
     assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab:focus-visible")
     assert "background-color: transparent;" in rule_body(panel_tabs_theme, ".tab.active")
     assert "border-color: @{primary};" in rule_body(panel_tabs_theme, ".tab.active")
-    assert "@{dock.tab_separator}" in panel_tabs_theme
+    assert "border-right-color: @{primary};" in rule_body(right_panel_theme, ".tab-edge")
+    assert "background-color: @{primary};" in rule_body(panel_tabs_theme, ".tab-edge")
 
     hover_rule = rule_body(right_panel_theme, ".tab:hover")
     assert "border-color:" not in hover_rule
@@ -2289,6 +2290,46 @@ def test_right_panel_tabs_keep_stable_boundaries_without_transparent_shell():
     assert "overflow: hidden;" in scene_body_rule
     assert "border-radius: 5dp;" in rule_body(scene_tree_theme, "body")
     assert "border-color: @{border};" in rule_body(scene_tree_theme, "body")
+
+
+def test_movement_scrub_follows_mode_rejects_stale_panel_and_resets_range(toolbar_module, monkeypatch):
+    module, *_ = toolbar_module
+    ui = sys.modules["lichtfeld"].ui
+    state = [1.2, False, False]
+    writes = []
+
+    def set_speed(value, walk, secondary):
+        writes.append((value, walk, secondary))
+        if [walk, secondary] == state[1:]:
+            state[0] = value
+
+    monkeypatch.setattr(ui, "_viewport_movement_speed", lambda: tuple(state), raising=False)
+    monkeypatch.setattr(ui, "_set_viewport_movement_speed", set_speed, raising=False)
+    controller = module._ViewportToolbarController()
+    model = _DataModelStub()
+    controller.bind_model(model)
+    controller.attach_handle(model.handle)
+    assert controller._sync_speed()
+    primary, edit_primary = model.bound_binds["primary_move_speed"]
+    secondary, edit_secondary = model.bound_binds["secondary_move_speed"]
+    assert primary() == 1.2
+    state[0] = 1.44
+    assert controller._sync_speed() and primary() == 1.44
+    state[:] = [0.75, True, True]
+    assert controller._sync_speed()
+    assert model.bound_funcs["speed_walk"]() and model.bound_funcs["speed_secondary"]()
+    edit_primary(9.0)
+    assert secondary() == 0.75
+    edit_secondary(0.35)
+    assert writes[-1] == (0.35, True, True)
+    assert secondary() == 0.35
+    assert not controller._sync_speed()
+    fields = controller._speed_fields
+    for prop in controller._SPEED_FIELDS:
+        assert fields._snap_value(fields._specs[prop], 0.6) == 0.6
+    controller.reset()
+    for prop in controller._SPEED_FIELDS:
+        assert fields._specs[prop] == controller._MOVE_SPEED
 
 
 def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypatch):
@@ -3102,8 +3143,11 @@ def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch
     assert model.bound_funcs["scale_distance_can_reset"]() is False
 
 
-@pytest.mark.parametrize(("applied", "expect_closed"), [(True, True), (False, False)])
-def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, applied, expect_closed):
+@pytest.mark.parametrize(("text", "target", "applied"), [
+    ("2.5", 2.5, True), ("2.5", 2.5, False), ("0", 0.0, False),
+    ("bad", 0.0, False), ("-2", -2.0, False),
+])
+def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkeypatch, text, target, applied):
     module, _hook_calls, _remove_calls = toolbar_module
     lf_stub = sys.modules["lichtfeld"]
     apply_calls = []
@@ -3120,12 +3164,15 @@ def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkey
 
     controller = module._ViewportToolbarController()
     controller._scale_distance_points = 2
-    controller._scale_distance_target_str = "2.5"
+    controller._scale_distance_target_str = text
 
     controller._apply_scale_distance()
 
-    assert apply_calls == [2.5]
-    assert bool(clear_calls) is expect_closed
+    assert apply_calls == [target]
+    assert bool(clear_calls) is applied
+    if not applied:
+        assert controller._scale_distance_target_str == text
+        assert controller._scale_distance_points == 2
 
 
 @pytest.mark.parametrize("render_selector_open", [False, True])
@@ -3148,3 +3195,29 @@ def test_gt_comparison_keeps_the_selection_bar(toolbar_module, monkeypatch, rend
     assert ("hidden" in doc.elements["selection-block"].classes) is render_selector_open
     # Hiding the bar in the middle of a drag ends the drag.
     assert (controller._selection_controls._slider_drag is None) is render_selector_open
+
+
+@pytest.mark.parametrize("layout", ["primary", "secondary"])
+def test_scale_distance_wheel_requires_explicit_apply(toolbar_module, monkeypatch, layout):
+    module, _, _ = toolbar_module
+    apply_calls = []
+    monkeypatch.setattr(
+        sys.modules["lichtfeld"].ui, "apply_scale_distance", apply_calls.append, raising=False
+    )
+    controller = module._ViewportToolbarController()
+    doc = _DocumentStub()
+    field_id = f"{layout}-scale-distance-target"
+    doc.elements[field_id] = field = _ElementStub(field_id)
+    controller._mount_scale_distance(doc)
+    (on_change,) = field.listeners["change"]
+
+    controller._set_scale_distance_target("2.51")
+    parameters = {"linebreak": True, "numeric_step": True}
+    event = SimpleNamespace(type=lambda: "change", get_bool_parameter=parameters.get,
+                            stop_propagation=lambda: None)
+    on_change(event)
+    assert apply_calls == []
+
+    parameters.pop("numeric_step")
+    on_change(event)
+    assert apply_calls == [2.51]

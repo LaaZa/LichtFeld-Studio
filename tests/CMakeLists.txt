@@ -386,6 +386,7 @@ if(BUILD_VISUALIZER_TESTS)
         test_rml_drag_payload.cpp
         test_sdl_rml_key_mapping.cpp
         test_rml_form_control_layout.cpp
+        test_modal_form_behavior.cpp
         test_histogram_layout.cpp
         test_python_console_toolbar_layout.cpp
         test_image_preview_layout.cpp
@@ -1946,6 +1947,7 @@ set(LFS_PYTHON_FAST_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_camera_identity.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_file_revision.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_workflow.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_export_fps.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_sam_bridge.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_rmlui_image_sources.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_runtime_state.py

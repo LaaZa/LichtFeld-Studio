@@ -1253,6 +1253,7 @@
     "zoom": "Yakınlaştır"
   },
   "preferences": {
+    "default_focal_length_hint": "Yeni projeler için odak uzaklığı (10–200 mm). Varsayılanlar uygulandığında mevcut odak uzaklığı korunur.",
     "marketplace": "Mağaza",
     "marketplace_layout": "Düzen",
     "marketplace_git_checkout_description": "Kaynak arşivi yerine bir Git klonu kurar; böylece eklenti klasöründe değişiklikleri inceleyebilir ve Git araçlarını kullanabilirsiniz. Git gerektirir; yoksa arşiv kullanılır.",
@@ -1535,6 +1536,8 @@
     "scale_distance": "Mesafeyle ölçekle"
   },
   "toolbar": {
+    "move_speed_hint": "WASD hızı. Ayarlamak için sürükleyin veya değer girmek için tıklayın.",
+    "walk_speed_hint": "Saniye başına sahne birimi cinsinden yürüme hızı. Ayarlamak için sürükleyin veya değer girmek için tıklayın.",
     "selection": "Seçim",
     "translate": "Taşı",
     "rotate": "Döndür",
@@ -1611,6 +1614,10 @@
     "render_modes": "Render modları"
   },
   "transform": {
+    "bake_done": "Dönüşüm uygulandı. Güncellenen düğüm sayısı: {}",
+    "scale_done": "{} kat ölçeklendi",
+    "scale_locked": "Tüm hedefler kilitli.",
+    "scale_failed": "Seçili hedefler ölçeklenemedi.",
     "scale_apriltag": "Sahneyi AprilTag'lerle ölçekle",
     "node": "Node: %s",
     "world": "Dünya",
@@ -2573,6 +2580,7 @@
     "plugin_invalid_manifest": "{} başlangıç eklentisi kullanılamıyor: geçersiz manifest",
     "plugin_incompatible_api": "{} başlangıç eklentisi yüklenemiyor: eklenti API sürümü uyuşmuyor",
     "plugin_load_failed": "{} başlangıç eklentisi yüklenemedi",
+    "plugin_interrupted": "Başlatma kesildiği için {} atlandı. Yeniden denemek için elle yükleyin.",
     "gpu_kernels_checking": "GPU kernel'leri kontrol ediliyor",
     "gpu_kernels_waiting": "Başka bir örneğin GPU kernel'lerini hazırlaması bekleniyor",
     "gpu_kernels_progress": "GPU kernel'leri hazırlanıyor...",
@@ -3023,6 +3031,7 @@
     "confirm_uninstall_yes": "Evet",
     "confirm_uninstall_no": "Hayır",
     "load_on_startup": "Başlangıçta yükle",
+    "settings_unreadable": "Ayarlar okunamıyor. İzinleri kontrol edin.",
     "view.grid": "Izgara görünümü",
     "view.list": "Liste görünümü",
     "registry_loaded.one": "Kayıt deposu yüklendi: mağaza kataloğunda {count} eklenti var.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Hariç tutulan alanları doğrulamak için canlı SLAM kamera önizlemelerinde maskeli bölgeleri renklendirir."
   },
   "capture": {
+    "exact_operator_masks": "Çekimi yapan kişinin maskesini kare başına iyileştir",
+    "exact_operator_masks_hint": "İzleme örnekleri arasında seçilen karelerde SAM 2 çalıştırılır. Daha uzun sürer. Sonuç belirsizse izleme maskesi korunur.",
     "flight_height_alignment": "Dikey yön DJI uçuş irtifasından tahmin edildi",
     "range_reset_all_intervals": "Tüm aralıkları ve kare yoğunluğunu sıfırla",
     "range_reset_clip_intervals": "Bu klipteki aralıkları sıfırla",

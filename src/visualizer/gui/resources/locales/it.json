@@ -1257,6 +1257,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Focale per i nuovi progetti (10–200 mm). Applicare le impostazioni predefinite mantiene la focale della vista corrente.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Layout",
     "marketplace_git_checkout_description": "Installa un clone Git anziché un archivio dei sorgenti, per esaminare le modifiche e usare Git nella cartella del plugin. Richiede Git; altrimenti viene usato un archivio.",
@@ -1537,6 +1538,8 @@
     "scale_distance": "Scala distanza"
   },
   "toolbar": {
+    "move_speed_hint": "Velocità WASD. Trascina per regolarla o fai clic per digitare un valore.",
+    "walk_speed_hint": "Velocità di camminata in unità di scena al secondo. Trascina per regolarla o fai clic per digitare un valore.",
     "selection": "Selezione",
     "translate": "Trasla",
     "rotate": "Ruota",
@@ -1613,6 +1616,10 @@
     "render_modes": "Modalità di rendering"
   },
   "transform": {
+    "bake_done": "Trasformazione applicata. Nodi aggiornati: {}",
+    "scale_done": "Scala applicata: {}×",
+    "scale_locked": "Tutti gli elementi da scalare sono bloccati.",
+    "scale_failed": "Impossibile applicare la scala agli elementi selezionati.",
     "scale_apriltag": "Ridimensiona la scena con AprilTags",
     "node": "Nodo: %s",
     "world": "Mondo",
@@ -2575,6 +2582,7 @@
     "plugin_invalid_manifest": "Il plugin di avvio {} non è disponibile: manifesto non valido",
     "plugin_incompatible_api": "Impossibile caricare il plugin di avvio {}: versione API non compatibile",
     "plugin_load_failed": "Impossibile caricare il plugin di avvio {}",
+    "plugin_interrupted": "{} ignorato dopo un avvio interrotto. Caricalo manualmente per riprovare.",
     "gpu_kernels_checking": "Verifica dei kernel GPU",
     "gpu_kernels_waiting": "In attesa che un'altra istanza prepari i kernel GPU",
     "gpu_kernels_progress": "Preparazione dei kernel GPU...",
@@ -3025,6 +3033,7 @@
     "confirm_uninstall_yes": "Sì",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Carica all'avvio",
+    "settings_unreadable": "Impostazioni illeggibili. Verifica i permessi.",
     "view.grid": "Vista a griglia",
     "view.list": "Vista a elenco",
     "registry_loaded.one": "Registro caricato: {count} plugin nel catalogo del marketplace.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Colora le aree mascherate nelle anteprime fotocamera SLAM in tempo reale per verificare le zone escluse."
   },
   "capture": {
+    "exact_operator_masks": "Affina maschere operatore per fotogramma",
+    "exact_operator_masks_hint": "Esegue SAM 2 sui fotogrammi selezionati tra i campioni tracciati. Richiede più tempo. Nel dubbio conserva la maschera tracciata.",
     "flight_height_alignment": "Verticale stimata dalla quota di volo DJI",
     "range_reset_all_intervals": "Ripristina tutti gli intervalli e la densità dei fotogrammi",
     "range_reset_clip_intervals": "Ripristina gli intervalli di questa clip",

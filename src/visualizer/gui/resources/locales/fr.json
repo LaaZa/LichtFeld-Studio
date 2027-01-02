@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Longueur focale des nouveaux projets (10–200 mm). L’application des valeurs par défaut conserve la focale actuelle.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Disposition",
     "marketplace_git_checkout_description": "Installe un clone Git plutôt qu’une archive source pour examiner les modifications et utiliser Git dans le dossier du plugin. Nécessite Git ; sinon, une archive est utilisée.",
@@ -1524,6 +1525,8 @@
     "scale_distance": "Mettre à l’échelle par distance"
   },
   "toolbar": {
+    "move_speed_hint": "Vitesse WASD. Faites glisser pour régler ou cliquez pour saisir une valeur.",
+    "walk_speed_hint": "Vitesse de marche en unités de scène par seconde. Faites glisser pour régler ou cliquez pour saisir une valeur.",
     "selection": "Sélection",
     "translate": "Translater",
     "rotate": "Rotation",
@@ -1600,6 +1603,10 @@
     "render_modes": "Modes de rendu"
   },
   "transform": {
+    "bake_done": "Transformation appliquée. Nœuds mis à jour : {}",
+    "scale_done": "Facteur d’échelle appliqué : {}×",
+    "scale_locked": "Toutes les cibles sont verrouillées.",
+    "scale_failed": "Impossible de mettre à l’échelle les éléments sélectionnés.",
     "scale_apriltag": "Mettre la scène à l’échelle avec AprilTags",
     "node": "Nœud : %s",
     "world": "Monde",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "Le plugin de démarrage {} est indisponible : manifeste invalide",
     "plugin_incompatible_api": "Le plugin de démarrage {} ne peut pas être chargé : version de l’API incompatible",
     "plugin_load_failed": "Échec du chargement du plugin de démarrage {}",
+    "plugin_interrupted": "{} ignoré après un démarrage interrompu. Chargez-le manuellement pour réessayer.",
     "gpu_kernels_checking": "Vérification des noyaux GPU",
     "gpu_kernels_waiting": "En attente d'une autre instance qui prépare les noyaux GPU",
     "gpu_kernels_progress": "Préparation des noyaux GPU...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "Oui",
     "confirm_uninstall_no": "Non",
     "load_on_startup": "Charger au démarrage",
+    "settings_unreadable": "Réglages illisibles. Vérifiez les permissions.",
     "view.grid": "Vue en grille",
     "view.list": "Vue en liste",
     "registry_loaded.one": "Registre chargé : {count} plugin dans le catalogue du marketplace.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Teinter les zones masquées sur les aperçus caméra SLAM en direct pour vérifier les zones exclues."
   },
   "capture": {
+    "exact_operator_masks": "Affiner les masques de l’opérateur par image",
+    "exact_operator_masks_hint": "Exécute SAM 2 sur les images choisies entre les échantillons du suivi. Plus lent. Conserve le masque du suivi en cas de doute.",
     "flight_height_alignment": "Verticale estimée à partir de l’altitude de vol DJI",
     "range_reset_all_intervals": "Réinitialiser tous les intervalles et la densité d’images",
     "range_reset_clip_intervals": "Réinitialiser les intervalles de ce clip",

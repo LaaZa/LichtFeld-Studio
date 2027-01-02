@@ -1253,6 +1253,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Focal length for new projects (10–200 mm). Applying defaults leaves the current focal length unchanged.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Layout",
     "marketplace_git_checkout_description": "Installs a Git clone instead of a source archive, so you can inspect changes and use Git tools in the plugin folder. Requires Git; otherwise an archive is used.",
@@ -1535,6 +1536,8 @@
     "scale_distance": "Scale Distance"
   },
   "toolbar": {
+    "move_speed_hint": "WASD speed. Drag to adjust or click to type.",
+    "walk_speed_hint": "Walk speed in scene units per second. Drag to adjust or click to type.",
     "selection": "Selection",
     "translate": "Translate",
     "rotate": "Rotate",
@@ -1611,6 +1614,10 @@
     "render_modes": "Render modes"
   },
   "transform": {
+    "bake_done": "Transform applied. Nodes updated: {}",
+    "scale_done": "Scaled by {}×",
+    "scale_locked": "All targets are locked.",
+    "scale_failed": "Could not apply the scale to the selected targets.",
     "scale_apriltag": "Scale scene with AprilTags",
     "node": "Node: %s",
     "world": "World",
@@ -2573,6 +2580,7 @@
     "plugin_invalid_manifest": "Startup plugin {} is unavailable: invalid manifest",
     "plugin_incompatible_api": "Startup plugin {} cannot load: plugin API version mismatch",
     "plugin_load_failed": "Startup plugin {} failed to load",
+    "plugin_interrupted": "{} skipped after an interrupted startup. Load it manually to retry.",
     "gpu_kernels_checking": "Checking GPU kernels",
     "gpu_kernels_waiting": "Waiting for another instance to prepare GPU kernels",
     "gpu_kernels_progress": "Preparing GPU kernels...",
@@ -3023,6 +3031,7 @@
     "confirm_uninstall_yes": "Yes",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Load on Startup",
+    "settings_unreadable": "Cannot read settings. Check permissions.",
     "view.grid": "Grid view",
     "view.list": "List view",
     "registry_loaded.one": "Registry loaded: {count} plugin in the marketplace catalog.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Tint masked regions on the live SLAM camera previews to verify excluded areas."
   },
   "capture": {
+    "exact_operator_masks": "Refine operator masks per frame",
+    "exact_operator_masks_hint": "Run SAM 2 on selected frames between tracking samples. Slower. Keeps the tracked mask if uncertain.",
     "flight_height_alignment": "Vertical estimated from DJI flight altitude",
     "range_reset_all_intervals": "Reset all ranges and frame density",
     "range_reset_clip_intervals": "Reset intervals in this clip",

@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Ogniskowa dla nowych projektów (10–200 mm). Zastosowanie ustawień domyślnych zachowuje bieżącą ogniskową.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Układ",
     "marketplace_git_checkout_description": "Instaluje klon Git zamiast archiwum źródeł, umożliwiając przeglądanie zmian i używanie Git w folderze wtyczki. Wymaga Git; w przeciwnym razie używane jest archiwum.",
@@ -1524,6 +1525,8 @@
     "scale_distance": "Skaluj według odległości"
   },
   "toolbar": {
+    "move_speed_hint": "Prędkość ruchu WASD. Przeciągnij, aby dostosować, lub kliknij, aby wpisać wartość.",
+    "walk_speed_hint": "Prędkość chodu w jednostkach sceny na sekundę. Przeciągnij, aby dostosować, lub kliknij, aby wpisać wartość.",
     "selection": "Zaznaczenie",
     "translate": "Przesunięcie",
     "rotate": "Obrót",
@@ -1600,6 +1603,10 @@
     "render_modes": "Tryby renderowania"
   },
   "transform": {
+    "bake_done": "Zastosowano przekształcenie. Liczba zmienionych węzłów: {}",
+    "scale_done": "Zastosowano skalę {}×",
+    "scale_locked": "Wszystkie obiekty docelowe są zablokowane.",
+    "scale_failed": "Nie udało się przeskalować wybranych obiektów.",
     "scale_apriltag": "Skaluj scenę za pomocą AprilTags",
     "node": "Węzeł: %s",
     "world": "Światowa",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "Wtyczka startowa {} jest niedostępna: nieprawidłowy manifest",
     "plugin_incompatible_api": "Nie można wczytać wtyczki startowej {}: niezgodna wersja API wtyczek",
     "plugin_load_failed": "Nie udało się wczytać wtyczki startowej {}",
+    "plugin_interrupted": "Pominięto {} po przerwanym uruchomieniu. Wczytaj ręcznie, aby spróbować ponownie.",
     "gpu_kernels_checking": "Sprawdzanie jąder GPU",
     "gpu_kernels_waiting": "Oczekiwanie, aż inna instancja przygotuje jądra GPU",
     "gpu_kernels_progress": "Przygotowywanie jąder GPU...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "Tak",
     "confirm_uninstall_no": "Nie",
     "load_on_startup": "Ładuj przy starcie",
+    "settings_unreadable": "Nie można odczytać ustawień. Sprawdź uprawnienia.",
     "view.grid": "Widok siatki",
     "view.list": "Widok listy",
     "registry_loaded.one": "Rejestr załadowany: {count} wtyczka w katalogu marketplace.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Podświetl zamaskowane obszary w podglądzie kamer SLAM na żywo, aby sprawdzić wykluczone miejsca."
   },
   "capture": {
+    "exact_operator_masks": "Doprecyzuj maski operatora dla każdej klatki",
+    "exact_operator_masks_hint": "Uruchamia SAM 2 na wybranych klatkach między próbkami śledzenia. Trwa dłużej. W razie wątpliwości zachowuje maskę ze śledzenia.",
     "flight_height_alignment": "Pion oszacowany na podstawie wysokości lotu DJI",
     "range_reset_all_intervals": "Zresetuj wszystkie przedziały i gęstość klatek",
     "range_reset_clip_intervals": "Zresetuj przedziały tego klipu",

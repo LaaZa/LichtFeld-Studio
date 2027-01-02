@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Distancia focal para proyectos nuevos (10–200 mm). Aplicar los valores predeterminados conserva la distancia focal actual.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Diseño",
     "marketplace_git_checkout_description": "Instala un clon de Git en lugar de un archivo de código fuente para revisar cambios y usar Git en la carpeta del complemento. Requiere Git; de lo contrario se usa un archivo.",
@@ -1524,6 +1525,8 @@
     "scale_distance": "Escalar distancia"
   },
   "toolbar": {
+    "move_speed_hint": "Velocidad WASD. Arrastra para ajustarla o haz clic para escribir un valor.",
+    "walk_speed_hint": "Velocidad al caminar en unidades de escena por segundo. Arrastra para ajustarla o haz clic para escribir un valor.",
     "selection": "Selección",
     "translate": "Trasladar",
     "rotate": "Rotar",
@@ -1600,6 +1603,10 @@
     "render_modes": "Modos de renderizado"
   },
   "transform": {
+    "bake_done": "Transformación aplicada. Nodos actualizados: {}",
+    "scale_done": "Escala aplicada: {}×",
+    "scale_locked": "Todos los objetivos están bloqueados.",
+    "scale_failed": "No se han podido escalar los elementos seleccionados.",
     "scale_apriltag": "Escalar escena con AprilTags",
     "node": "Nodo: %s",
     "world": "Mundo",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "El complemento de inicio {} no está disponible: manifiesto no válido",
     "plugin_incompatible_api": "No se puede cargar el complemento de inicio {}: la versión de la API no coincide",
     "plugin_load_failed": "No se pudo cargar el complemento de inicio {}",
+    "plugin_interrupted": "Se omitió {} tras interrumpirse el inicio. Cárgalo manualmente para volver a intentarlo.",
     "gpu_kernels_checking": "Comprobando kernels de GPU",
     "gpu_kernels_waiting": "Esperando a que otra instancia prepare los kernels de GPU",
     "gpu_kernels_progress": "Preparando kernels de GPU...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "Sí",
     "confirm_uninstall_no": "No",
     "load_on_startup": "Cargar al Iniciar",
+    "settings_unreadable": "No se pueden leer los ajustes. Revisa los permisos.",
     "view.grid": "Vista de cuadrícula",
     "view.list": "Vista de lista",
     "registry_loaded.one": "Registro cargado: {count} plugin en el catálogo del marketplace.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Resaltar las regiones enmascaradas en la vista previa de cámara de SLAM en directo para comprobar las zonas excluidas."
   },
   "capture": {
+    "exact_operator_masks": "Afinar máscaras del operador por fotograma",
+    "exact_operator_masks_hint": "Ejecuta SAM 2 en los fotogramas elegidos entre muestras de seguimiento. Tarda más. En caso de duda conserva la máscara de seguimiento.",
     "flight_height_alignment": "Vertical estimada a partir de la altitud de vuelo DJI",
     "range_reset_all_intervals": "Restablecer todos los intervalos y la densidad de fotogramas",
     "range_reset_clip_intervals": "Restablecer intervalos de este clip",

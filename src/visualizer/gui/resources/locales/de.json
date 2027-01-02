@@ -1244,6 +1244,7 @@
     "zoom": "Zoom"
   },
   "preferences": {
+    "default_focal_length_hint": "Brennweite für neue Projekte (10–200 mm). Beim Anwenden der Vorgaben bleibt die aktuelle Brennweite erhalten.",
     "marketplace": "Marketplace",
     "marketplace_layout": "Ansicht",
     "marketplace_git_checkout_description": "Installiert einen Git-Klon statt eines Quellarchivs. So können Sie Änderungen prüfen und Git-Werkzeuge im Plugin-Ordner nutzen. Erfordert Git; andernfalls wird ein Archiv verwendet.",
@@ -1524,6 +1525,8 @@
     "scale_distance": "Abstand skalieren"
   },
   "toolbar": {
+    "move_speed_hint": "WASD-Geschwindigkeit. Zum Ändern ziehen oder zur Eingabe klicken.",
+    "walk_speed_hint": "Gehgeschwindigkeit in Szeneneinheiten pro Sekunde. Zum Ändern ziehen oder zur Eingabe klicken.",
     "selection": "Auswahl",
     "translate": "Verschieben",
     "rotate": "Drehen",
@@ -1600,6 +1603,10 @@
     "render_modes": "Rendermodi"
   },
   "transform": {
+    "bake_done": "Transformation angewendet. Aktualisierte Knoten: {}",
+    "scale_done": "Um den Faktor {} skaliert",
+    "scale_locked": "Alle Ziele sind gesperrt.",
+    "scale_failed": "Die ausgewählten Ziele konnten nicht skaliert werden.",
     "scale_apriltag": "Szene mit AprilTags skalieren",
     "node": "Knoten: %s",
     "world": "Welt",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "Start-Plugin {} ist nicht verfügbar: ungültiges Manifest",
     "plugin_incompatible_api": "Start-Plugin {} kann nicht geladen werden: Plugin-API-Version passt nicht",
     "plugin_load_failed": "Start-Plugin {} konnte nicht geladen werden",
+    "plugin_interrupted": "{} nach unterbrochenem Start übersprungen. Für einen neuen Versuch manuell laden.",
     "gpu_kernels_checking": "GPU-Kernel werden geprüft",
     "gpu_kernels_waiting": "Warte auf eine andere Instanz, die GPU-Kernel vorbereitet",
     "gpu_kernels_progress": "GPU-Kernel werden vorbereitet...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "Ja",
     "confirm_uninstall_no": "Nein",
     "load_on_startup": "Beim Start laden",
+    "settings_unreadable": "Einstellungen nicht lesbar. Zugriffsrechte prüfen.",
     "view.grid": "Rasteransicht",
     "view.list": "Listenansicht",
     "registry_loaded.one": "Registry geladen: {count} Plugin im Marketplace-Katalog.",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "Maskierte Bereiche in der Live-SLAM-Kameravorschau einfärben, um ausgeschlossene Bereiche zu prüfen."
   },
   "capture": {
+    "exact_operator_masks": "Bedienermasken pro Bild verfeinern",
+    "exact_operator_masks_hint": "SAM 2 auf ausgewählte Bilder zwischen den Tracking-Stützstellen anwenden. Dauert länger. Bei Unsicherheit bleibt die bisherige Maske erhalten.",
     "flight_height_alignment": "Vertikale aus der DJI-Flughöhe geschätzt",
     "range_reset_all_intervals": "Alle Bereiche und die Bilddichte zurücksetzen",
     "range_reset_clip_intervals": "Intervalle dieses Clips zurücksetzen",

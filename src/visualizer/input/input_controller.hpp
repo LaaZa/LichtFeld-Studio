@@ -137,6 +137,9 @@ namespace lfs::vis {
         bool setCameraNavigationMode(CameraNavigationMode mode);
         core::WalkSettings walk_settings;
         void setWalkSettings(core::WalkSettings settings);
+        [[nodiscard]] float movementSpeed() const;
+        [[nodiscard]] bool movementUsesSecondaryViewport() const;
+        void setMovementSpeed(float speed);
         std::string walk_error;
         void applyNavigationSpeedPreferences(float zoom_speed, float navigation_speed);
         NavigationUpAxis navigationUpAxis() const { return viewport_.camera.navigationUpAxis(); }
@@ -330,11 +333,11 @@ namespace lfs::vis {
         void cancelValueDrag(bool restore_pointer);
         void releaseValueDrag(bool restore_pointer);
         void clearWasdMomentumViewport();
+        friend class WindowInputDispatchTest;
         void clearSelectedCameraContextMenuGesture();
         void beginPanDrag(const PanelInteractionState& interaction, int button, double x, double y);
         [[nodiscard]] bool canOpenSelectedCameraContextMenu(int hovered_camera_uid) const;
         void openSelectedCameraContextMenu(int hovered_camera_uid, float screen_x, float screen_y);
-        void applyCameraTrainingStateToSelection(const std::vector<std::string>& selected_names, bool enabled);
         bool snapViewportToNearestAxis(Viewport& target_viewport, SplitViewPanelId panel);
 
         // Camera motion tracking (flag + idle timeout; does not pause training)

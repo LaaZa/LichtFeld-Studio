@@ -470,6 +470,8 @@ namespace lichtfeld::Strings {
         inline constexpr const char* HINT_PICKING = "scale_distance.hint_picking";
         inline constexpr const char* HINT_REVIEW = "scale_distance.hint_review";
         inline constexpr const char* STATUS_INVALID_DISTANCE = "scale_distance.status_invalid_distance";
+        inline constexpr const char* STATUS_LOCKED = "transform.scale_locked";
+        inline constexpr const char* STATUS_FAILED = "transform.scale_failed";
         inline constexpr const char* STATUS_NO_SURFACE = "scale_distance.status_no_surface";
         inline constexpr const char* STATUS_NO_TARGET = "scale_distance.status_no_target";
     } // namespace ScaleDistance
@@ -663,6 +665,7 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PLUGIN_INVALID_MANIFEST = "startup.plugin_invalid_manifest";
         inline constexpr const char* PLUGIN_INCOMPATIBLE_API = "startup.plugin_incompatible_api";
         inline constexpr const char* PLUGIN_LOAD_FAILED = "startup.plugin_load_failed";
+        inline constexpr const char* PLUGIN_INTERRUPTED = "startup.plugin_interrupted";
         inline constexpr const char* GPU_KERNELS_CHECKING = "startup.gpu_kernels_checking";
         inline constexpr const char* GPU_KERNELS_WAITING = "startup.gpu_kernels_waiting";
         inline constexpr const char* GPU_KERNELS_PROGRESS = "startup.gpu_kernels_progress";

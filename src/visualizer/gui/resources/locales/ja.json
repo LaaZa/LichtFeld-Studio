@@ -1244,6 +1244,7 @@
     "zoom": "ズーム"
   },
   "preferences": {
+    "default_focal_length_hint": "新規プロジェクトの焦点距離（10～200 mm）。既定値を適用しても現在の焦点距離は変わりません。",
     "marketplace": "マーケットプレイス",
     "marketplace_layout": "レイアウト",
     "marketplace_git_checkout_description": "ソースアーカイブの代わりに Git クローンをインストールし、プラグインフォルダーで変更の確認や Git ツールの使用ができます。Git が必要です。利用できない場合はアーカイブを使用します。",
@@ -1524,6 +1525,8 @@
     "scale_distance": "距離で拡大縮小"
   },
   "toolbar": {
+    "move_speed_hint": "WASD の移動速度。ドラッグで調整、クリックで数値を入力できます。",
+    "walk_speed_hint": "歩行速度（シーン単位/秒）。ドラッグで調整、クリックで数値を入力できます。",
     "selection": "選択",
     "translate": "移動",
     "rotate": "回転",
@@ -1600,6 +1603,10 @@
     "render_modes": "レンダリングモード"
   },
   "transform": {
+    "bake_done": "変換を適用しました。更新したノード数：{}",
+    "scale_done": "{} 倍に拡大縮小しました",
+    "scale_locked": "すべての対象がロックされています。",
+    "scale_failed": "選択した対象を拡大縮小できませんでした。",
     "scale_apriltag": "AprilTagでシーンのスケールを調整",
     "node": "ノード: %s",
     "world": "ワールド",
@@ -2562,6 +2569,7 @@
     "plugin_invalid_manifest": "起動プラグイン {} を利用できません: マニフェストが無効です",
     "plugin_incompatible_api": "起動プラグイン {} を読み込めません: プラグイン API のバージョンが一致しません",
     "plugin_load_failed": "起動プラグイン {} の読み込みに失敗しました",
+    "plugin_interrupted": "起動が中断されたため {} をスキップしました。再試行するには手動で読み込んでください。",
     "gpu_kernels_checking": "GPU カーネルを確認中",
     "gpu_kernels_waiting": "別のインスタンスが GPU カーネルを準備するのを待機中",
     "gpu_kernels_progress": "GPU カーネルを準備中...",
@@ -3012,6 +3020,7 @@
     "confirm_uninstall_yes": "はい",
     "confirm_uninstall_no": "いいえ",
     "load_on_startup": "起動時に読み込む",
+    "settings_unreadable": "設定を読み込めません。アクセス権を確認してください。",
     "view.grid": "グリッド表示",
     "view.list": "リスト表示",
     "registry_loaded.one": "レジストリを読み込みました: マーケットプレイスカタログに {count} 件のプラグインがあります。",
@@ -4518,6 +4527,8 @@
     "vis_mask_overlay_hint": "ライブSLAMカメラプレビュー上のマスク領域を着色して除外範囲を確認します。"
   },
   "capture": {
+    "exact_operator_masks": "撮影者マスクをフレームごとに調整",
+    "exact_operator_masks_hint": "追跡サンプルの間で選択されたフレームに SAM 2 を適用します。処理時間が長くなります。信頼度が低い場合は追跡時のマスクを保持します。",
     "flight_height_alignment": "DJI の飛行高度から鉛直方向を推定",
     "range_reset_all_intervals": "すべての区間とフレーム密度をリセット",
     "range_reset_clip_intervals": "このクリップの区間をリセット",
